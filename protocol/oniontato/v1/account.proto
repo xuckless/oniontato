@@ -1,0 +1,135 @@
+syntax = "proto3";
+
+package oniontato.v1;
+
+import "oniontato/v1/common.proto";
+
+// ---------------------------------------------------------------------------
+// Authentication
+//
+// On connect the server pushes Challenge. The client answers with
+// Authenticate (an existing device), ResumeSession, RegisterRequest
+// (a new account) or LinkOpenRequest (a device waiting to be linked).
+//
+// Signature input (Ed25519 by the device key):
+//   "oniontato-auth-v1" || 0x00 || origin || 0x00 || nonce
+// where origin is the server's public origin, e.g. "https://chat.example.com"
+// (scheme://host[:port], no trailing slash). The server compares it with its
+// configured PUBLIC_ORIGIN, so a signature is bound to one server.
+// ---------------------------------------------------------------------------
+
+message Challenge {
+  bytes nonce = 1; // 32 random bytes, single use, valid for this socket only
+  int64 server_time = 2;
+}
+
+message Authenticate {
+  bytes device_id = 1; // the device's Ed25519 public key
+  bytes signature = 2; // over the auth input above
+}
+
+message ResumeSession {
+  string token = 1;
+}
+
+message Account {
+  bytes user_id = 1; // 16 bytes, server-assigned
+  string username = 2;
+  bytes account_key = 3; // Ed25519 account identity public key
+  bool is_admin = 4;
+}
+
+message Session {
+  string token = 1; // opaque; resume after a reconnect
+  int64 expires_at = 2;
+  Account account = 3;
+  bytes device_id = 4;
+}
+
+// Device certificate: the account key signs
+//   "oniontato-device-cert-v1" || 0x00 || device_id
+// Anyone holding the account key can verify a device belongs to the account.
+message DeviceCert {
+  bytes device_id = 1;
+  bytes cert = 2; // Ed25519 signature by the account key
+}
+
+// Create an account with an invite. Also proves possession of the device key
+// by signing the current Challenge (same input as Authenticate). Reply: Session.
+message RegisterRequest {
+  string invite_code = 1;
+  string username = 2; // lowercase [a-z0-9_.]{3,32}; permanent
+  bytes account_key = 3;
+  DeviceCert device = 4;
+  bytes signature = 5; // auth signature by the device key
+  string device_name = 6;
+  Platform platform = 7;
+  string display_name = 8; // 1..64 chars
+}
+
+// ---------------------------------------------------------------------------
+// Invites (any signed-in user creates; creator or admin revokes)
+// ---------------------------------------------------------------------------
+
+message Invite {
+  bytes invite_id = 1;
+  string code = 2; // only set in the CreateInvite reply; stored hashed
+  int64 created_at = 3;
+  int64 expires_at = 4;
+  bool used = 5;
+  bool revoked = 6;
+  string used_by = 7; // username, once used
+  string created_by = 8; // username
+}
+
+message CreateInviteRequest {
+  uint32 ttl_hours = 1; // 1..720, default 168
+}
+
+message ListInvitesRequest {
+  bool all = 1; // admins: every invite; others: their own
+}
+
+message ListInvitesResponse {
+  repeated Invite invites = 1;
+}
+
+message RevokeInviteRequest {
+  bytes invite_id = 1;
+}
+
+// ---------------------------------------------------------------------------
+// Profiles (plaintext on the server, by the user's choice)
+// ---------------------------------------------------------------------------
+
+message Profile {
+  string username = 1;
+  string display_name = 2;
+  bytes avatar = 3; // <= 512 KiB, PNG/JPEG/WebP
+  string avatar_mime = 4;
+  bytes account_key = 5;
+  int64 updated_at = 6;
+}
+
+message GetProfileRequest {
+  string username = 1; // empty = own profile
+}
+
+message UpdateProfileRequest {
+  optional string display_name = 1;
+  optional bytes avatar = 2; // empty bytes clears the avatar
+  string avatar_mime = 3;
+}
+
+message SearchUsernameRequest {
+  string username = 1; // exact match, case-insensitive
+}
+
+message UserCard {
+  Profile profile = 1;
+  repeated DeviceCert devices = 2; // active devices only
+}
+
+message SearchUsernameResponse {
+  optional UserCard user = 1; // absent = no such user
+}

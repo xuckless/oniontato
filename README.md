@@ -1,0 +1,52 @@
+# Oniontato
+
+End-to-end encrypted chat and calls for macOS, Windows, Linux and the web.
+Personal/family project, open source under the [AGPL-3.0](LICENSE).
+
+The server is a relay, a mailbox and a directory. It never sees message or call
+content: clients encrypt with **MLS** (RFC 9420, via OpenMLS, with a hybrid
+post-quantum X-Wing ciphersuite), and call media will use **SFrame**.
+
+| Part | Stack |
+| --- | --- |
+| `app/` | Flutter (strict Redux: `redux` + `redux_epics` + `freezed`), SQLite3MultipleCiphers via drift |
+| `app/rust/` | Rust crypto core (`oniontato_core`: OpenMLS, Ed25519, HPKE), bound with flutter_rust_bridge, native and WASM |
+| `server/` | Zig 0.17 on [Anole](https://github.com/xuckless/anole), SQLite |
+| `protocol/` | Protobuf wire protocol shared by app and server |
+
+## Status
+
+Step 1 of the roadmap: accounts and devices. Invite-only sign-up, sign-in by
+device-key challenge, linking more devices (desktop or web) by QR or paste code,
+profiles, exact username search, invites, and an MLS KeyPackage pool. Messaging,
+files and calls come next.
+
+## Requirements
+
+- Zig 0.17.0, Flutter 3.47 (stable), Rust stable + `wasm32-unknown-unknown`
+- Nightly Rust with `rust-src` (web build only): `rustup component add rust-src --toolchain nightly`
+- `protoc` + `dart pub global activate protoc_plugin` (only to regenerate protos)
+- `cargo install flutter_rust_bridge_codegen --version 2.13.0`
+- Linux (Fedora): `sudo dnf install clang cmake ninja-build gtk3-devel libsecret-devel pkg-config`
+  (Ubuntu: `clang cmake ninja-build libgtk-3-dev libsecret-1-dev pkg-config`)
+- Windows: Visual Studio 2022 with "Desktop development with C++"
+
+## Run it locally
+
+```sh
+cp server/.env.example server/.env
+make run-server            # http://localhost:3000; first start logs a one-time admin invite
+make run-desktop           # in another terminal; server address: http://localhost:3000
+make run-desktop PROFILE=second   # a second, separate device on the same machine
+make run-web               # builds the web app; the server serves it at http://localhost:3000
+```
+
+Tests: `make test` (server, Rust, Flutter) and `make test-rust-wasm`.
+
+## Security notes
+
+- Private keys stay inside the Rust core. At rest they are encrypted with a key
+  held by the OS keychain (desktop) or a non-extractable WebCrypto key (web).
+- Web clients trust the server that serves their code; the server sends a strict
+  CSP and serves the app from its own origin only.
+- Profiles (display name, avatar) are visible to the server by design.

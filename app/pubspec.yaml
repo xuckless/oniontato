@@ -1,0 +1,56 @@
+name: oniontato
+description: "A new Flutter project."
+publish_to: 'none'
+version: 0.1.0+1
+
+environment:
+  sdk: ^3.13.7
+
+dependencies:
+  collection: ^1.19.1
+  drift: ^2.35.3
+  file_picker: ^13.3.2
+  fixnum: ^1.1.1
+  flutter:
+    sdk: flutter
+  flutter_redux: ^0.10.0
+  flutter_rust_bridge: 2.13.0
+  flutter_secure_storage: ^11.2.0
+  freezed_annotation: ^3.1.0
+  json_annotation: ^4.12.0
+  meta: ^1.19.0
+  mobile_scanner: ^7.5.0
+  oniontato_core:
+    path: rust_builder
+  path: ^1.9.1
+  path_provider: ^2.1.6
+  protobuf: ^6.1.0
+  qr_flutter: ^4.1.0
+  redux: ^5.0.0
+  redux_epics: ^0.15.2
+  rxdart: ^0.28.0
+  sqlite3: ^3.9.0
+  web: ^1.1.2
+  web_socket_channel: ^3.0.3
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+  integration_test:
+    sdk: flutter
+  build_runner: ^2.17.1
+  freezed: ^4.0.3
+  json_serializable: ^6.15.2
+  drift_dev: ^2.35.2
+  mocktail: ^1.0.5
+  stream_channel: ^2.1.4
+
+flutter:
+  uses-material-design: true
+
+hooks:
+  user_defines:
+    sqlite3:
+      # SQLite3MultipleCiphers: encrypted databases on desktop (and sqlite3mc.wasm on web).
+      source: sqlite3mc

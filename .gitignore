@@ -1,0 +1,39 @@
+# Agent instructions are local only
+AGENTS.md
+CLAUDE.md
+
+# EveryAI / agent tooling
+.everyai/
+.claude/
+
+# OS / editors
+.DS_Store
+*.swp
+.idea/
+.vscode/
+*.iml
+
+# Secrets — never commit
+.env
+.env.*
+!.env.example
+*.pem
+*.p12
+*.key
+*.jks
+*.keystore
+key.properties
+google-services.json
+GoogleService-Info.plist
+
+# Zig (server/ also has its own .gitignore)
+zig-out/
+.zig-cache/
+zig-pkg/
+
+# Flutter / Dart (app/ also has its own .gitignore)
+.dart_tool/
+build/
+.flutter-plugins
+.flutter-plugins-dependencies
+coverage/

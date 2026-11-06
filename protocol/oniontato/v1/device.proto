@@ -1,0 +1,103 @@
+syntax = "proto3";
+
+package oniontato.v1;
+
+import "oniontato/v1/common.proto";
+import "oniontato/v1/account.proto";
+
+message Device {
+  bytes device_id = 1;
+  string name = 2;
+  Platform platform = 3;
+  int64 created_at = 4;
+  int64 last_seen_at = 5;
+  bool current = 6; // the device making the request
+}
+
+message ListDevicesRequest {}
+
+message ListDevicesResponse {
+  repeated Device devices = 1;
+}
+
+message RevokeDeviceRequest {
+  bytes device_id = 1; // cannot be the current device
+}
+
+message RenameDeviceRequest {
+  bytes device_id = 1;
+  string name = 2; // 1..64 chars
+}
+
+// ---------------------------------------------------------------------------
+// Linking a new device
+//
+// 1. New device (unauthenticated) sends LinkOpenRequest and shows a QR code /
+//    paste code holding LinkPayload. The socket stays open waiting.
+// 2. An existing device scans or pastes it, signs a DeviceCert for
+//    payload.device_id with the account key, seals a LinkBundle to
+//    payload.hpke_key (HPKE base mode, RFC 9180:
+//    DHKEM(X25519, HKDF-SHA256) / HKDF-SHA256 / ChaCha20Poly1305,
+//    info = "oniontato-link-v1", aad = link_id) and sends LinkOfferRequest.
+// 3. The server verifies the cert, adds the device to the account, and pushes
+//    LinkOffered to the waiting socket. The link is single use and expires
+//    after 10 minutes.
+// 4. The new device opens the bundle and then signs in with Authenticate.
+// ---------------------------------------------------------------------------
+
+message LinkOpenRequest {
+  bytes link_id = 1; // 16 random bytes
+  bytes hpke_key = 2; // X25519 public key, ephemeral, for this link only
+  bytes device_id = 3; // the new device's Ed25519 public key
+  string device_name = 4;
+  Platform platform = 5;
+}
+
+message LinkOpenResponse {
+  int64 expires_at = 1;
+}
+
+// QR / paste-code content (client-side only; base64url of this message
+// prefixed with "oniontato-link:").
+message LinkPayload {
+  string server = 1; // the server's public origin
+  bytes link_id = 2;
+  bytes hpke_key = 3;
+  bytes device_id = 4;
+  string device_name = 5;
+  Platform platform = 6;
+}
+
+message SealedBox {
+  bytes enc = 1; // HPKE encapsulated key
+  bytes ciphertext = 2;
+}
+
+// Plaintext inside SealedBox. Never sent unencrypted.
+message LinkBundle {
+  bytes account_secret = 1; // Ed25519 account private key seed (32 bytes)
+  bytes user_id = 2;
+  string username = 3;
+  bytes account_key = 4;
+}
+
+message LinkOfferRequest {
+  bytes link_id = 1;
+  DeviceCert device = 2;
+  SealedBox bundle = 3;
+}
+
+message LinkOfferResponse {
+  Device device = 1;
+}
+
+// Pushed to the waiting new device.
+message LinkOffered {
+  bytes link_id = 1;
+  SealedBox bundle = 2;
+}
+
+// Pushed to a device when it is revoked; the server then closes the socket.
+message DeviceRevoked {
+  bytes device_id = 1;
+}

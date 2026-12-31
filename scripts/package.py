@@ -14,6 +14,8 @@ import tarfile
 import zipfile
 from pathlib import Path
 
+from notices import closure, third_party
+
 ROOT = Path(__file__).resolve().parent.parent
 DIST = ROOT / "dist"
 SYSTEM = {"Linux": "linux", "Darwin": "macos", "Windows": "windows"}[platform.system()]
@@ -44,9 +46,13 @@ def run(*command, cwd=ROOT):
 
 
 def build():
-    """Builds everything, and returns cargo's target folder and the version."""
+    """Builds everything, and returns cargo's target folder, the version and what cargo knows of this system's build."""
+    said = subprocess.check_output(["rustc", "-vV"], cwd=ROOT, encoding="utf-8")
+    host = next(line.split()[1] for line in said.splitlines() if line.startswith("host:"))
     meta = json.loads(
-        subprocess.check_output(["cargo", "metadata", "--format-version", "1", "--no-deps", "--locked"], cwd=ROOT)
+        subprocess.check_output(
+            ["cargo", "metadata", "--format-version", "1", "--locked", "--filter-platform", host], cwd=ROOT
+        )
     )
     target = Path(meta["target_directory"])
     version = next(p["version"] for p in meta["packages"] if p["name"] == "oniontato")
@@ -58,10 +64,10 @@ def build():
         for row in ARCHIVES.values():
             for folder, _, _ in row["apps"]:
                 run("cargo", "parallax", "build", "macos", "--release", cwd=ROOT / "apps" / folder)
-    return target, version
+    return target, version, meta
 
 
-def stage(name, row, target, version):
+def stage(name, row, target, version, meta):
     """Lays the files of one archive out in a folder."""
     into = target / "package" / name
     shutil.rmtree(into, ignore_errors=True)
@@ -84,6 +90,9 @@ def stage(name, row, target, version):
         shutil.copy2(ROOT / "assets" / "brand" / source, into / as_name)
     licences = [(ROOT / path).read_text(encoding="utf-8") for path in row["licences"]]
     (into / "LICENSE").write_text("\n\n".join(licences), encoding="utf-8")
+    roots = {CHECKER, *row["programs"], *(package for _, package, _ in row["apps"])}
+    notices = third_party(closure(meta, roots), ROOT / "licenses", target)
+    (into / "THIRD-PARTY.txt").write_text(notices, encoding="utf-8")
     (into / "SOURCE.txt").write_text(
         f"Built from https://github.com/xuckless/oniontato, tag v{version}. The source of every part is there.\n",
         encoding="utf-8",
@@ -113,11 +122,11 @@ def pack(folder, stem):
 
 
 def main():
-    target, version = build()
+    target, version, meta = build()
     shutil.rmtree(DIST, ignore_errors=True)
     DIST.mkdir()
     made = [
-        pack(stage(name, row, target, version), f"oniontato-{name}-{version}-{SYSTEM}-{ARCH}")
+        pack(stage(name, row, target, version, meta), f"oniontato-{name}-{version}-{SYSTEM}-{ARCH}")
         for name, row in ARCHIVES.items()
     ]
     for script in ("install.sh", "install.ps1"):

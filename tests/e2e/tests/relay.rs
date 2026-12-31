@@ -203,7 +203,8 @@ impl PublicRelay {
             min_backoff: Duration::from_millis(50),
             max_backoff: Duration::from_millis(200),
             refused_backoff: Duration::from_secs(60),
-            heartbeat: Duration::from_millis(200),
+            // Short enough to notice a cut quickly, long enough that a busy machine does not look like one.
+            heartbeat: Duration::from_secs(2),
             head_start: None,
         };
         self.home_dialling(ca, hosts, options).await

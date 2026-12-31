@@ -94,7 +94,11 @@ impl Server {
             dir,
             runtime: Some(runtime),
             options,
-            http: reqwest::Client::new(),
+            http: {
+                // As the programs do before they build one.
+                let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+                reqwest::Client::new()
+            },
         };
         server.answers().await;
         server

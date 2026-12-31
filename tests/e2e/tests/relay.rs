@@ -7,6 +7,7 @@ mod pki;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -42,6 +43,33 @@ const DOMAIN: &str = "relay.localhost";
 /// Everything that crossed the wire to or from the relay.
 type Seen = Arc<Mutex<Vec<u8>>>;
 
+/// X25519MLKEM768, in the registry of TLS's key exchange groups.
+const HYBRID: u16 = 0x11ec;
+
+/// One TLS handshake that crossed: whether it was for the home server (else it was that server's own connection to the
+/// relay), and the key exchange group the answer chose.
+type Hellos = Arc<Mutex<Vec<(bool, u16)>>>;
+
+/// The key exchange group of a TLS 1.3 ServerHello, once `answer` holds enough of it.
+fn chosen_group(answer: &[u8]) -> Option<u16> {
+    let two = |at: usize| Some(u16::from_be_bytes(answer.get(at..at + 2)?.try_into().ok()?));
+    // A handshake record that starts with a ServerHello; then version, random, session id, suite and compression.
+    if (*answer.first()?, *answer.get(5)?) != (22, 2) {
+        return None;
+    }
+    let mut at = 44 + usize::from(*answer.get(43)?) + 3;
+    let end = at + 2 + usize::from(two(at)?);
+    at += 2;
+    while at < end {
+        // key_share
+        if two(at)? == 0x33 {
+            return two(at + 4);
+        }
+        at += 4 + usize::from(two(at + 2)?);
+    }
+    None
+}
+
 fn free_port() -> SocketAddr {
     std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -50,19 +78,39 @@ fn free_port() -> SocketAddr {
 }
 
 /// Copies between the two, keeping what passes. Each direction has its own buffer, so no record is cut by another.
-async fn record(from_outside: TcpStream, to: SocketAddr, seen: Seen) {
+async fn record(from_outside: TcpStream, to: SocketAddr, seen: Seen, hellos: Hellos) {
     let Ok(relay) = TcpStream::connect(to).await else {
         return;
     };
     let (outside_read, outside_write) = from_outside.into_split();
     let (relay_read, relay_write) = relay.into_split();
+    // Set by the visitor's hello, which comes before the answer.
+    let home = std::sync::atomic::AtomicBool::new(false);
+    let answered = std::sync::atomic::AtomicBool::new(false);
+    let (home, answered, hellos) = (&home, &answered, &hellos);
     let copy = |mut from: tokio::net::tcp::OwnedReadHalf,
                 mut to: tokio::net::tcp::OwnedWriteHalf,
-                seen: Seen| async move {
+                seen: Seen,
+                answer: bool| async move {
+        let seen = seen;
         let mut all = Vec::new();
         let mut chunk = vec![0; 16 * 1024];
         while let Ok(read @ 1..) = from.read(&mut chunk).await {
             all.extend_from_slice(&chunk[..read]);
+            if !answer {
+                let name = format!("home.{DOMAIN}");
+                // The ClientHello, which holds the name, is at the start.
+                let hello = &all[..all.len().min(4096)];
+                let named = hello.windows(name.len()).any(|w| w == name.as_bytes());
+                home.fetch_or(named, Ordering::SeqCst);
+            } else if let Some(group) = chosen_group(&all)
+                && !answered.swap(true, Ordering::SeqCst)
+            {
+                hellos
+                    .lock()
+                    .unwrap()
+                    .push((home.load(Ordering::SeqCst), group));
+            }
             seen.lock().unwrap().extend_from_slice(&chunk[..read]);
             if to.write_all(&chunk[..read]).await.is_err() {
                 break;
@@ -72,8 +120,8 @@ async fn record(from_outside: TcpStream, to: SocketAddr, seen: Seen) {
     };
     // Either side hanging up ends both, as a dying relay must end what it carried.
     tokio::select! {
-        () = copy(outside_read, relay_write, seen.clone()) => {}
-        () = copy(relay_read, outside_write, seen) => {}
+        () = copy(outside_read, relay_write, seen.clone(), false) => {}
+        () = copy(relay_read, outside_write, seen, true) => {}
     }
 }
 
@@ -83,6 +131,7 @@ struct PublicRelay {
     public: SocketAddr,
     behind: SocketAddr,
     seen: Seen,
+    hellos: Hellos,
     relay: Option<JoinHandle<()>>,
     recorder: JoinHandle<()>,
 }
@@ -102,11 +151,12 @@ impl PublicRelay {
         ca.issue(dir.path(), "relay", &[DOMAIN]);
         let (public, behind, seen) = (free_port(), free_port(), Seen::default());
         let listener = TcpListener::bind(public).await.unwrap();
-        let keeping = seen.clone();
+        let hellos = Hellos::default();
+        let (keeping, noting) = (seen.clone(), hellos.clone());
         let recorder = tokio::spawn(async move {
             let mut connections = JoinSet::new();
             while let Ok((stream, _)) = listener.accept().await {
-                connections.spawn(record(stream, behind, keeping.clone()));
+                connections.spawn(record(stream, behind, keeping.clone(), noting.clone()));
             }
         });
         let mut this = Self {
@@ -114,6 +164,7 @@ impl PublicRelay {
             public,
             behind,
             seen,
+            hellos,
             relay: None,
             recorder,
         };
@@ -145,7 +196,7 @@ impl PublicRelay {
     async fn home(&self, ca: &pki::Authority, hosts: &[&str]) -> Server {
         let relay = self.origin(DOMAIN);
         let options = Options {
-            tls: Some(Arc::new(trusting(ca))),
+            roots: Some(Arc::new(ca.roots())),
             dial: Some(self.public),
             min_backoff: Duration::from_millis(50),
             max_backoff: Duration::from_millis(200),
@@ -360,6 +411,11 @@ async fn a_server_with_no_open_port_works_through_a_relay_that_reads_nothing() {
         .take(3 << 20)
         .collect();
     std::fs::write(&path, &contents).unwrap();
+    let to_home = || {
+        let hellos = relay.hellos.lock().unwrap();
+        hellos.iter().filter(|(home, _)| *home).count()
+    };
+    let before_the_file = to_home();
     ann.act(
         a,
         OrgAction::Send {
@@ -391,6 +447,21 @@ async fn a_server_with_no_open_port_works_through_a_relay_that_reads_nothing() {
         })
         .await;
     assert!(std::fs::read(downloaded).unwrap() == contents);
+
+    // Measured on the wire: the server's connection to the relay, the apps' sockets to the server and the connections
+    // the file went up and down on all agreed on the post-quantum key exchange.
+    assert!(
+        to_home() >= before_the_file + 2,
+        "the file had connections of its own"
+    );
+    {
+        let hellos = relay.hellos.lock().unwrap();
+        assert!(hellos.iter().any(|(home, _)| !home), "server to relay");
+        assert!(
+            hellos.iter().all(|(_, group)| *group == HYBRID),
+            "{hellos:x?}"
+        );
+    }
 
     // The admin API is for this computer; nobody gets to it through the relay, token or not.
     let http = reqwest::Client::builder()

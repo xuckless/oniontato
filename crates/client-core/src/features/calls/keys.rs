@@ -449,4 +449,32 @@ mod tests {
         assert!(keys.follow(&ben.core, 0), "a new epoch");
         assert!(keys.open(&ben.core, &ben.device, &signal, 1).is_err());
     }
+
+    #[test]
+    fn each_device_has_a_frame_key_of_its_own_for_each_epoch() {
+        let [mut ann, mut ben, cat] = group();
+        let key = |who: &Member, call: Id, of: &Member| {
+            who.core.media_key(CHAT, call.0, &of.device).unwrap()
+        };
+        let first = key(&ann, CALL, &ann);
+        for (name, other, same) in [
+            ("as another member derives it", key(&ben, CALL, &ann), true),
+            ("another device's", key(&ann, CALL, &ben), false),
+            ("another call's", key(&ann, Id([5; 16]), &ann), false),
+        ] {
+            assert_eq!(other.0, first.0, "{name}");
+            assert_eq!(*other.1 == *first.1, same, "{name}");
+        }
+
+        let listed = [ann.listed.clone(), ben.listed.clone()];
+        let commit = ann.core.reconcile(CHAT, &listed, &[]).unwrap().unwrap();
+        ann.core.commit_accepted(CHAT).unwrap();
+        ben.core.decrypt(CHAT, &commit.commit).unwrap();
+        let next = key(&ann, CALL, &ann);
+        assert_eq!(next.0, first.0 + 1);
+        assert_ne!(*next.1, *first.1);
+        assert_eq!(*next.1, *key(&ben, CALL, &ann).1);
+        // Cat, removed, is left with the epoch it was in.
+        assert_eq!(key(&cat, CALL, &ann).0, first.0);
+    }
 }

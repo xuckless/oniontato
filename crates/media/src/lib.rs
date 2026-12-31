@@ -18,6 +18,9 @@ pub use engine::engine;
 pub use engine::synthetic;
 pub use save::{Saved, save};
 
+/// How long frames under the key before still open, for those on their way when the key changes.
+pub const LAST_KEY_OPENS: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// BGRA, premultiplied, rows top down: what `LiveImageFrame::bgra8` takes.
 #[derive(Clone, Debug)]
 pub struct VideoFrame {
@@ -162,6 +165,10 @@ pub trait CallMedia: Send + Sync {
     fn add_peer(&self, peer: &[u8], offer: bool) -> Result<(), Error>;
     fn remove_peer(&self, peer: &[u8]);
     fn signal(&self, peer: &[u8], signal: Signal) -> Result<(), Error>;
+    /// The key that `sender`'s frames are under from `epoch` on; None: ours. Sound and pictures are encrypted frame by
+    /// frame, and without its sender's key a frame is neither sent nor played. The last key still opens for
+    /// [`LAST_KEY_OPENS`]. Saying an epoch again does nothing.
+    fn set_key(&self, sender: Option<&[u8]>, epoch: u64, key: &[u8; 32]) -> Result<(), Error>;
     fn set_microphone(&self, on: bool) -> Result<(), Error>;
     fn set_camera(&self, on: bool) -> Result<(), Error>;
     fn set_screen(&self, on: bool) -> Result<(), Error>;

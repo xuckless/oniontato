@@ -5,8 +5,8 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use crate::{
-    CallMedia, DeviceKind, Error, IceServer, MediaConfig, MediaEvent, Signal, Source, Watch, save,
-    synthetic,
+    CallMedia, DeviceKind, Error, IceServer, LAST_KEY_OPENS, MediaConfig, MediaEvent, Signal,
+    Source, Watch, engine::clear, save, synthetic,
 };
 
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -54,8 +54,29 @@ fn seen(bytes: &[u8]) -> Option<Seen> {
     }
 }
 
-fn engine(me: usize, config: MediaConfig, news: Sender<(usize, News)>) -> Box<dyn CallMedia> {
-    let engine = synthetic(config).unwrap();
+type Start = fn(MediaConfig) -> Result<Box<dyn CallMedia>, Error>;
+
+/// The key of `sender`'s frames in `epoch`, as a group would give it out.
+fn key(sender: usize, epoch: u64) -> [u8; 32] {
+    [(sender as u64 + 16 * epoch) as u8 + 1; 32]
+}
+
+/// Keys for `count` engines, each holding every one's of epoch 0.
+fn give_keys(engine: &dyn CallMedia, me: usize, count: usize) {
+    for sender in 0..count {
+        let of = [sender as u8];
+        let of = (sender != me).then_some(&of[..]);
+        engine.set_key(of, 0, &key(sender, 0)).unwrap();
+    }
+}
+
+fn engine(
+    me: usize,
+    start: Start,
+    config: MediaConfig,
+    news: Sender<(usize, News)>,
+) -> Box<dyn CallMedia> {
+    let engine = start(config).unwrap();
     engine.events(Box::new(move |event| {
         let _ = news.send((me, News::Event(event)));
     }));
@@ -74,6 +95,12 @@ impl Mesh {
     }
 
     fn with(count: usize, config: MediaConfig) -> Self {
+        Self::of(&vec![synthetic as Start; count], config)
+    }
+
+    /// One engine for each of `starts`, every one holding every key of epoch 0.
+    fn of(starts: &[Start], config: MediaConfig) -> Self {
+        let count = starts.len();
         let (sender, news) = channel();
         let config = MediaConfig {
             max_height: HEIGHT,
@@ -81,7 +108,7 @@ impl Mesh {
             ..config
         };
         let engines: Vec<_> = (0..count)
-            .map(|me| Some(engine(me, config.clone(), sender.clone())))
+            .map(|me| Some(engine(me, starts[me], config.clone(), sender.clone())))
             .collect();
         let mut watches = Vec::new();
         for (me, engine) in engines.iter().flatten().enumerate() {
@@ -104,6 +131,7 @@ impl Mesh {
             }
         }
         for (me, engine) in engines.iter().flatten().enumerate() {
+            give_keys(&**engine, me, count);
             for peer in (0..count).filter(|peer| *peer != me) {
                 engine.add_peer(&[peer as u8], me < peer).unwrap();
             }
@@ -153,6 +181,29 @@ impl Mesh {
         };
         self.facts.extend(fact.clone());
         Some(fact.unwrap_or((me, me as u8, Fact::Connected)))
+    }
+
+    /// Carries everything for `long`, then says what was learned.
+    fn watched(&mut self, long: Duration) -> HashSet<(usize, u8, Fact)> {
+        self.facts.clear();
+        let until = Instant::now() + long;
+        while self.carry(until).is_some() {}
+        self.facts.clone()
+    }
+
+    /// Whether `who` got any sound or picture from `of`.
+    fn got(facts: &HashSet<(usize, u8, Fact)>, who: usize, of: u8) -> bool {
+        facts
+            .iter()
+            .any(|(me, peer, fact)| (*me, *peer) == (who, of) && *fact != Fact::Connected)
+    }
+
+    /// Everyone talks and shows their camera.
+    fn speak(&self) {
+        self.all(|engine| {
+            engine.set_microphone(true).unwrap();
+            engine.set_camera(true).unwrap();
+        });
     }
 
     /// Until every one of `who` knows every one of `facts` of every other.
@@ -318,4 +369,80 @@ fn a_still_and_a_clip_are_saved() {
     // It starts with the first picture, a moment after it was asked for, and may run over by what one picture takes to
     // shrink, which unoptimised is long.
     assert!(shown > length / 2 && shown < 2 * length, "{shown:?}");
+}
+
+/// Long enough for sound and pictures to show, were any getting through.
+const LOOK: Duration = Duration::from_secs(3);
+
+#[test]
+fn frames_open_only_with_their_senders_key() {
+    // Sixteen epochs on is the same place in the ring: the wrong key takes the right one's place at once.
+    let wrong = |mesh: &Mesh| mesh.at(1).set_key(Some(&[0]), 16, &[99; 32]).unwrap();
+    let unchanged = |_: &Mesh| {};
+    // Each row: how 0 is made, what is done to the keys, and whether 0 still sees what 1 seals.
+    for (name, first, change, read_back) in [
+        (
+            "1 holds a wrong key for 0",
+            synthetic as Start,
+            wrong as fn(&Mesh),
+            true,
+        ),
+        // It can't read sealed frames either: their sound decodes to noise, and no picture at all.
+        ("0 sends clear frames", clear, unchanged, false),
+    ] {
+        let mut mesh = Mesh::of(&[first, synthetic], MediaConfig::default());
+        change(&mesh);
+        mesh.speak();
+        mesh.until(&[0, 1], &[Fact::Connected]);
+        let facts = mesh.watched(LOOK);
+        assert!(!Mesh::got(&facts, 1, 0), "{name}: {facts:?}");
+        let seen = facts.contains(&(0, 1, Fact::Camera(Seen::Blue)));
+        assert_eq!(seen, read_back, "{name}: {facts:?}");
+    }
+}
+
+#[test]
+fn the_key_before_opens_only_for_a_while() {
+    let mut mesh = Mesh::new(2, false);
+    mesh.speak();
+    let both = [Fact::Heard, Fact::Camera(Seen::Blue)];
+    mesh.until(&[0, 1], &both);
+    // Only the receiver has moved on: what still comes under the key before opens.
+    let changed = Instant::now();
+    mesh.at(1).set_key(Some(&[0]), 1, &key(0, 1)).unwrap();
+    mesh.facts.clear();
+    mesh.until(&[0, 1], &both);
+    assert!(changed.elapsed() < LAST_KEY_OPENS, "too slow to tell");
+    while mesh.carry(changed + LAST_KEY_OPENS + LOOK / 3).is_some() {}
+    let facts = mesh.watched(LOOK);
+    assert!(!Mesh::got(&facts, 1, 0), "{facts:?}");
+    assert!(Mesh::got(&facts, 0, 1));
+    // The sender follows.
+    mesh.at(0).set_key(None, 1, &key(0, 1)).unwrap();
+    mesh.facts.clear();
+    mesh.until(&[0, 1], &both);
+}
+
+#[test]
+fn one_left_out_of_a_new_epoch_gets_nothing_and_the_others_go_on() {
+    let mut mesh = Mesh::new(3, false);
+    mesh.speak();
+    let both = [Fact::Heard, Fact::Camera(Seen::Blue)];
+    mesh.until(&[0, 1, 2], &both);
+    for me in 0..2 {
+        mesh.at(me).set_key(None, 1, &key(me, 1)).unwrap();
+        let other = 1 - me;
+        mesh.at(me)
+            .set_key(Some(&[other as u8]), 1, &key(other, 1))
+            .unwrap();
+    }
+    // What was on its way has arrived, and been played, by then.
+    mesh.watched(LOOK / 3);
+    mesh.facts.clear();
+    mesh.until(&[0, 1], &both);
+    let facts = mesh.watched(LOOK);
+    assert!(
+        !Mesh::got(&facts, 2, 0) && !Mesh::got(&facts, 2, 1),
+        "{facts:?}"
+    );
 }

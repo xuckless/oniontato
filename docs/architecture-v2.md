@@ -263,7 +263,7 @@ A member of a call can derive the other devices' frame keys, so the keys don't s
 ### The recovery kit
 
 Optional. One file and a code bring a person's accounts back on a new device when every device of theirs is gone:
-account keys, orgs, their addresses, usernames and whom the person verified. No messages, device keys, session tokens or
+account keys, orgs, their addresses, where to look for a server that moved, usernames and whom the person verified. No messages, device keys, session tokens or
 storage key. **Whoever has the file and the code can become that person.**
 
 - **The file:** `oniontato-kit\n`, a version byte, a 16 byte salt, then XChaCha20-Poly1305 (24 byte nonce first) with

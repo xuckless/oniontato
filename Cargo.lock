@@ -6017,6 +6017,7 @@ dependencies = [
  "futures",
  "oniontato-admin-api",
  "oniontato-client-core",
+ "oniontato-media",
  "oniontato-policy",
  "oniontato-protocol",
  "oniontato-relay",
@@ -6032,6 +6033,8 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite 0.28.0",
+ "turn",
+ "webrtc-util",
 ]
 
 [[package]]
@@ -6039,8 +6042,11 @@ name = "oniontato-media"
 version = "0.2.0"
 dependencies = [
  "futures",
+ "image",
  "libwebrtc",
+ "log",
  "nokhwa",
+ "tempfile",
  "thiserror 2.0.28",
  "tokio",
 ]

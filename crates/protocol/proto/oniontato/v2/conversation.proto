@@ -155,8 +155,15 @@ message Call {
   bytes started_by = 5;
   repeated CallPeer peers = 6;  // empty: it ended
   repeated IceServer ice_servers = 7;
-  bool ringing = 8;             // direct calls and groups ring; channels don't
+  bool ringing = 8;             // direct calls and groups ring; channels don't, nor do devices of who declined
+  int64 answered_at = 9;        // 0: nobody has yet
+  int64 ended_at = 10;          // 0: it goes on
+  bytes note_by = 11;           // ended: the one device that writes the CallNote; empty: none can
+  int64 expires_at = 12;        // when it stops ringing, or reaches the org's longest call; 0: never
+  uint64 revision = 13;         // grows with every change; an older push that comes late is ignored
 }
 message CallPeer { bytes user_id = 1; bytes device_id = 2; }
+// A URL without a host ("turn::3478?transport=udp") means the host this client reached the server at.
 message IceServer { repeated string urls = 1; string username = 2; string credential = 3; }
-message CallSignal { bytes call_id = 1; bytes device_id = 2; bytes sealed = 3; }  // to; as a push: from. Reply: Ack
+// To; as a push: from. `epoch` is the MLS epoch whose key sealed it. Reply: Ack
+message CallSignal { bytes call_id = 1; bytes device_id = 2; bytes sealed = 3; uint64 epoch = 4; }

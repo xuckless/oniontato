@@ -18,6 +18,9 @@ oniontato-relay.workspace = true
 oniontato-tunnel.workspace = true
 rcgen.workspace = true
 rustls.workspace = true
+oniontato-media = { workspace = true, features = ["synthetic"] }
+turn.workspace = true
+webrtc-util.workspace = true
 oniontato-server.workspace = true
 base64.workspace = true
 env_logger.workspace = true

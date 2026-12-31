@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use crate::app::{App, random};
 use crate::limits::per_hour;
 use crate::tls::CertHash;
-use crate::{Error, audit, devices, invites, members, orgs, policy};
+use crate::{Error, audit, devices, invites, jobs, members, orgs, policy};
 
 /// Who is asking.
 #[derive(Clone, Debug)]
@@ -26,6 +26,8 @@ pub struct Session {
     pub device: [u8; 32],
     pub role: Role,
     pub username: String,
+    /// Which signed-in session this is: the hash of its token.
+    pub token_hash: [u8; 32],
 }
 
 /// A signed-in socket.
@@ -223,6 +225,7 @@ fn issue(
         device,
         role: user.role,
         username: user.username.clone(),
+        token_hash,
     };
     Ok((
         SignedIn {
@@ -251,6 +254,7 @@ fn reply(
         device_id: signed.session.device.to_vec().into(),
         me: Some(me),
         policy: policy.to_wire(),
+        keeps: Some(jobs::keeps(&app.cfg)),
     }
 }
 
@@ -353,6 +357,7 @@ fn stored(c: &Connection, token_hash: [u8; 32], now: i64) -> Result<Result<Store
         device,
         role: user.role,
         username: user.username.clone(),
+        token_hash,
     };
     Ok(Ok(Stored {
         signed: SignedIn {
@@ -514,7 +519,7 @@ pub(crate) async fn register(
                 }
                 c.execute(
                     "INSERT INTO users (id, org_id, username, display_name, account_key, role, joined_at, last_seen_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)",
                     params![user_id, org, username, display_name, account_key, role as i32, now],
                 )?;
                 devices::insert(c, org, user_id, device, &cert.cert, &device_name, platform, now)?;

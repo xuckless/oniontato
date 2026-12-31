@@ -12,6 +12,7 @@ use crate::{
     state::{AppState, OrgPage},
 };
 
+mod account;
 pub(crate) mod calls;
 pub(crate) mod files;
 pub(crate) mod linking;
@@ -35,7 +36,10 @@ pub(crate) async fn handle(ctx: Arc<Ctx>, action: OrgAction) -> Result<(), Error
     use OrgAction as A;
     match action {
         A::Search(_) => search::handle(ctx, action).await,
-        A::Download { .. } => files::handle(ctx, action).await,
+        A::Download { .. } | A::AutoDownload { .. } | A::CancelUpload { .. } => {
+            files::handle(ctx, action).await
+        }
+        A::ExportAccount(path) => account::export(&ctx, &path).await,
         A::StartCall { .. }
         | A::AnswerCall { .. }
         | A::EndCall

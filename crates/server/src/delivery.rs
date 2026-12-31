@@ -15,7 +15,7 @@ use crate::conversations::{audience, id16, joined, member_devices};
 use crate::limits::per_minute;
 use crate::mailbox::{self, Post};
 use crate::session::Session;
-use crate::{Error, Reply, policy};
+use crate::{Error, Reply, files, policy};
 
 /// What an encrypted message may hold beyond its text: MLS, padding and thumbnails.
 const ENVELOPE_MAX: usize = 200 * 1024;
@@ -123,7 +123,7 @@ pub async fn send_message(app: &Arc<App>, s: &Session, req: protocol::SendMessag
     let per = u32::try_from(policy.number(keys::MESSAGES_PER_MINUTE)).unwrap_or(u32::MAX);
     app.rate("messages", &s.user, per_minute(per))?;
     let most = usize::try_from(policy.number(keys::MESSAGES_MAX_BYTES)).unwrap_or(usize::MAX);
-    let (s, now) = (s.clone(), app.now());
+    let (s, now, types) = (s.clone(), app.now(), policy.clone());
     let accepted = mailbox::commit(app, move |c| {
         let sent = c
             .query_row(
@@ -160,6 +160,7 @@ pub async fn send_message(app: &Arc<App>, s: &Session, req: protocol::SendMessag
                 if text.len() > most || req.plaintext.len() > most.saturating_add(ENVELOPE_MAX) {
                     return Err(too_large());
                 }
+                files::check_types(&types, &req.plaintext)?;
                 c.execute(
                     "INSERT INTO history (conversation_id, seq, sent_at, sender_user_id, sender_device_id, content, text)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",

@@ -399,25 +399,29 @@ impl Policy {
             .collect()
     }
 
-    /// [`Policy::effective`] as the admin API's `PolicyValues`.
-    pub fn to_json(&self) -> BTreeMap<String, serde_json::Value> {
-        self.effective()
-            .into_iter()
-            .map(|(key, value)| (key, value.into()))
-            .collect()
-    }
-
-    /// The admin API's `PUT`: like [`Policy::apply`].
-    pub fn apply_json(
-        &mut self,
-        changes: &BTreeMap<String, serde_json::Value>,
-    ) -> Result<(), PolicyError> {
-        let mut typed = Vec::with_capacity(changes.len());
-        for (key, json) in changes {
-            let value = Value::try_from(json).map_err(|()| wrong_kind(key))?;
-            typed.push((key.clone(), value));
+    /// Whether a server-readable channel takes a file of this name. The setting at fault otherwise.
+    pub fn check_file_name(&self, name: &str) -> Result<(), &'static str> {
+        // As it lands on disk: trailing dots and spaces are dropped.
+        let name = name.trim_end_matches(['.', ' ']).to_lowercase();
+        let extension = name.rsplit_once('.').map_or("", |(_, extension)| extension);
+        let listed = |key| {
+            self.text(key)
+                .split(',')
+                .map(|item| item.trim().trim_start_matches('.').to_lowercase())
+                .filter(|item| !item.is_empty())
+                .collect::<Vec<_>>()
+        };
+        let allowed = listed(keys::FILES_ALLOWED_TYPES);
+        if !allowed.is_empty() && !allowed.iter().any(|item| item == extension) {
+            return Err(keys::FILES_ALLOWED_TYPES);
         }
-        self.apply(typed)
+        if listed(keys::FILES_BLOCKED_TYPES)
+            .iter()
+            .any(|item| item == extension)
+        {
+            return Err(keys::FILES_BLOCKED_TYPES);
+        }
+        Ok(())
     }
 
     /// The values that were set, as the protocol's `Session.policy` and `Policy.settings`.
@@ -444,21 +448,6 @@ impl Policy {
             });
         }
         self.apply(wire_values(settings))
-    }
-}
-
-fn wrong_kind(key: &str) -> PolicyError {
-    match find(key) {
-        Some(setting) => {
-            let problem = format!("{} has the wrong kind of value.", setting.label);
-            PolicyError::Invalid {
-                key: setting.key,
-                problem,
-            }
-        }
-        _ => PolicyError::Unknown {
-            key: key.to_owned(),
-        },
     }
 }
 

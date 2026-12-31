@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use oniontato_policy::{EnforcedBy, Group, Policy, PolicyError, SETTINGS, Value, Who, find, keys};
+use oniontato_policy::{EnforcedBy, Group, Policy, SETTINGS, Value, Who, find, keys};
 use oniontato_protocol::Role;
 
 const DOCS: &str = include_str!("../../../docs/org-settings.md");
@@ -364,6 +364,11 @@ fn the_docs_table_and_the_list_agree() {
             let setting = find(key).unwrap_or_else(|| panic!("no setting {key}"));
             assert!(seen_keys.insert(setting.key), "{key} in two rows");
             assert_eq!(Some(setting.group), group, "{key}: group");
+            // Nothing may claim to work that is not built: links between orgs, email, updates and crash reports. The
+            // server's own settings are in its `ServerConfig`; no org's policy acts on them.
+            let elsewhere = matches!(setting.group, Group::Connections | Group::Server)
+                || setting.key == keys::JOINING_ALLOWED_EMAIL_DOMAINS;
+            assert!(!(elsewhere && setting.works), "{key} claims to work");
             let expected = match by {
                 // The row says S, but the server can't see inside a call.
                 _ if key == keys::CALLS_SCREEN_SHARING => EnforcedBy::Client,
@@ -431,26 +436,19 @@ fn bad_changes_are_refused_and_change_nothing() {
 }
 
 #[test]
-fn json_and_wire_round_trips() {
+fn wire_round_trips() {
     let mut policy = Policy::default();
-    let json = BTreeMap::from([
-        (
-            keys::CALLS_MAX_PARTICIPANTS.to_owned(),
-            serde_json::json!(4),
-        ),
-        (keys::CALLS_ROUTE.to_owned(), serde_json::json!("server")),
-        (keys::FILES_ENABLED.to_owned(), serde_json::json!(false)),
-    ]);
-    assert_eq!(policy.apply_json(&json), Ok(()));
-    assert_eq!(policy.to_json()[keys::CALLS_ROUTE], "server");
-    let fraction = BTreeMap::from([(
-        keys::CALLS_MAX_PARTICIPANTS.to_owned(),
-        serde_json::json!(2.5),
-    )]);
-    assert!(matches!(
-        policy.apply_json(&fraction),
-        Err(PolicyError::Invalid { .. })
-    ));
+    assert_eq!(
+        policy.apply([
+            (keys::CALLS_MAX_PARTICIPANTS.to_owned(), Value::Number(4)),
+            (
+                keys::CALLS_ROUTE.to_owned(),
+                Value::Text("server".to_owned())
+            ),
+            (keys::FILES_ENABLED.to_owned(), Value::Flag(false)),
+        ]),
+        Ok(())
+    );
 
     let mut wire = policy.to_wire();
     assert_eq!(Policy::from_wire(&wire), policy);

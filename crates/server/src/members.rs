@@ -3,14 +3,14 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use oniontato_admin_api::{MemberChange, MemberRow};
+use oniontato_admin_api::{MemberChange, MemberRow, member_change};
 use oniontato_policy::{Policy, keys};
 use oniontato_protocol::{self as protocol, ModerationAction, Role, server_frame};
 use rusqlite::{Connection, OptionalExtension, Row, ToSql, params};
 
 use crate::app::App;
 use crate::session::Session;
-use crate::{Error, Reply, audit, conversations, devices, files, policy};
+use crate::{Error, Reply, account, audit, conversations, devices, files, policy};
 
 const ROLES: [(Role, &str); 5] = [
     (Role::Guest, "guest"),
@@ -43,10 +43,11 @@ pub(crate) fn role_name(role: Role) -> &'static str {
         .map_or("guest", |(_, name)| name)
 }
 
-pub(crate) fn parse_role(name: &str) -> Result<Role, Error> {
-    let found = ROLES.iter().find(|(_, known)| *known == name);
-    found
-        .map(|(role, _)| *role)
+/// A role as a request names it.
+pub(crate) fn given_role(value: i32) -> Result<Role, Error> {
+    Role::try_from(value)
+        .ok()
+        .filter(|role| *role != Role::Unspecified)
         .ok_or_else(|| Error::bad_request("There is no such role."))
 }
 
@@ -73,6 +74,8 @@ enum Change {
     Restore,
     Kick,
     Ban(String),
+    /// The member's own wish.
+    Delete,
 }
 
 impl Standing {
@@ -80,9 +83,8 @@ impl Standing {
     fn after(self, change: &Change) -> Option<Self> {
         use Standing::{Active, Removed, Suspended};
         match (self, change) {
-            (Active | Suspended, Change::Kick | Change::Ban(_)) | (Removed, Change::Ban(_)) => {
-                Some(Removed)
-            }
+            (Active | Suspended, Change::Kick | Change::Ban(_) | Change::Delete)
+            | (Removed, Change::Ban(_)) => Some(Removed),
             (Active | Suspended, Change::Suspend) => Some(Suspended),
             (Active | Suspended, Change::Restore) => Some(Active),
             (state @ (Active | Suspended), Change::Role(_)) => Some(state),
@@ -346,6 +348,7 @@ fn permit(
         Change::Role(role) => {
             actor.role >= Role::Admin && *role <= actor.role && (owner || target.role < actor.role)
         }
+        Change::Delete => target.id == actor.user,
         _ if !policy.flag(keys::MODERATION_ACTIONS) => {
             return Err(Error::policy(
                 keys::MODERATION_ACTIONS,
@@ -359,6 +362,11 @@ fn permit(
     } else {
         Err(Error::forbidden("Your role does not allow this."))
     }
+}
+
+/// Leaves the org for good, at the member's own wish.
+pub(crate) async fn delete_self(app: &Arc<App>, s: &Session) -> Result<(), Error> {
+    apply(app, s.org, Some(s), s.user, Change::Delete).await
 }
 
 /// Every change of a role or a standing, from a member or the dashboard.
@@ -392,6 +400,7 @@ async fn apply(
                 Change::Suspend => format!("suspended {}", row.username),
                 Change::Restore => format!("restored {}", row.username),
                 Change::Kick => format!("removed {}", row.username),
+                Change::Delete => format!("{} deleted their account", row.username),
                 Change::Ban(reason) => {
                     c.execute(
                         "INSERT OR REPLACE INTO bans (org_id, account_key, reason, created_at) VALUES (?1, ?2, ?3, ?4)",
@@ -406,6 +415,9 @@ async fn apply(
             )?;
             if next == Standing::Removed {
                 devices::revoke(c, target, None, now)?;
+                if matches!(change, Change::Delete) || policy::load(c, org)?.text(keys::RETENTION_ON_LEAVE) == "erase" {
+                    account::erase(c, target)?;
+                }
             }
             let who = actor.as_ref().map_or("", |actor| actor.username.as_str());
             audit::record(c, org, who, &done, now)?;
@@ -432,14 +444,24 @@ pub async fn set_role(app: &Arc<App>, s: &Session, req: protocol::SetRole) -> Re
         .as_ref()
         .try_into()
         .map_err(|_| Error::bad_request("The user id must be 16 bytes."))?;
-    let role = Role::try_from(req.role)
-        .ok()
-        .filter(|role| *role != Role::Unspecified)
-        .ok_or_else(|| Error::bad_request("There is no such role."))?;
+    let role = given_role(req.role)?;
     apply(app, s.org, Some(s), target, Change::Role(role)).await?;
     let org = s.org;
     let row = app.db.read(move |c| find(c, org, target)).await?;
     Ok(server_frame::Body::Member(row.wire(app)))
+}
+
+/// What a member or the dashboard asks for, as a change.
+fn moderation(action: ModerationAction, reason: String) -> Result<Change, Error> {
+    Ok(match action {
+        ModerationAction::Suspend => Change::Suspend,
+        ModerationAction::Restore => Change::Restore,
+        ModerationAction::Kick => Change::Kick,
+        ModerationAction::Ban => Change::Ban(reason),
+        ModerationAction::Unspecified => {
+            return Err(Error::bad_request("There is no such action."));
+        }
+    })
 }
 
 pub async fn moderate(app: &Arc<App>, s: &Session, req: protocol::Moderate) -> Reply {
@@ -448,15 +470,7 @@ pub async fn moderate(app: &Arc<App>, s: &Session, req: protocol::Moderate) -> R
         .as_ref()
         .try_into()
         .map_err(|_| Error::bad_request("The user id must be 16 bytes."))?;
-    let change = match req.action() {
-        ModerationAction::Suspend => Change::Suspend,
-        ModerationAction::Restore => Change::Restore,
-        ModerationAction::Kick => Change::Kick,
-        ModerationAction::Ban => Change::Ban(req.reason.chars().take(500).collect()),
-        ModerationAction::Unspecified => {
-            return Err(Error::bad_request("There is no such action."));
-        }
-    };
+    let change = moderation(req.action(), req.reason.chars().take(500).collect())?;
     apply(app, s.org, Some(s), target, change).await?;
     Ok(server_frame::Body::Ack(protocol::Ack {}))
 }
@@ -484,7 +498,7 @@ async fn rows(
                     )?;
                     Ok(MemberRow {
                         online: online.registry.online(&user.id),
-                        role: role_name(user.role).to_owned(),
+                        role: user.role as i32,
                         storage_used: files::storage_used(c, org, Some(user.id))?,
                         username: user.username,
                         display_name: user.display_name,
@@ -509,12 +523,13 @@ pub async fn admin_change(
     username: &str,
     change: MemberChange,
 ) -> Result<MemberRow, Error> {
-    let change = match change {
-        MemberChange::SetRole { role } => Change::Role(parse_role(&role)?),
-        MemberChange::Suspend => Change::Suspend,
-        MemberChange::Restore => Change::Restore,
-        MemberChange::Kick => Change::Kick,
-        MemberChange::Ban => Change::Ban(String::new()),
+    let change = match change.change {
+        Some(member_change::Change::SetRole(role)) => Change::Role(given_role(role)?),
+        Some(member_change::Change::Moderate(action)) => moderation(
+            ModerationAction::try_from(action).unwrap_or_default(),
+            String::new(),
+        )?,
+        None => return Err(Error::bad_request("There is no such action.")),
     };
     let name = username.to_owned();
     let target = app

@@ -1,0 +1,189 @@
+syntax = "proto3";
+package oniontato.admin.v1;
+import "oniontato/v2/common.proto";
+import "oniontato/v2/account.proto";
+
+// The server's admin API: protobuf over HTTP under /admin/api, `Content-Type: application/x-protobuf`, for the dashboard.
+// Every request but `status` from the server's own computer carries `Authorization: Bearer <admin token>`. By default
+// the server answers it on the loopback address only.
+//
+// | Method and path                       | Body         | Answer                  |
+// |---------------------------------------|--------------|-------------------------|
+// | GET status                            |              | Status                  |
+// | GET, PUT config                       | ServerConfig | ServerConfig            |
+// | GET orgs                              |              | Orgs                    |
+// | POST orgs                             | NewOrg       | CreatedOrg              |
+// | GET, PATCH, DELETE orgs/{slug}        | OrgPatch     | OrgSummary, Ack         |
+// | GET, PUT orgs/{slug}/policy           | PolicyValues | PolicyValues            |
+// | GET orgs/{slug}/members               |              | Members                 |
+// | POST orgs/{slug}/members/{username}   | MemberChange | MemberRow               |
+// | GET, POST orgs/{slug}/invites         | NewInvite    | Invites, CreatedInvite  |
+// | DELETE orgs/{slug}/invites/{id}       |              | Ack                     |
+// | GET orgs/{slug}/channels              |              | Channels                |
+// | POST orgs/{slug}/channels             | NewChannel   | ChannelRow              |
+// | GET orgs/{slug}/audit?before={id}     |              | AuditLog                |
+// | GET, POST backups                     |              | Backups, BackupRow      |
+// | GET backup-key                        |              | BackupKey               |
+//
+// Errors are ApiError with a 4xx or 5xx status.
+
+message ApiError {
+  string message = 1;
+  optional string field = 2;  // the field or setting at fault
+}
+
+message Status {
+  string version = 1;
+  int64 started_at = 2;
+  string server_key = 3;      // hex of the server's Ed25519 identity key
+  repeated string addresses = 4;
+  oneof reach {
+    oniontato.v2.Ack local_only = 5;  // only this computer and its network
+    oniontato.v2.Ack connecting = 6;
+    oniontato.v2.Ack online = 7;
+    string problem = 8;               // with a cause and a next step, in plain words
+  }
+  uint32 online_devices = 9;
+  uint32 active_calls = 10;
+  uint64 storage_used = 11;
+  uint64 disk_free = 12;
+}
+
+enum DashboardAccess {
+  DASHBOARD_ACCESS_THIS_COMPUTER = 0;
+  // Over HTTPS only: a server without a certificate still answers this computer alone.
+  DASHBOARD_ACCESS_NETWORK = 1;
+}
+
+message AutomaticCertificate { optional string contact_email = 1; }  // Let's Encrypt
+message CertificateFiles { string cert = 1; string key = 2; }
+
+// The server's own settings, also kept as server.json in its data folder.
+message ServerConfig {
+  string listen = 1;                  // "0.0.0.0:8443"
+  optional string domain = 2;         // "chat.example.com"
+  oneof certificate {                 // neither: plain HTTP, for this computer or behind a proxy that does TLS
+    AutomaticCertificate automatic = 3;
+    CertificateFiles files = 4;
+  }
+  optional string relay = 5;          // the relay's origin when the server uses one
+  uint32 call_port = 6;
+  uint32 max_orgs = 7;
+  string data_dir = 8;
+  uint64 keep_disk_free = 9;
+  optional string backup_folder = 10;
+  uint32 backup_every_hours = 11;     // 0: no schedule
+  uint32 backup_keep = 12;            // deleted and expired data stays in backups until they are gone
+  bool backup_encrypted = 13;
+  bool start_at_login = 14;           // the dashboard's process acts on it
+  string log_level = 15;
+  // The most the server sends and receives each second, all connections and calls together; 0: no limit.
+  uint64 bandwidth_bps = 16;
+  bool keep_awake = 17;               // the dashboard's process acts on it
+  DashboardAccess dashboard_access = 18;
+  // Lets other computers speak plain HTTP to a server without a certificate: only behind a proxy that does TLS.
+  bool plain_http_for_others = 19;
+}
+
+message OrgSummary {
+  string slug = 1;
+  string name = 2;
+  string description = 3;
+  int64 created_at = 4;
+  uint32 members = 5;
+  uint32 online = 6;
+  uint32 channels = 7;
+  uint64 storage_used = 8;
+}
+message Orgs { repeated OrgSummary orgs = 1; }
+message NewOrg {
+  string slug = 1;  // [a-z0-9-]{2,32}, permanent
+  string name = 2;
+  string description = 3;
+}
+// The owner joins with this invite, from the Oniontato app.
+message CreatedOrg {
+  OrgSummary org = 1;
+  CreatedInvite owner_invite = 2;
+}
+message OrgPatch {
+  optional string name = 1;
+  optional string description = 2;
+}
+
+// GET answers every value in effect; PUT changes only the ones it holds.
+message PolicyValues { repeated oniontato.v2.Setting settings = 1; }
+
+message MemberRow {
+  string username = 1;
+  string display_name = 2;
+  oniontato.v2.Role role = 3;
+  int64 joined_at = 4;
+  int64 last_seen_at = 5;
+  bool online = 6;
+  bool suspended = 7;
+  uint32 devices = 8;
+  uint64 storage_used = 9;
+}
+message Members { repeated MemberRow members = 1; }
+message MemberChange {
+  oneof change {
+    oniontato.v2.Role set_role = 1;
+    oniontato.v2.ModerationAction moderate = 2;
+  }
+}
+
+message NewInvite {
+  optional uint32 ttl_hours = 1;
+  optional uint32 uses = 2;
+  optional oniontato.v2.Role role = 3;
+}
+message InviteRow {
+  string id = 1;
+  string created_by = 2;
+  int64 created_at = 3;
+  int64 expires_at = 4;
+  uint32 uses_left = 5;
+  oniontato.v2.Role role = 6;
+}
+message Invites { repeated InviteRow invites = 1; }
+message CreatedInvite {
+  InviteRow invite = 1;
+  string link = 2;  // oniontato://join/…; shown once
+  optional string warning = 3;  // why the link may be of no use to others, in plain words. Show it beside the link
+}
+
+message ChannelRow {
+  string id = 1;
+  string name = 2;
+  string topic = 3;
+  bool private = 4;
+  bool announcement = 5;
+  bool server_readable = 6;
+  uint32 members = 7;
+}
+message Channels { repeated ChannelRow channels = 1; }
+message NewChannel {
+  string name = 1;
+  string topic = 2;
+  bool private = 3;
+  bool announcement = 4;
+  bool server_readable = 5;
+}
+
+message AuditRow {
+  uint64 id = 1;
+  int64 at = 2;
+  string who = 3;
+  string what = 4;
+}
+message AuditLog { repeated AuditRow entries = 1; }
+
+message BackupRow {
+  string file = 1;
+  int64 at = 2;
+  uint64 size = 3;
+}
+message Backups { repeated BackupRow backups = 1; }
+// The key that opens encrypted backups, as `oniontato-server restore` takes it.
+message BackupKey { string key = 1; }

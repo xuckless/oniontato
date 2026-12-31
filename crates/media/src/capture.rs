@@ -100,16 +100,23 @@ pub(crate) fn wait_for(thread: Option<JoinHandle<()>>) {
     }
 }
 
-/// A running capture. Dropping it stops the thread.
+/// A running capture. Dropping it stops the thread, without waiting: the call goes on meanwhile.
 pub(crate) struct Capture {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
+impl Capture {
+    /// Stops it and waits for the thread, once the call is over.
+    pub(crate) fn end(mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        wait_for(self.thread.take());
+    }
+}
+
 impl Drop for Capture {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        wait_for(self.thread.take());
     }
 }
 

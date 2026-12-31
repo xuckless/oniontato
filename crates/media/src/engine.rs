@@ -436,7 +436,10 @@ impl Mesh {
             }
         }
         self.peers.clear();
-        self.captures = Default::default();
+        std::mem::take(&mut self.captures)
+            .into_iter()
+            .flatten()
+            .for_each(Capture::end);
         if self.factory.is_platform_adm_active() {
             self.factory.release_platform_adm();
         }

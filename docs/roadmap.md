@@ -46,6 +46,11 @@ Small throwaway programs, before any porting.
 - Privacy levels in the client.
 - The Oniontato relay: an HTTPS address for orgs without a domain. It passes encrypted traffic through unread.
 - Server registration, limits and blocking for the relay.
+- HTTP/3, for servers on home Wi-Fi, where a lost packet shouldn't hold up everyone. Built on `quinn` and a ready-made
+  WebTransport library, never our own QUIC. TCP stays as the fallback everywhere, since some networks block UDP and most
+  tunnels carry only TCP. In this order:
+  1. Between the home server and the relay, before the relay is hosted. The server only calls out, so its owner opens no port.
+  2. Between the app and the server, for messages and files. The owner forwards one UDP port, or it stays on TCP.
 
 **Done when** an org on a home PC, with no domain and no router changes, works through the relay.
 

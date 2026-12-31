@@ -473,13 +473,16 @@ pub(crate) async fn upsert(ctx: &Ctx, wire: protocol::Conversation) -> Result<Id
     chat.wire = wire.encode_to_vec();
     messages::settle_reads(ctx, id, &mut chat)?;
     chat.save(ctx, id)?;
-    if let Some(before) = before {
-        note_joined(ctx, id, before, &wire).await?;
-    }
     if !wire.joined {
         ctx.crypto(|core| core.forget_group(id.0))?;
     } else if !chat.server_readable() {
         ctx.later(Due::Reconcile(id), turn(&wire)?);
+    }
+    // After the group is seen to: a note is only a nicety, and must never keep someone who left in it.
+    if let Some(before) = before
+        && let Err(error) = note_joined(ctx, id, before, &wire).await
+    {
+        log::warn!("no note of who joined: {error}");
     }
     let pins = |aside: &Aside| aside.conversation == id && aside.kind == AsideKind::Pins;
     if repinned && ctx.me().and_then(|a| a.aside.as_ref().map(pins)) == Some(true) {

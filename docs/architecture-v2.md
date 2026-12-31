@@ -68,6 +68,9 @@ tailnet (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`, `*.ts.net`). Apps hold every ad
 network or with public addresses connect; most pairs behind two home routers don't. A call the org or a person routes
 through the server doesn't connect.
 
+Tried for real on 2026-12-31, from Linux: a Cloudflare quick tunnel (joining, a message, a 5 MB file, two and a half quiet
+minutes, the admin API refused). The other ways are tested only against an imitation.
+
 **What a provider that ends TLS sees** (Cloudflare, ngrok, a proxy someone else runs): who connects from where and when,
 sizes, names, topics, profiles, everything in server-readable channels, invite codes and session tokens. With a token
 or a code it can do what that member or invitee could. It can't read end-to-end encrypted content, and it can't pass for

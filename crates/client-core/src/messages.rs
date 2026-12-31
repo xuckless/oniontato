@@ -1000,8 +1000,9 @@ async fn look_up(ctx: &Ctx, conversation: Id, seq: u64) -> Result<Option<(Id, St
     Ok(Some((Id(random()?), found)))
 }
 
-/// Everything newer than what this device holds of a server-readable channel.
-pub(crate) async fn fetch_missed(ctx: &Ctx, conversation: Id) -> Result<(), Error> {
+/// Everything newer than what this device holds of a server-readable channel, if the server's newest, `last`, is. With
+/// nothing held, only the newest page, which counts as history.
+pub(crate) async fn fetch_missed(ctx: &Ctx, conversation: Id, last: u64) -> Result<(), Error> {
     let held = ctx
         .db
         .between(
@@ -1012,6 +1013,13 @@ pub(crate) async fn fetch_missed(ctx: &Ctx, conversation: Id) -> Result<(), Erro
         .last()
         .and_then(|row| row.key.get(16..)?.try_into().ok())
         .map_or(0, u64::from_be_bytes);
+    if last <= held {
+        return Ok(());
+    }
+    if held == 0 {
+        history(ctx, conversation, 0, Source::History).await?;
+        return Ok(());
+    }
     let mut before = 0;
     while let (Some(oldest), true) = history(ctx, conversation, before, Source::Live).await?
         && oldest > held

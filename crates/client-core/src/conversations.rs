@@ -3,7 +3,7 @@
 use std::{cmp::Ordering, time::Duration};
 
 use oniontato_crypto::MemberDevice;
-use oniontato_policy::{DAY_MS, keys};
+use oniontato_policy::keys;
 use oniontato_protocol::{self as protocol, client_frame, prost::Message as _};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use crate::{
     Id,
     action::OrgAction,
-    ctx::{Ctx, Due, Error, now, random, reply},
+    ctx::{Ctx, Due, Error, random, reply},
     db::{Db, Table},
     event::Change,
     messages,
@@ -721,27 +721,21 @@ pub(crate) async fn handle(ctx: &Ctx, action: OrgAction) -> Result<(), Error> {
     messages::flush(ctx).await
 }
 
-/// After an absence longer than the server keeps what it could not deliver: fetches what was said in server-readable
-/// channels meanwhile.
+/// Fetches what the server's readable channels have that this device doesn't: what was still undelivered when the org's
+/// time for it ran out comes no other way. A device signing in for the first time fetches nothing; history is on demand.
 pub(crate) async fn catch_up(ctx: &Ctx) -> Result<(), Error> {
-    let seen = ctx.db.read(Table::Meta, b"online_at")?;
-    let seen = seen
-        .and_then(|b| b.try_into().ok())
-        .map_or(i64::MAX, i64::from_be_bytes);
-    let days = ctx
+    if ctx.db.read(Table::Meta, b"been_online")?.is_none() {
+        return ctx.db.write(Table::Meta, b"been_online", 0, &[]);
+    }
+    for conversation in ctx
         .me()
-        .map_or(0, |a| a.policy.number(keys::RETENTION_UNDELIVERED_DAYS));
-    if now().saturating_sub(seen) >= days * DAY_MS {
-        for conversation in ctx
-            .me()
-            .map(|a| a.conversations.clone())
-            .unwrap_or_default()
-        {
-            if conversation.server_readable && conversation.membership == Membership::Joined {
-                messages::fetch_missed(ctx, conversation.id).await?;
-            }
+        .map(|a| a.conversations.clone())
+        .unwrap_or_default()
+    {
+        if conversation.server_readable && conversation.membership == Membership::Joined {
+            let last = Chat::load(&ctx.db, conversation.id)?.wire().last_seq;
+            messages::fetch_missed(ctx, conversation.id, last).await?;
         }
     }
-    ctx.db
-        .write(Table::Meta, b"online_at", 0, &now().to_be_bytes())
+    Ok(())
 }

@@ -1602,7 +1602,21 @@ async fn signing_out_offline_reaches_the_server_later() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "fails: the group does not reach the epoch at which the absent device is back in"]
+async fn a_session_that_ran_out_is_renewed_and_nothing_is_lost() {
+    let server = Server::start().await;
+    let [ann, ben] = Seat::org(&server, ["ann", "ben"]).await;
+    let direct = ann.direct("ben").await;
+    ben.enters(direct).await;
+    server.app.advance_clock(2 * DAY_MS);
+    ann.says(direct, "still me").await;
+    ben.reads(direct, "still me").await;
+    assert_eq!(
+        ann.finds(direct, "it", |_| true).await.delivery,
+        Delivery::Sent
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_long_absence_ends_well() {
     let server = Server::start().await;
     let [ann, mut ben, cat] = Seat::org(&server, ["ann", "ben", "cat"]).await;

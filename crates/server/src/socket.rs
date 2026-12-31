@@ -120,6 +120,14 @@ async fn serve(
                 // Typing is never answered.
                 let silent = matches!(body, client_frame::Body::Typing(_));
                 let reply = handle(&app, &mut conn, body, address, web).await;
+                // A session that ran out or was ended takes its connection along, unanswered: what was asked waits and
+                // is asked again once the client has signed in anew.
+                if reply.is_err()
+                    && let Conn::SignedIn(signed, ..) = &conn
+                    && session::over(&app, signed.token_hash).await
+                {
+                    break;
+                }
                 deadline = Instant::now() + conn.patience();
                 if silent {
                     continue;

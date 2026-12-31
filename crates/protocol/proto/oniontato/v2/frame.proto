@@ -53,6 +53,13 @@ message ClientFrame {
     JoinCall join_call = 71;
     LeaveCall leave_call = 72;
     CallSignal call_signal = 73;
+    ListJoinRequests list_join_requests = 90;
+    AnswerJoinRequest answer_join_request = 91;
+    SetOrgPicture set_org_picture = 92;
+    GetOrgPicture get_org_picture = 93;
+    ListCustomRoles list_custom_roles = 94;
+    SaveCustomRole save_custom_role = 95;
+    DeleteCustomRole delete_custom_role = 96;
   }
 }
 message ServerFrame {
@@ -88,5 +95,10 @@ message ServerFrame {
     FileCreated file_created = 60;
     Call call = 70;                  // reply; also a push when it starts, changes or ends
     CallSignal call_signal = 71;     // push
+    JoinPending join_pending = 90;
+    JoinDecided join_decided = 91;   // push
+    JoinRequests join_requests = 92; // reply; also a push to admins when they change
+    OrgPictureData org_picture = 93;
+    CustomRoles custom_roles = 94;   // reply and push
   }
 }

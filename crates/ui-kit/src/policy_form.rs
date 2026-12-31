@@ -91,7 +91,7 @@ impl PolicyForm {
                 )
                 .into_any_element()
             }
-            Kind::Number { .. } | Kind::Text { .. } => {
+            Kind::Number { .. } | Kind::Text { .. } | Kind::Picture => {
                 let (unit, number) = match setting.kind {
                     Kind::Number { unit, .. } => (
                         UNITS
@@ -138,7 +138,8 @@ impl Render for PolicyForm {
         {
             let mut settings = SETTINGS
                 .iter()
-                .filter(|s| s.group == group && s.works)
+                // Pictures are chosen on the org's own page.
+                .filter(|s| s.group == group && s.works && s.kind != Kind::Picture)
                 .peekable();
             if settings.peek().is_some() {
                 rows.push(section_label(group.label(), window, cx).into_any_element());

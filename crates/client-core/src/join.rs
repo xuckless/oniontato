@@ -145,6 +145,7 @@ pub(crate) async fn register(
             signature: signature.into(),
             device_name: who.device_name,
             platform: protocol::Platform::Desktop as i32,
+            ..Default::default()
         };
         let session = reply!(
             greeted

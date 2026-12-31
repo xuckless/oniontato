@@ -7,7 +7,7 @@ use oniontato_policy::{DAY_MS, keys};
 use rusqlite::params;
 
 use crate::app::App;
-use crate::{Error, audit, backup, files, policy};
+use crate::{Error, approvals, audit, backup, files, members, policy};
 
 const EVERY: Duration = Duration::from_secs(60);
 
@@ -28,7 +28,7 @@ const RETENTION: [(&str, &str); 3] = [
 ];
 
 /// One round of everything.
-pub async fn once(app: &App) -> Result<(), Error> {
+pub async fn once(app: &Arc<App>) -> Result<(), Error> {
     let now = app.now();
     app.db
         .write(move |c| {
@@ -47,10 +47,12 @@ pub async fn once(app: &App) -> Result<(), Error> {
                 "DELETE FROM files WHERE expires_at <= ?1 OR (ready = 0 AND created_at <= ?2)",
                 [now, now - DAY_MS],
             )?;
+            approvals::expire(c, now)?;
             c.execute("DELETE FROM file_usage WHERE day < ?1", [now / DAY_MS])?;
             Ok(())
         })
         .await?;
+    members::remove_expired_guests(app).await?;
     files::sweep(app).await?;
     audit::prune(app).await?;
     backup::run_if_due(app).await

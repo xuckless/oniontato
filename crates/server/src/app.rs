@@ -12,6 +12,7 @@ use oniontato_protocol::{self as protocol, server_frame};
 use rusqlite::OptionalExtension;
 use tokio::sync::mpsc;
 
+use crate::approvals::Lobby;
 use crate::calls::Calls;
 use crate::config::Config;
 use crate::limits::{Limits, Rate};
@@ -31,7 +32,8 @@ pub struct App {
     pub calls: Calls,
     pub reach: RwLock<Reachability>,
     pub(crate) links: Links,
-    pub(crate) policies: RwLock<HashMap<[u8; 16], Arc<Policy>>>,
+    pub(crate) lobby: Lobby,
+    pub(crate) policies: Arc<RwLock<HashMap<[u8; 16], Arc<Policy>>>>,
     clock_offset_ms: AtomicI64,
 }
 
@@ -63,7 +65,8 @@ impl App {
             calls: Calls::default(),
             reach: RwLock::default(),
             links: Links::default(),
-            policies: RwLock::default(),
+            lobby: Lobby::default(),
+            policies: Arc::default(),
             clock_offset_ms: AtomicI64::new(0),
         }))
     }
@@ -271,6 +274,13 @@ impl Registry {
             let _ = peer.tx.try_send(Outbound::Close);
             false
         });
+    }
+
+    /// Closes one socket after what is already queued for it.
+    pub(crate) fn close(&self, id: u64) {
+        if let Some(peer) = self.peers().get(&id) {
+            let _ = peer.tx.try_send(Outbound::Close);
+        }
     }
 
     /// Closes the device's sockets after what is already queued for them.

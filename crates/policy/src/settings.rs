@@ -13,11 +13,11 @@ settings! {
     ORG_ICON = "org.icon", Joining, Server, false,
         "Icon",
         "The picture shown in the org band.",
-        Kind::Text { max_chars: 128 }, DefaultValue::Text("");
+        Kind::Picture, DefaultValue::Text("");
     ORG_BANNER = "org.banner", Joining, Server, false,
         "Banner",
         "The picture shown at the top of the org.",
-        Kind::Text { max_chars: 128 }, DefaultValue::Text("");
+        Kind::Picture, DefaultValue::Text("");
     ORG_DESCRIPTION = "org.description", Joining, Server, false,
         "Description",
         "A short text about what this org is for.",
@@ -36,7 +36,7 @@ settings! {
         Kind::Text { max_chars: 4000 }, DefaultValue::Text("");
     JOINING_MODE = "joining.mode", Joining, Server, false,
         "Join mode",
-        "How new people get in.",
+        "Invite only; anyone may ask and an admin decides; or anyone may join. An invite always works.",
         Kind::Choice(JOIN_MODES), DefaultValue::Text("invite");
     JOINING_WHO_MAY_INVITE = "joining.who_may_invite", Joining, Server, true,
         "Who may invite",
@@ -356,7 +356,7 @@ settings! {
         Kind::Flag, DefaultValue::Flag(true);
     SECURITY_KEY_CHANGE = "security.key_change", Security, Client, true,
         "When a contact's key changes",
-        "Apps warn, or also stop sending until the person is checked again.",
+        "Their new devices always stay out until the safety number is compared; blocking also stops writing to them.",
         Kind::Choice(KEY_CHANGE), DefaultValue::Text("warn");
     SECURITY_DEVICES_PER_MEMBER = "security.devices_per_member", Security, Server, true,
         "Devices per member",
@@ -402,7 +402,7 @@ settings! {
         "Notification text",
         "How much of a message a notification shows.",
         Kind::Choice(NOTIFICATION), DefaultValue::Text("sender");
-    SECURITY_MIN_PRIVACY = "security.min_privacy", Security, Client, true,
+    SECURITY_MIN_PRIVACY = "security.min_privacy", Security, Client, false,
         "Lowest privacy level",
         "Private makes every app relay calls and skip previews and automatic downloads.",
         Kind::Choice(PRIVACY), DefaultValue::Text("standard");

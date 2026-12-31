@@ -1,11 +1,12 @@
 //! Files: made and finished over the socket, their bytes moved over HTTP, one file on disk for each chunk.
 
 use std::collections::HashSet;
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -301,13 +302,18 @@ impl IntoResponse for Failed {
 }
 
 /// Who sends an HTTP request, and which chunk of which file it is about.
-async fn caller(app: &App, headers: &HeaderMap, file: &str) -> Result<(Session, [u8; 16]), Error> {
+async fn caller(
+    app: &App,
+    peer: SocketAddr,
+    headers: &HeaderMap,
+    file: &str,
+) -> Result<(Session, [u8; 16]), Error> {
     let token = headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
         .ok_or_else(|| Error::unauthenticated("Sign in first."))?;
-    let s = session::current(app, session::hash_secret(token)).await?;
+    let s = session::current(app, session::hash_secret(token), peer.ip(), true).await?;
     app.rate("requests", &s.user, app.limits.rates.requests)?;
     policy::require_on(app, s.org, keys::FILES_ENABLED).await?;
     Ok((s, unhex(file).ok_or_else(missing)?))
@@ -315,11 +321,12 @@ async fn caller(app: &App, headers: &HeaderMap, file: &str) -> Result<(Session, 
 
 async fn upload(
     State(app): State<Arc<App>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path((file, index)): Path<(String, u32)>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<StatusCode, Failed> {
-    let (s, id) = caller(&app, &headers, &file).await?;
+    let (s, id) = caller(&app, peer, &headers, &file).await?;
     let (user, now) = (s.user, app.now());
     let size = i64::try_from(body.len()).map_err(Error::internal)?;
     // Whether this member may still write this chunk; asked before the bytes are stored and again when recorded.
@@ -366,10 +373,11 @@ async fn upload(
 
 async fn download(
     State(app): State<Arc<App>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path((file, index)): Path<(String, u32)>,
     headers: HeaderMap,
 ) -> Result<Response, Failed> {
-    let (s, id) = caller(&app, &headers, &file).await?;
+    let (s, id) = caller(&app, peer, &headers, &file).await?;
     let policy = policy::of(&app, s.org).await?;
     let (user, now) = (s.user, app.now());
     app.db

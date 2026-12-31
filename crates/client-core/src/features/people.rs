@@ -159,6 +159,7 @@ pub(super) async fn handle(ctx: Arc<Ctx>, action: OrgAction) -> Result<(), Error
             let set = protocol::SetRole {
                 user_id: member.0.to_vec().into(),
                 role: role as i32 + 1,
+                ..Default::default()
             };
             changed(&ctx, client_frame::Body::SetRole(set)).await?;
         }

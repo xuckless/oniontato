@@ -2,6 +2,7 @@
 
 pub mod admin;
 pub mod app;
+pub mod approvals;
 pub mod audit;
 pub mod backup;
 pub mod calls;
@@ -23,6 +24,7 @@ pub mod members;
 pub mod orgs;
 pub mod policy;
 pub mod reach;
+pub mod roles;
 pub mod session;
 pub mod socket;
 pub mod tls;

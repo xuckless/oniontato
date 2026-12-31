@@ -352,6 +352,7 @@ impl Link {
         if !self.facts.token.is_empty() {
             let resume = protocol::ResumeSession {
                 token: self.facts.token.clone(),
+                ..Default::default()
             };
             match greeted
                 .socket
@@ -375,6 +376,7 @@ impl Link {
         let authenticate = protocol::Authenticate {
             device_id: self.facts.device_id.clone().into(),
             signature: signature.into(),
+            ..Default::default()
         };
         reply!(
             greeted

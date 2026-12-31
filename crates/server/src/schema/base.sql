@@ -9,7 +9,20 @@ CREATE TABLE orgs (
     name        TEXT NOT NULL,
     description TEXT NOT NULL DEFAULT '',
     icon        BLOB,
+    icon_id     TEXT NOT NULL DEFAULT '',    -- org.icon; changes with the picture
+    banner      BLOB,
+    banner_id   TEXT NOT NULL DEFAULT '',
     created_at  INTEGER NOT NULL
+);
+
+-- The org's own roles. Their columns are named apart from the users' ones, which they are joined to.
+CREATE TABLE roles (
+    role_id BLOB PRIMARY KEY,
+    org     BLOB NOT NULL REFERENCES orgs (id) ON DELETE CASCADE,
+    title   TEXT NOT NULL,
+    base    INTEGER NOT NULL,
+    grants  TEXT NOT NULL,                   -- "who may" settings, separated by commas
+    UNIQUE (org, title)
 );
 
 CREATE TABLE users (
@@ -19,6 +32,8 @@ CREATE TABLE users (
     display_name   TEXT NOT NULL,
     account_key    BLOB NOT NULL,
     role           INTEGER NOT NULL,
+    custom_role    BLOB REFERENCES roles (role_id) ON DELETE SET NULL,
+    leaves_at      INTEGER,                  -- guests: when their time is over
     joined_at      INTEGER NOT NULL,
     last_seen_at   INTEGER NOT NULL DEFAULT 0,
     avatar         BLOB,
@@ -48,6 +63,22 @@ CREATE TABLE devices (
     revoked_at   INTEGER
 );
 CREATE INDEX devices_by_user ON devices (user_id);
+
+-- Who waits for an admin: newcomers (user_id is NULL), and new devices of members.
+CREATE TABLE approvals (
+    id           BLOB PRIMARY KEY,
+    org_id       BLOB NOT NULL REFERENCES orgs (id) ON DELETE CASCADE,
+    user_id      BLOB REFERENCES users (id) ON DELETE CASCADE,
+    username     TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    account_key  BLOB NOT NULL,
+    device_id    BLOB NOT NULL UNIQUE,
+    cert         BLOB NOT NULL,
+    device_name  TEXT NOT NULL,
+    platform     INTEGER NOT NULL,
+    created_at   INTEGER NOT NULL
+);
+CREATE INDEX approvals_by_org ON approvals (org_id, created_at);
 
 CREATE TABLE sessions (
     token_hash   BLOB PRIMARY KEY,           -- SHA-256 of the token

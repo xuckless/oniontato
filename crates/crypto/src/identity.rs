@@ -49,11 +49,13 @@ pub(crate) fn challenge_parts(challenge: &Challenge) -> Result<(&[u8], &[u8], &[
     Ok(parts)
 }
 
-/// The server holds the key whose id the invite pinned and answered this very `Hello`.
+/// The server holds the key whose id the invite pinned, answered this very `Hello`, and says `address`, where it was
+/// dialled, is its own.
 pub fn verify_server_hello(
     challenge: &Challenge,
     client_nonce: &[u8; 32],
     pinned_server_id: &[u8],
+    address: &str,
 ) -> Result<()> {
     let (server_key, org_id, server_nonce) = challenge_parts(challenge)?;
     if sign::id(server_key) != pinned_server_id {
@@ -64,7 +66,7 @@ pub fn verify_server_hello(
         32 => &challenge.tls_cert_sha256,
         _ => return Err(Error::InvalidInput("certificate hash length")),
     };
-    let parts: [&[u8]; 4] = [client_nonce, server_nonce, org_id, tls];
+    let parts: [&[u8]; 5] = [client_nonce, server_nonce, org_id, tls, address.as_bytes()];
     sign::verify(
         server_key,
         context::SERVER_HELLO,

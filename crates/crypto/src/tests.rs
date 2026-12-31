@@ -18,6 +18,8 @@ use crate::{
 const KEY: [u8; 32] = [7; 32];
 const ORG: [u8; 16] = [9; 16];
 const ROOM: [u8; 16] = [3; 16];
+/// Where the app dialled.
+const AT: &str = "https://chat.example.com";
 /// Where each of the two signatures starts.
 const HALVES: [(&str, usize); 2] = [("Ed25519", 0), ("ML-DSA", sign::CLASSICAL_SIGNATURE)];
 
@@ -176,7 +178,7 @@ fn flipped(bytes: &[u8], at: usize) -> Vec<u8> {
 /// A server's answer to `Hello`, signed as the protocol says.
 fn hello(server: &sign::Keys, nonce: &[u8; 32], tls: &[u8]) -> Challenge {
     let signed_tls = if tls.is_empty() { &[0; 32][..] } else { tls };
-    let parts: [&[u8]; 4] = [nonce, &[4; 32], &ORG, signed_tls];
+    let parts: [&[u8]; 5] = [nonce, &[4; 32], &ORG, signed_tls, AT.as_bytes()];
     Challenge {
         server_nonce: vec![4; 32].into(),
         server_key: server.public().to_vec().into(),
@@ -193,7 +195,7 @@ fn a_server_hello_must_be_signed_by_the_pinned_key_for_this_very_hello() {
     let pinned = server.id();
     let nonce = [6; 32];
     for tls in [&[][..], &[8; 32]] {
-        verify_server_hello(&hello(&server, &nonce, tls), &nonce, &pinned).unwrap();
+        verify_server_hello(&hello(&server, &nonce, tls), &nonce, &pinned, AT).unwrap();
     }
     type Change = fn(&mut Challenge);
     let bad: [(&str, Change); 12] = [
@@ -228,18 +230,22 @@ fn a_server_hello_must_be_signed_by_the_pinned_key_for_this_very_hello() {
         let mut challenge = hello(&server, &nonce, &[8; 32]);
         change(&mut challenge);
         assert!(
-            verify_server_hello(&challenge, &nonce, &pinned).is_err(),
+            verify_server_hello(&challenge, &nonce, &pinned, AT).is_err(),
             "{name}"
         );
     }
     let good = hello(&server, &nonce, &[]);
     assert!(
-        verify_server_hello(&good, &[0; 32], &pinned).is_err(),
+        verify_server_hello(&good, &[0; 32], &pinned, AT).is_err(),
         "an answer to another hello"
     );
     assert!(
-        verify_server_hello(&hello(&impostor, &nonce, &[]), &nonce, &pinned).is_err(),
+        verify_server_hello(&hello(&impostor, &nonce, &[]), &nonce, &pinned, AT).is_err(),
         "another server"
+    );
+    assert!(
+        verify_server_hello(&good, &nonce, &pinned, "https://chat.example.net").is_err(),
+        "passed off at another address"
     );
 }
 

@@ -75,6 +75,11 @@ impl Server {
     }
 
     async fn with(rates: Rates) -> Self {
+        Self::reached_at(rates, &[]).await
+    }
+
+    /// With these as the server's public addresses.
+    async fn reached_at(rates: Rates, public_origins: &[&str]) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let port = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
@@ -86,6 +91,7 @@ impl Server {
         config.0.listen = listen.to_string();
         config.0.data_dir = dir.path().to_string_lossy().into_owned();
         config.0.max_orgs = 4;
+        config.0.public_origins = public_origins.iter().map(|o| (*o).to_owned()).collect();
         let app = App::new(
             config,
             Db::open_in_memory().unwrap(),
@@ -282,7 +288,13 @@ impl Sock {
     }
 
     async fn hello(&mut self, org: &str) -> Body {
+        self.hello_at(org, "http://localhost:1").await
+    }
+
+    /// As an app that dialled `address`.
+    async fn hello_at(&mut self, org: &str, address: &str) -> Body {
         self.call(Ask::Hello(protocol::Hello {
+            address: address.into(),
             protocol_version: PROTOCOL_VERSION,
             org: org.into(),
             client_nonce: self.client_nonce.to_vec().into(),
@@ -2353,4 +2365,58 @@ async fn a_long_device_list_comes_in_replies_that_each_fit_a_frame() {
     }
     assert!(seen.is_sorted_by(|a, b| a < b), "each once, in order");
     assert_eq!(seen.len(), 202);
+}
+
+/// The server's signature says where it was dialled, and it gives it only for where it is: otherwise whoever runs
+/// another address could pass it off as theirs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_signs_only_its_own_addresses() {
+    let own = ["https://chat.example.com", "https://chat.example.net:8443"];
+    let server = Server::reached_at(open_rates(), &own).await;
+    let home = server.org("home").await;
+    for (address, signed) in [
+        (own[0], true),
+        (own[1], true),
+        ("https://CHAT.example.com", true),
+        // This computer and a tailnet.
+        ("http://localhost:3000", true),
+        ("http://127.0.0.1:3000", true),
+        ("http://100.64.0.7:3000", true),
+        ("https://chat.example.org", false),
+        ("https://chat.example.com:8443", false),
+        ("https://chat.example.net", false),
+        ("https://chat.example.com/", false),
+        ("", false),
+    ] {
+        let mut sock = Sock::connect(&server.url).await;
+        let reply = sock.hello_at(&home.slug, address).await;
+        let Body::Challenge(c) = reply else {
+            assert!(!signed, "{address}: {reply:?}");
+            refused(&reply, E::Forbidden);
+            continue;
+        };
+        assert!(signed, "{address}");
+        let parts = |at: &'static str| {
+            let tls = [0; 32];
+            [
+                &sock.client_nonce[..],
+                &c.server_nonce,
+                &c.org_id,
+                &tls,
+                at.as_bytes(),
+            ]
+            .concat()
+        };
+        let holds = |signature: &[u8], at: &'static str| {
+            let whole = parts(at);
+            sign::verify(&c.server_key, context::SERVER_HELLO, &[&whole], signature)
+        };
+        assert!(holds(&c.signature, address), "{address}");
+        assert!(!holds(&c.signature, "https://chat.example.org"));
+        for (half, at) in HALVES {
+            let mut broken = c.signature.clone();
+            flip(&mut broken, at);
+            assert!(!holds(&broken, address), "{half}");
+        }
+    }
 }

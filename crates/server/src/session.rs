@@ -105,6 +105,11 @@ pub(crate) async fn hello(
         .as_ref()
         .try_into()
         .map_err(|_| Error::bad_request("The client nonce must be 32 bytes."))?;
+    if !crate::reach::answers_at(app, &req.address) {
+        return Err(Error::forbidden(
+            "This server doesn't know that address. Its owner can add it to the server's public addresses.",
+        ));
+    }
     let org = orgs::by_slug(app, &req.org)
         .await?
         .ok_or_else(|| Error::not_found("There is no org with that name here."))?;
@@ -118,11 +123,12 @@ pub(crate) async fn hello(
         client_nonce,
         server_nonce: random()?,
     };
-    let signed: [&[u8]; 4] = [
+    let signed: [&[u8]; 5] = [
         &greeting.client_nonce,
         &greeting.server_nonce,
         &greeting.org,
         &tls,
+        req.address.as_bytes(),
     ];
     let signature = app
         .key

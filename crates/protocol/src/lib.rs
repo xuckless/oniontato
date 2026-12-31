@@ -23,7 +23,8 @@ pub const FILE_CHUNK: usize = 1024 * 1024;
 pub mod context {
     /// Comes before the public key in its id.
     pub const KEY_ID: &[u8] = b"oniontato-key-id-v1";
-    /// Server key signs: client_nonce(32) server_nonce(32) org_id(16) tls_cert_sha256(32, zeros without TLS).
+    /// Server key signs: client_nonce(32) server_nonce(32) org_id(16) tls_cert_sha256(32, zeros without TLS), then the
+    /// origin the app dialled.
     pub const SERVER_HELLO: &[u8] = b"oniontato-server-hello-v3";
     /// Device key signs: server_id(32) org_id(16) client_nonce(32) server_nonce(32).
     pub const AUTH: &[u8] = b"oniontato-auth-v3";

@@ -9,6 +9,7 @@ message Hello {
   uint32 protocol_version = 1;
   string org = 2;          // org slug
   bytes client_nonce = 3;  // 32 random bytes
+  string address = 4;      // the origin the app dialled, as it has it: signed back, only if it is one of the server's
 }
 message Challenge {
   bytes server_nonce = 1;

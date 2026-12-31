@@ -50,7 +50,7 @@ const STEPS: [(i64, &str); 1] = [(
      CREATE INDEX IF NOT EXISTS accepted_ord ON accepted (ord);
 ",
 )];
-/// How long the copy made before an update stays once the database opens well again.
+/// How long the copy made before an update stays at most: signing in with the updated database removes it.
 const COPY_FOR_MS: i64 = 7 * DAY_MS;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

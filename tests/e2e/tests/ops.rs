@@ -352,7 +352,13 @@ async fn the_app_copies_its_database_before_an_update_and_refuses_a_newer_one() 
     ben.person
         .reads(ben.account, direct, "kept in secret")
         .await;
-    assert_eq!(copies(&db).len(), 1);
+    // A copy would keep what is deleted from now on: it goes once the updated app has signed in.
+    let gone = tokio::time::timeout(PATIENCE, async {
+        while !copies(&db).is_empty() {
+            tokio::task::yield_now().await;
+        }
+    });
+    gone.await.expect("the copy goes");
 
     ben.person.stop();
     look(&db, "PRAGMA user_version");

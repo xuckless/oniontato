@@ -531,6 +531,10 @@ pub(crate) async fn connected(
     conversations::fetch_members(ctx).await?;
     conversations::sync(ctx).await?;
     conversations::catch_up(ctx).await?;
+    // The updated database works. A copy from before it would keep what was deleted or disappeared since.
+    let database = database(&ctx.dir, ctx.account);
+    oniontato_schema::expire(&database, 0, 0, crate::ctx::now())
+        .map_err(|e| Error::Storage(e.to_string()))?;
     messages::flush(ctx).await
 }
 

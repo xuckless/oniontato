@@ -164,7 +164,7 @@ struct Peer {
 
 /// Marks a request that came through the relay.
 #[derive(Clone, Copy)]
-pub(crate) struct Relayed;
+pub struct Relayed;
 
 type Sender = mpsc::Sender<(Io, Peer)>;
 

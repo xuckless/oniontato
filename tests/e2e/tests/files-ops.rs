@@ -13,7 +13,8 @@ use oniontato_client_core::{
     AccountId, Action, Id,
     action::OrgAction,
     state::{
-        Body, ConversationKind, Delivery, LocalSettings, Membership, Message, Privacy, Transfer,
+        Body, Connection, ConversationKind, Delivery, LocalSettings, Membership, Message, Privacy,
+        Transfer,
     },
 };
 use oniontato_policy::{MIB, Policy, Value, find, keys};
@@ -324,8 +325,8 @@ async fn a_ticket_is_good_for_one_file_one_way_and_the_token_for_nothing() {
         ("another file", Method::PUT, &other, Some(&ticket)),
         ("the other direction", Method::GET, &file, Some(&ticket)),
     ] {
-        // A whole chunk, so that the answer has to reach a sender that is still sending.
-        let chunk = vec![0; FILE_CHUNK];
+        // With an upload a whole chunk, so that the answer has to reach a sender that is still sending.
+        let chunk = vec![0; if method == Method::PUT { FILE_CHUNK } else { 0 }];
         let authorization = authorization.map(String::as_str);
         let status = http(server, method, on, 0, authorization, &chunk).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{name}");
@@ -780,7 +781,7 @@ async fn download(pair: &Pair, text: &str) -> Transfer {
     );
     // What an earlier try ended with doesn't count.
     let done = |f: &oniontato_client_core::state::File| {
-        f.transfer != before && !matches!(f.transfer, Transfer::Running(_))
+        f.transfer != before && !matches!(f.transfer, Transfer::Remote | Transfer::Running(_))
     };
     let found = message(&pair.ben, pair.b, pair.direct, text, "settled", |m| {
         files_of(m).first().is_some_and(done)
@@ -970,6 +971,24 @@ async fn a_downloaded_copy_and_its_key_go_with_the_message_the_conversation_and_
     let (path, _) = file(folder.path(), "keep.txt", 100);
     let (a, b) = (pair.a, pair.b);
     let ben_id = pair.ann.member(a, "ben").await;
+
+    // A moderator takes ben's message away, and the copy the moderator's own app fetched goes with it.
+    let group = conversation(&pair, "moderated", false).await;
+    send(&pair.ben, b, group, "removed", std::slice::from_ref(&path));
+    let copy = fetched(&pair.ann, a, group, "removed").await.remove(0);
+    let found = message(&pair.ann, a, group, "removed", "there", |_| true).await;
+    pair.ann.act(
+        a,
+        OrgAction::Remove {
+            conversation: group,
+            message: found.key,
+        },
+    );
+    pair.ann
+        .until("the moderator's copy is gone", |_| {
+            (!copy.exists()).then_some(())
+        })
+        .await;
 
     for event in [
         "deleted by its sender",
@@ -1415,6 +1434,13 @@ async fn a_backup_taken_while_running_restores_into_a_new_folder_and_clients_car
     })
     .await
     .expect("both are back");
+    // The server knows them a moment before they have read its answer.
+    for (who, account) in [(&pair.ann, pair.a), (&pair.ben, pair.b)] {
+        who.until("online again", |s| {
+            (in_account(s, account)?.connection == Connection::Online).then_some(())
+        })
+        .await;
+    }
 
     let got = download(&pair, "before").await;
     let Transfer::Local(got) = got else {

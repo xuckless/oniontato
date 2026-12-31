@@ -12,7 +12,7 @@ use oniontato_admin_api::server_config::Certificate;
 use oniontato_admin_api::{
     CONTENT_TYPE, CertificateFiles, DashboardAccess, NewOrg, PATH, prost::Message as _,
 };
-use oniontato_server::{App, admin, config::Config, router};
+use oniontato_server::{App, admin, config::Config, reach::Relayed, router};
 use tempfile::TempDir;
 use tower::ServiceExt as _;
 
@@ -45,6 +45,8 @@ const ROUTES: [(Method, &str); 23] = [
 
 const HERE: &str = "127.0.0.1:50000";
 const ELSEWHERE: &str = "203.0.113.9:50000";
+/// Another computer, marked as the server marks what its relay tunnel brings.
+const RELAYED: &str = "203.0.113.7:50000";
 
 #[derive(Clone, Copy, Debug)]
 enum Token {
@@ -96,7 +98,10 @@ impl Server {
             name: "home".into(),
             description: String::new(),
         };
-        let request = request.body(Body::from(body.encode_to_vec())).unwrap();
+        let mut request = request.body(Body::from(body.encode_to_vec())).unwrap();
+        if peer.ip().to_string() == "203.0.113.7" {
+            request.extensions_mut().insert(Relayed);
+        }
         router(self.app.clone())
             .oneshot(request)
             .await
@@ -174,6 +179,14 @@ async fn every_route_answers_only_who_may_ask() {
             Token::Right,
             ELSEWHERE,
             None,
+        ),
+        (
+            "through the relay, open",
+            Network,
+            true,
+            Token::Right,
+            RELAYED,
+            Some(StatusCode::FORBIDDEN),
         ),
     ];
     for (name, access, certificate, token, peer, refusal) in rows {

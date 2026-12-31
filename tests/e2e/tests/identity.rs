@@ -9,7 +9,7 @@ use common::{PATIENCE, Person, Server, in_account};
 use oniontato_client_core::{
     AccountId, Action, AppState, Id,
     action::{OrgAction, Picture},
-    state::{Body, Connection, ConversationKind, Join, Link, Membership, Role, Transfer},
+    state::{Body, Connection, ConversationKind, Join, Link, Lock, Membership, Role, Transfer},
 };
 use oniontato_policy::{Value, keys};
 use oniontato_protocol::{Attachment, InviteLink, prost::Message as _};
@@ -47,7 +47,10 @@ async fn eventually(what: &str, holds: impl Fn() -> bool) {
 
 /// Links `new` to the account `old` is signed in to.
 async fn link(old: (&Person, AccountId), new: &Person, invite: String) -> AccountId {
-    new.client.send(Action::StartLink { invite });
+    new.client.send(Action::StartLink {
+        invite,
+        session_only: false,
+    });
     let code = new
         .until("the link code", |s| match &s.link {
             Link::Showing { code, .. } => Some(code.clone()),
@@ -355,6 +358,7 @@ async fn a_join_that_is_not_finished_leaves_nothing_on_disk() {
             username: ben.name.into(),
             display_name: ben.name.into(),
             rules: String::new(),
+            session_only: false,
         });
     };
     // Cancelled while the server is silent: the database that was begun goes.
@@ -419,6 +423,7 @@ fn enter(who: &Person, link: &str, rules: &str) {
         username: who.name.into(),
         display_name: who.name.into(),
         rules: rules.into(),
+        session_only: false,
     });
 }
 
@@ -625,7 +630,10 @@ async fn a_new_device_waits_for_approval_where_the_org_asks_it() {
     for accepted in [false, true] {
         let second = Person::new("benedict.q");
         let invite = dead_first(&server.invite("home").await);
-        second.client.send(Action::StartLink { invite });
+        second.client.send(Action::StartLink {
+            invite,
+            session_only: false,
+        });
         let code = second
             .until("the link code", |s| match &s.link {
                 Link::Showing { code, .. } => Some(code.clone()),
@@ -809,4 +817,190 @@ async fn roles_guests_and_the_orgs_looks_reach_everyone() {
         in_account(s, b)?.org_banner.is_none().then_some(())
     })
     .await;
+}
+
+/// The last thing the person was told went wrong, once it holds `word`.
+async fn told(who: &Person, word: &str) {
+    who.until(&format!("being told about {word:?}"), |s| {
+        s.notices
+            .iter()
+            .any(|n| n.problem && n.text.contains(word))
+            .then_some(())
+    })
+    .await;
+}
+
+async fn locked(who: &Person, lock: Lock) {
+    who.until("the lock", |s| (s.lock == lock).then_some(()))
+        .await;
+}
+
+fn pin(old: &str, new: &str) -> Action {
+    Action::SetPin {
+        old: old.into(),
+        new: new.into(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lock_and_clear_until_the_pin() {
+    let server = Server::start().await;
+    let owner = server.org("home").await;
+    let (ann, ben) = (Person::new("annabell.q"), Person::new("benedict.q"));
+    let a = ann.join(owner).await;
+    let b = ben.join(server.invite("home").await).await;
+    let chat = direct((&ann, a), (&ben, b)).await;
+
+    ben.client.send(Action::Lock);
+    told(&ben, "Set a PIN").await;
+    ben.client.send(pin("", "12"));
+    told(&ben, "at least 4").await;
+    ben.client.send(pin("", "1234"));
+    locked(&ben, Lock::Open).await;
+    // Changing it takes the old one.
+    ben.client.send(pin("9999", "5678"));
+    told(&ben, "not right").await;
+    ben.client.send(pin("1234", "5678"));
+    ben.client.send(Action::Lock);
+    ben.until("everything cleared", |s| {
+        (s.lock == Lock::Locked && s.accounts.is_empty()).then_some(())
+    })
+    .await;
+    ann.say(a, chat, "while you were locked");
+    ben.client.send(Action::Unlock { pin: "1234".into() });
+    told(&ben, "not right").await;
+    ben.say(b, chat, "from a locked app");
+    told(&ben, "Unlock the app first").await;
+    ben.client.send(Action::Unlock { pin: "5678".into() });
+    ben.reads(b, chat, "while you were locked").await;
+
+    // A restart starts locked, with nothing connected.
+    let Person { client, dir, name } = ben;
+    drop(client);
+    let ben = Person {
+        client: Person::client(dir.path()),
+        dir,
+        name,
+    };
+    ben.until("locked at the start", |s| {
+        (s.lock == Lock::Locked && s.accounts.is_empty()).then_some(())
+    })
+    .await;
+    ben.client.send(Action::Unlock { pin: "5678".into() });
+    ben.reads(b, chat, "while you were locked").await;
+    ben.client.send(pin("5678", ""));
+    locked(&ben, Lock::Off).await;
+
+    // An org that asks for a PIN is closed to an app without one.
+    set((&ann, a), &[(keys::SECURITY_APP_LOCK, Value::Flag(true))]).await;
+    // Ann set it without having a PIN, so she needs one too from here on.
+    ann.say(a, chat, "not without a PIN");
+    told(&ann, "asks for a PIN").await;
+    ben.until("the requirement", |s| {
+        s.needs_pin(in_account(s, b)?).then_some(())
+    })
+    .await;
+    ben.say(b, chat, "nor me");
+    told(&ben, "asks for a PIN").await;
+    ben.client.send(pin("", "4321"));
+    locked(&ben, Lock::Open).await;
+    ann.client.send(pin("", "4321"));
+    locked(&ann, Lock::Open).await;
+    ben.say(b, chat, "with a PIN");
+    ann.reads(a, chat, "with a PIN").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_only_account_leaves_no_trace() {
+    let server = Server::start().await;
+    let owner = server.org("home").await;
+    let ann = Person::new("annabell.q");
+    let a = ann.join(owner).await;
+    let ben = Person::new("benedict.q");
+    ben.client.send(Action::Join {
+        link: server.invite("home").await,
+        username: ben.name.into(),
+        display_name: ben.name.into(),
+        rules: String::new(),
+        session_only: true,
+    });
+    let b = connected(&ben, "in", |c| *c == Connection::Online).await;
+    assert!(in_account(&ben.client.state(), b).unwrap().session_only);
+    let chat = direct((&ann, a), (&ben, b)).await;
+    let outbox = tempfile::tempdir().unwrap();
+    let source = outbox.path().join("notes.txt");
+    std::fs::write(&source, b"notes").unwrap();
+    ann.act(
+        a,
+        OrgAction::Send {
+            conversation: chat,
+            text: "take this".into(),
+            reply_to: None,
+            files: vec![source],
+        },
+    );
+    let message = ben.reads(b, chat, "take this").await;
+    let Body::Text { files: sent, .. } = &message.body else {
+        panic!("{message:?}")
+    };
+    ben.act(
+        b,
+        OrgAction::Download {
+            conversation: chat,
+            message: message.key,
+            file: sent[0].id,
+        },
+    );
+    told(&ben, "written to disk").await;
+
+    // It outlasts a lock, and there is still nothing of it on disk.
+    ben.client.send(pin("", "1234"));
+    ben.client.send(Action::Lock);
+    locked(&ben, Lock::Locked).await;
+    ann.say(a, chat, "still there?");
+    ben.client.send(Action::Unlock { pin: "1234".into() });
+    ben.reads(b, chat, "still there?").await;
+    ben.say(b, chat, "still here");
+    ann.reads(a, chat, "still here").await;
+    let kept = |dir: &Path| -> Vec<PathBuf> {
+        let mut kept = files(dir);
+        kept.retain(|path| !path.to_string_lossy().contains("client.db"));
+        kept
+    };
+    assert_eq!(kept(ben.dir.path()), Vec::<PathBuf>::new());
+    let folders = std::fs::read_dir(ben.dir.path())
+        .unwrap()
+        .filter(|entry| entry.as_ref().is_ok_and(|e| e.path().is_dir()));
+    assert_eq!(folders.count(), 0, "nothing was downloaded");
+
+    // Closing the app signs the device out.
+    let Person { client, dir, name } = ben;
+    ann.act(
+        a,
+        OrgAction::Open(oniontato_client_core::state::OrgPage::People),
+    );
+    drop(client);
+    let devices = async || {
+        let members = server
+            .admin(
+                reqwest::Method::GET,
+                "orgs/home/members",
+                serde_json::json!(null),
+            )
+            .await;
+        let of_ben = members
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["username"] == name);
+        of_ben.unwrap()["devices"].as_u64().unwrap()
+    };
+    tokio::time::timeout(PATIENCE, async {
+        while devices().await != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the device is signed out");
+    assert_eq!(kept(dir.path()), Vec::<PathBuf>::new());
 }

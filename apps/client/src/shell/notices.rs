@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use oniontato_client_core::{
     AccountId, Action, Id,
-    state::{Account, AppState, CallPhase, Conversation, OrgPage, Privacy, Route},
+    state::{Account, AppState, CallPhase, Conversation, NotificationText, OrgPage, Route},
 };
 use parallax::{
     gpui::{App, TaskExt as _, Window},
@@ -94,19 +94,20 @@ impl Announcer {
             .map(|n| n.id)
             .fold(self.toasted, u64::max);
 
-        let with_text =
-            now.settings.notifications_show_text && now.settings.privacy != Privacy::Private;
         for (account, conversation) in arrivals(&self.seen, &now, window.is_window_active()) {
-            let text = conversation
-                .last_message
-                .as_ref()
-                .filter(|_| with_text)
-                .map(|m| m.text.clone());
-            let notification = Notification::new(
-                tag(account.id, conversation.id),
-                format!("{} · {}", conversation.title, account.org_name),
-            )
-            .body(text.unwrap_or_else(|| "New message".to_owned()));
+            let title = format!("{} · {}", conversation.title, account.org_name);
+            let last = conversation.last_message.as_ref();
+            let (title, body) = match now.notification_text(account) {
+                NotificationText::Full => (title, last.map(|m| m.text.clone())),
+                NotificationText::Sender => {
+                    let from = last.and_then(|m| account.members.get(&m.sender));
+                    let body = from.map(|m| format!("New message from {}", m.display_name));
+                    (title, body)
+                }
+                NotificationText::Hidden => ("Oniontato".to_owned(), None),
+            };
+            let notification = Notification::new(tag(account.id, conversation.id), title)
+                .body(body.unwrap_or_else(|| "New message".to_owned()));
             parallax_notifications::show(notification, cx).detach_and_log_err(cx);
         }
         let ringing = now

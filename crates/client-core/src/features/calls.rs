@@ -304,7 +304,9 @@ fn connect(
                 credential: s.credential.clone(),
             })
             .collect(),
-        relay_only: ctx.state().settings.privacy == Privacy::Private
+        relay_only: ctx
+            .me()
+            .is_some_and(|me| ctx.state().privacy(&me) == Privacy::Private)
             || policy.text(keys::CALLS_ROUTE) == "server",
         max_height: u32::try_from(policy.number(keys::CALLS_MAX_VIDEO_HEIGHT)).unwrap_or(u32::MAX),
         max_fps: u32::try_from(policy.number(keys::CALLS_MAX_VIDEO_FPS)).unwrap_or(u32::MAX),

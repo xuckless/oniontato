@@ -139,18 +139,68 @@ pub(crate) struct Newcomer {
     pub device_name: String,
     /// What the person accepted.
     pub rules: String,
+    pub session_only: bool,
 }
 
-/// An account that isn't finished leaves nothing on disk, also when the attempt is cancelled.
-pub(crate) struct Unfinished(Option<(PathBuf, AccountId)>);
+/// A new account that is ready to run.
+pub(crate) struct Joined {
+    pub account: AccountId,
+    /// Its store, when it is in memory only.
+    pub kept: Option<(Db, Core)>,
+}
 
-impl Unfinished {
-    pub(crate) fn new(dir: &Path, account: AccountId) -> Self {
-        Self(Some((dir.to_owned(), account)))
+/// A store being filled for a new account: a database in the data folder, or one in memory that leaves no trace.
+pub(crate) struct Begun {
+    pub db: Db,
+    pub core: Core,
+    account: AccountId,
+    session_only: bool,
+    unfinished: Unfinished,
+}
+
+impl Begun {
+    pub(crate) fn new(dir: &Path, key: &[u8; 32], session_only: bool) -> Result<Self, Error> {
+        let account = AccountId(random()?);
+        let (db, core, unfinished) = match session_only {
+            true => (
+                Db::in_memory(key)?,
+                Core::open(key, Vec::new())?,
+                Unfinished(None),
+            ),
+            false => {
+                let unfinished = Unfinished::new(dir, account);
+                let (db, core) = open(dir, key, account)?;
+                (db, core, unfinished)
+            }
+        };
+        Ok(Self {
+            db,
+            core,
+            account,
+            session_only,
+            unfinished,
+        })
     }
 
     /// It is all there.
-    pub(crate) fn keep(&mut self) {
+    pub(crate) fn done(mut self) -> Joined {
+        self.unfinished.keep();
+        Joined {
+            account: self.account,
+            kept: self.session_only.then_some((self.db, self.core)),
+        }
+    }
+}
+
+/// An account that isn't finished leaves nothing on disk, also when the attempt is cancelled.
+struct Unfinished(Option<(PathBuf, AccountId)>);
+
+impl Unfinished {
+    fn new(dir: &Path, account: AccountId) -> Self {
+        Self(Some((dir.to_owned(), account)))
+    }
+
+    fn keep(&mut self) {
         self.0 = None;
     }
 }
@@ -186,23 +236,19 @@ pub(crate) fn sweep(dir: &Path, key: &[u8; 32], listed: &[AccountId]) -> Result<
     Ok(())
 }
 
-/// Registers and writes the new account to disk. On failure nothing stays behind.
-pub(crate) async fn register(
-    dir: &Path,
-    key: &[u8; 32],
-    who: Newcomer,
-) -> Result<AccountId, Error> {
-    let account = AccountId(random()?);
+/// Registers and writes the new account to its store. On failure nothing stays behind.
+pub(crate) async fn register(dir: &Path, key: &[u8; 32], who: Newcomer) -> Result<Joined, Error> {
     let to = invite(&who.link)?;
-    let mut unfinished = Unfinished::new(dir, account);
-    let (db, mut core) = open(dir, key, account)?;
+    let mut begun = Begun::new(dir, key, who.session_only)?;
     let mut greeted = net::greet(&to.addresses, &to.org, &to.server_key).await?;
     let org_id = Id::from_slice(&greeted.challenge.org_id)
         .ok_or(Error::Protocol)?
         .0;
-    let new = core.create_account(org_id)?;
+    let new = begun.core.create_account(org_id)?;
     let device_id = new.device.device_id.to_vec();
-    let signature = core.sign_challenge(&greeted.challenge, &greeted.client_nonce)?;
+    let signature = begun
+        .core
+        .sign_challenge(&greeted.challenge, &greeted.client_nonce)?;
     let register = protocol::Register {
         invite_code: to.code,
         username: who.username.trim().to_lowercase(),
@@ -232,11 +278,11 @@ pub(crate) async fn register(
         .await?
     {
         // The account is kept: its socket waits for the admin, and signs in when let in.
-        server_frame::Body::JoinPending(_) => db.persist(&mut core)?,
+        server_frame::Body::JoinPending(_) => begun.db.persist(&mut begun.core)?,
         body => {
             let session = reply!(body, Session)?;
             let me = session.me.ok_or(Error::Protocol)?;
-            introduce(&db, &mut core, &mut facts, &me)?;
+            introduce(&begun.db, &mut begun.core, &mut facts, &me)?;
             facts.token = session.token;
             facts.policy = protocol::Policy {
                 settings: session.policy,
@@ -244,9 +290,8 @@ pub(crate) async fn register(
             .encode_to_vec();
         }
     }
-    facts.save(&db)?;
-    unfinished.keep();
-    Ok(account)
+    facts.save(&begun.db)?;
+    Ok(begun.done())
 }
 
 /// Who the server says this account is, noted at its first session.

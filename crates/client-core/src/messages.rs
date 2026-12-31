@@ -434,7 +434,10 @@ async fn deliver(
         let content = protocol::Content::decode(bytes).map_err(|_| Error::Protocol)?;
         send.epoch = epoch;
         send.ciphertext = ctx
-            .crypto(|core| core.encrypt(conversation.0, &content))?
+            .crypto(|core| {
+                core.set_padding(ctx.me().is_none_or(|me| ctx.state().pads(&me)));
+                core.encrypt(conversation.0, &content)
+            })?
             .into();
     }
     let body = client_frame::Body::SendMessage(send);

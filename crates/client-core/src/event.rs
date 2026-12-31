@@ -8,15 +8,18 @@ use tokio::sync::mpsc;
 use crate::{
     AccountId, Action, Id,
     features::FeatureEvent,
-    state::{Account, Connection, Conversation, Join, Link, LocalSettings, Member, Message, Older},
+    join::Joined,
+    state::{
+        Account, Connection, Conversation, Join, Link, LocalSettings, Lock, Member, Message, Older,
+    },
 };
 
 /// Everything the engine takes in, in one queue.
 pub(crate) enum Input {
     Action(Action),
     Event(Event),
-    /// An account is on disk and ready to run.
-    Start(AccountId),
+    /// An account is ready to run.
+    Start(Box<Joined>),
     /// The interface let go of the client.
     Stop,
 }
@@ -29,6 +32,7 @@ pub(crate) enum Event {
     },
     Join(Join),
     Link(Link),
+    Lock(Lock),
     /// An account as loaded from disk.
     Account(Box<Account>),
     Change(AccountId, Change),

@@ -172,6 +172,7 @@ impl Person {
             username: self.name.into(),
             display_name: self.name.into(),
             rules: String::new(),
+            session_only: false,
         });
         self.until("joining", |s| {
             s.accounts

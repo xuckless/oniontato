@@ -19,7 +19,7 @@ use crate::{
     features, messages,
     net::Conn,
     reducer,
-    state::{Account, AppState, Call, CallPhase, OrgPage, Trust},
+    state::{Account, AppState, Call, CallPhase, OrgPage, Privacy, Trust},
 };
 
 const ORG: [u8; 16] = [9; 16];
@@ -77,6 +77,8 @@ struct Server {
     epoch: u64,
     /// How many members each lookup asked for.
     asked: Vec<usize>,
+    /// The size of each message sent.
+    sent: Vec<usize>,
 }
 
 impl Server {
@@ -112,6 +114,10 @@ impl Server {
                 self.welcomed
                     .extend(commit.welcome_device_ids.iter().map(|id| id.to_vec()));
                 S::CommitAccepted(protocol::CommitAccepted { epoch: self.epoch })
+            }
+            C::SendMessage(message) => {
+                self.sent.push(message.ciphertext.len());
+                S::MessageAccepted(protocol::MessageAccepted::default())
             }
             _ => S::Ack(protocol::Ack {}),
         }
@@ -560,4 +566,44 @@ async fn the_server_cannot_write_into_an_encrypted_conversation() {
     };
     messages::apply(&scene.ctx, vec![event]).await.unwrap();
     assert!(scene.ctx.db.scan(Table::Messages).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn messages_are_padded_where_the_org_or_the_person_asks() {
+    for (pad, own, padded) in [
+        (true, Privacy::Standard, true),
+        (false, Privacy::Standard, false),
+        (false, Privacy::Private, true),
+    ] {
+        let scene = Scene::new("warn");
+        let (result, _) = scene
+            .lets_in(vec![scene.me.clone(), scene.ben.clone()])
+            .await;
+        result.unwrap();
+        scene.shown();
+        scene.states.send_modify(|state| {
+            let state = Arc::make_mut(state);
+            state.settings.privacy = own;
+            let account = Arc::make_mut(&mut state.accounts[0]);
+            let mut policy = (*account.policy).clone();
+            policy
+                .set(keys::SECURITY_PAD_MESSAGES, Value::Flag(pad))
+                .unwrap();
+            account.policy = Arc::new(policy);
+        });
+        for length in [1, 100] {
+            let action = OrgAction::Send {
+                conversation: ROOM,
+                text: "a".repeat(length),
+                reply_to: None,
+                files: Vec::new(),
+            };
+            client::do_job(&scene.ctx, Job::Action(action))
+                .await
+                .unwrap();
+        }
+        let sent = scene.server.lock().unwrap().sent.clone();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0] == sent[1], padded, "{pad} {own:?}: {sent:?}");
+    }
 }

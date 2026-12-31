@@ -7,10 +7,10 @@ use oniontato_protocol::{self as protocol, client_frame, server_frame};
 use tokio::time::timeout;
 
 use crate::{
-    AccountId, Id, conversations,
-    ctx::{Ctx, Error, now, random, reply},
+    Id, conversations,
+    ctx::{Ctx, Error, now, reply},
     event::{Emit, Event},
-    join::{self, Facts, Unfinished},
+    join::{self, Begun, Facts, Joined},
     net,
     state::Link,
 };
@@ -21,20 +21,19 @@ pub(crate) async fn start(
     key: [u8; 32],
     invite: String,
     device_name: String,
+    session_only: bool,
     emit: Emit,
-) -> Result<AccountId, Error> {
-    let account = AccountId(random()?);
+) -> Result<Joined, Error> {
     let say = |link| emit.send(Event::Link(link));
     let result = async {
         let to = join::invite(&invite)?;
-        let mut unfinished = Unfinished::new(&dir, account);
-        let (db, mut core) = join::open(&dir, &key, account)?;
+        let mut begun = Begun::new(&dir, &key, session_only)?;
         let greeted = net::greet(&to.addresses, &to.org, &to.server_key).await?;
         let greeted_org = Id::from_slice(&greeted.challenge.org_id)
             .ok_or(Error::Protocol)?
             .0;
         let mut socket = greeted.socket;
-        let started = core.link_start(
+        let started = begun.core.link_start(
             to.addresses.clone(),
             to.org.clone(),
             &to.server_key,
@@ -65,9 +64,9 @@ pub(crate) async fn start(
             .map_err(|_| Error::Invalid("The code has expired."))??;
         say(Link::Working);
 
-        let (identity, known) = core.link_finish(&offered, greeted_org)?;
-        conversations::keep_known(&db, known)?;
-        db.persist(&mut core)?;
+        let (identity, known) = begun.core.link_finish(&offered, greeted_org)?;
+        conversations::keep_known(&begun.db, known)?;
+        begun.db.persist(&mut begun.core)?;
         let org = greeted.challenge.org.unwrap_or_default();
         Facts {
             addresses: to.addresses,
@@ -79,9 +78,8 @@ pub(crate) async fn start(
             device_id: identity.device_id,
             ..Facts::default()
         }
-        .save(&db)?;
-        unfinished.keep();
-        Ok(account)
+        .save(&begun.db)?;
+        Ok(begun.done())
     }
     .await;
     if result.is_ok() {

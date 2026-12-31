@@ -2,6 +2,8 @@
 
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
+use oniontato_policy::keys;
+
 use crate::{AccountId, Id};
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -15,6 +17,78 @@ pub struct AppState {
     pub call: Option<Call>,
     pub notices: Vec<Notice>,
     pub settings: LocalSettings,
+    pub lock: Lock,
+}
+
+/// The app lock.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Lock {
+    /// There is no PIN.
+    #[default]
+    Off,
+    Open,
+    /// Nothing is connected or shown until the PIN is given.
+    Locked,
+}
+
+/// How much a notification says, strictest last.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum NotificationText {
+    Full,
+    /// Who it is from.
+    Sender,
+    /// Only that there is something.
+    Hidden,
+}
+
+impl AppState {
+    /// The org wants a PIN before it is shown, and there is none.
+    pub fn needs_pin(&self, account: &Account) -> bool {
+        self.lock == Lock::Off && account.policy.flag(keys::SECURITY_APP_LOCK)
+    }
+
+    /// The person's level, or the org's if that is stricter.
+    pub fn privacy(&self, account: &Account) -> Privacy {
+        let least = match account.policy.text(keys::SECURITY_MIN_PRIVACY).as_str() {
+            "private" => Privacy::Private,
+            _ => Privacy::Standard,
+        };
+        self.settings.privacy.max(least)
+    }
+
+    /// Whether messages are padded to fixed sizes: where the org says so, and always at the private level.
+    pub fn pads(&self, account: &Account) -> bool {
+        account.policy.flag(keys::SECURITY_PAD_MESSAGES)
+            || self.privacy(account) == Privacy::Private
+    }
+
+    /// The strictest of what the person, the org and the privacy level allow.
+    pub fn notification_text(&self, account: &Account) -> NotificationText {
+        use NotificationText::{Full, Hidden, Sender};
+        let person = match self.settings.notifications_show_text {
+            true => Full,
+            false => Sender,
+        };
+        let org = match account
+            .policy
+            .text(keys::SECURITY_NOTIFICATION_TEXT)
+            .as_str()
+        {
+            "full" => Full,
+            "hidden" => Hidden,
+            _ => Sender,
+        };
+        let level = match self.privacy(account) {
+            Privacy::Standard => Full,
+            Privacy::Private => Sender,
+        };
+        let pin = if self.needs_pin(account) {
+            Hidden
+        } else {
+            Full
+        };
+        person.max(org).max(level).max(pin)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -98,6 +172,8 @@ pub struct Account {
     pub org_banner: Option<Arc<[u8]>>,
     pub address: String,
     pub connection: Connection,
+    /// Leaves no trace: nothing is written to disk, and the device is signed out when the app closes.
+    pub session_only: bool,
     pub me: Id,
     pub members: BTreeMap<Id, Member>,
     pub conversations: Vec<Conversation>,
@@ -408,7 +484,7 @@ pub struct Notice {
     pub problem: bool,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Privacy {
     #[default]
     Standard,

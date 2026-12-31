@@ -374,7 +374,7 @@ settings! {
         "Sign out when idle",
         "Ends a session after this long without use; 0 turns it off.",
         Kind::Number { min: 0, max: 720, unit: Unit::Hours }, DefaultValue::Number(0);
-    SECURITY_APP_LOCK = "security.app_lock", Security, Client, false,
+    SECURITY_APP_LOCK = "security.app_lock", Security, Client, true,
         "Require app lock",
         "Apps ask for biometrics or a PIN before showing this org.",
         Kind::Flag, DefaultValue::Flag(false);
@@ -398,15 +398,15 @@ settings! {
         "Failed sign-in limit",
         "Failed sign-ins allowed from one source in an hour.",
         Kind::Number { min: 1, max: 1000, unit: Unit::Count }, DefaultValue::Number(10);
-    SECURITY_NOTIFICATION_TEXT = "security.notification_text", Security, Client, false,
+    SECURITY_NOTIFICATION_TEXT = "security.notification_text", Security, Client, true,
         "Notification text",
         "How much of a message a notification shows.",
         Kind::Choice(NOTIFICATION), DefaultValue::Text("sender");
-    SECURITY_MIN_PRIVACY = "security.min_privacy", Security, Client, false,
+    SECURITY_MIN_PRIVACY = "security.min_privacy", Security, Client, true,
         "Lowest privacy level",
         "Private makes every app relay calls and skip previews and automatic downloads.",
         Kind::Choice(PRIVACY), DefaultValue::Text("standard");
-    SECURITY_PAD_MESSAGES = "security.pad_messages", Security, Client, false,
+    SECURITY_PAD_MESSAGES = "security.pad_messages", Security, Client, true,
         "Pad message sizes",
         "Apps round message sizes up so length tells less.",
         Kind::Flag, DefaultValue::Flag(true);

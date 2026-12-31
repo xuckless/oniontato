@@ -135,6 +135,7 @@ impl Welcome {
                             Variant::Ghost,
                             Action::StartLink {
                                 invite: link.clone(),
+                                session_only: false,
                             },
                         )
                         .disabled(link.is_empty())
@@ -163,6 +164,7 @@ impl Welcome {
                     username: username.clone(),
                     display_name: display_name.clone(),
                     rules: rules.clone(),
+                    session_only: false,
                 };
                 let label = if rules.is_empty() {
                     "Join"

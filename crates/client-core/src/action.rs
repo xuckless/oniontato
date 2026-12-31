@@ -31,11 +31,14 @@ pub enum Action {
         display_name: String,
         /// The rules the person was shown and accepted; empty when there were none.
         rules: String,
+        /// Nothing of this account is written to disk, and it ends when the app closes.
+        session_only: bool,
     },
     CancelJoin,
     /// This device wants into an existing account; `invite` is any link of the org or its address and slug.
     StartLink {
         invite: String,
+        session_only: bool,
     },
     ReadLinkCode {
         account: AccountId,
@@ -43,6 +46,18 @@ pub enum Action {
     },
     ApproveLink,
     CancelLink,
+
+    // The app lock
+    /// Sets or changes the PIN; an empty `new` removes it.
+    SetPin {
+        old: String,
+        new: String,
+    },
+    /// "Lock and clear": closes every connection and drops what was decrypted.
+    Lock,
+    Unlock {
+        pin: String,
+    },
 
     /// Everything inside one org.
     Org(AccountId, OrgAction),

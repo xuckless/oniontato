@@ -31,6 +31,7 @@ const PATIENCE: Duration = Duration::from_secs(20);
 struct World {
     dir: tempfile::TempDir,
     ca: pki::Authority,
+    listener: std::net::TcpListener,
     address: SocketAddr,
     limits: Limits,
     relay: Option<JoinHandle<()>>,
@@ -49,13 +50,14 @@ impl World {
         let dir = tempfile::tempdir().unwrap();
         let ca = pki::Authority::new();
         ca.issue(dir.path(), "relay", &[DOMAIN]);
-        let address = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
+        // Held for as long as the world lasts, so that a restarted relay finds its port still its own.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
         let mut world = Self {
             dir,
             ca,
+            listener,
             address,
             limits,
             relay: None,
@@ -72,7 +74,7 @@ impl World {
         let [cert, key] = ["relay.pem", "relay.key"].map(|file| self.dir.path().join(file));
         let certificate = Arc::new(CertFiles::open(cert, key).unwrap());
         let relay = Relay::new(DOMAIN, certificate, self.names(), self.limits.clone()).unwrap();
-        let listener = TcpListener::bind(self.address).await.unwrap();
+        let listener = TcpListener::from_std(self.listener.try_clone().unwrap()).unwrap();
         self.relay = Some(tokio::spawn(relay.serve(listener)));
     }
 

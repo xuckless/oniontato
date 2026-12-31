@@ -265,9 +265,7 @@ fn closing_the_window_says_once_that_the_app_runs_on(cx: &mut TestAppContext) {
                 screen.words()
             );
             // Not `click`, which would draw the window that is about to go.
-            let ok = screen.at("OK");
-            screen.cx.simulate_click(ok, Default::default());
-            screen.cx.run_until_parked();
+            screen.press_on("OK");
             assert_eq!(screen.cx.windows().len(), 0, "the window closes after");
             // What arrives from now on is told of.
             screen

@@ -10,21 +10,13 @@ use oniontato_admin_api::{DashboardAccess, Direct};
 use oniontato_server::{App, admin, config::Config, reach, router, stats};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::net::TcpStream;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 const PATIENCE: Duration = Duration::from_secs(10);
 /// A part of a file that does not exist.
 const FILE: &str = "/v2/files/00000000000000000000000000000000/0";
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
 
 /// This computer's address on its network: not loopback, yet it never leaves the computer.
 fn lan() -> IpAddr {
@@ -52,7 +44,9 @@ impl Drop for Server {
 impl Server {
     async fn start(configure: impl FnOnce(&mut Config)) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let port = free_port();
+        // The system picks the port, and nobody else can have it from then on.
+        let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
         let mut config = Config::default();
         config.0.listen = format!("0.0.0.0:{port}");
         config.0.data_dir = dir.path().to_string_lossy().into_owned();
@@ -61,15 +55,10 @@ impl Server {
         let kept = app.clone();
         let shared = app.clone();
         let serving = tokio::spawn(async move {
-            reach::serve(shared.clone(), router(shared)).await.unwrap();
+            let serving = router(shared.clone());
+            let served = reach::serve_on(shared, listener, serving, Default::default());
+            served.await.unwrap();
         });
-        timeout(PATIENCE, async {
-            while TcpStream::connect(("127.0.0.1", port)).await.is_err() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("the server listens");
         Self {
             app: kept,
             port,

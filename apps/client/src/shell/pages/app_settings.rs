@@ -20,7 +20,7 @@ use parallax_permissions::PermissionAnswer;
 use super::{action_button, confirmed_button, explained_button, follow, page};
 use crate::{
     background::{StartAtLogin, start_at_login},
-    shell::{KitPanel, Permitted, PinForm, learn_permission},
+    shell::{KitPanel, Permitted, PinForm, learn_permission, plugin_reachable},
     store,
 };
 
@@ -117,6 +117,9 @@ impl AppSettingsPage {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         // Read again when the window comes back: the person may have been to the system's settings.
         let read = |window: &mut Window, cx: &mut App| {
+            if !plugin_reachable() {
+                return;
+            }
             let asked = parallax_notifications::permission(window, cx);
             learn_permission(asked, cx);
         };

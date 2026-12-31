@@ -12,11 +12,14 @@ permissions:
   contents: read
 
 jobs:
-  test:
+  # Lint and tests run side by side on each system: cold, each needs most of the time the two took one after the other.
+  check:
+    name: ${{ matrix.part }} (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
+        part: [lint, test]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -25,14 +28,35 @@ jobs:
           sudo apt-get update && sudo apt-get install -y libclang-dev libfontconfig1-dev libfreetype-dev libglib2.0-dev
           libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev
       - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      # On a Mac `cargo parallax` compiles the notifications' Swift code, and cargo alone doesn't. No test calls it.
-      - run: cargo test --workspace --no-fail-fast
+        with:
+          key: ${{ matrix.part }}
+      - if: matrix.part == 'lint'
+        run: cargo fmt --all --check
+      - if: matrix.part == 'lint'
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - if: matrix.part == 'test'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+      # On a Mac `cargo parallax` compiles the notifications' Swift code, and cargo alone doesn't. The app calls it
+      # only from inside an app bundle, which no test program is.
+      - if: matrix.part == 'test'
+        run: cargo nextest run --workspace --no-fail-fast
         env:
           CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS: -Clink-arg=-Wl,-U,_parallax_notifications_call
-      - if: runner.os == 'macOS' && !cancelled()
-        run: cargo install cargo-parallax --version "^0.12" --locked && cargo parallax build macos
+      # nextest runs no examples in the documentation.
+      - if: matrix.part == 'test' && !cancelled()
+        run: cargo test --workspace --doc
+        env:
+          CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS: -Clink-arg=-Wl,-U,_parallax_notifications_call
+
+  package:
+    name: package (macos-latest)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo install cargo-parallax --version "^0.12" --locked && cargo parallax build macos
         working-directory: apps/client
 
   licences:

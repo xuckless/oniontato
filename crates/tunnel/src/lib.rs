@@ -315,11 +315,6 @@ async fn connected(
     let mut control = opener.open().await.map_err(|_| Error::Lost)?;
     control.write_all(&[wire::PING]).await?;
     let (mut control_read, mut control_write) = tokio::io::split(control);
-    status.send_replace(Status::Online {
-        host,
-        port: relay.port,
-    });
-
     let mut ping = tokio::time::interval_at(Instant::now() + options.heartbeat, options.heartbeat);
     let mut deadline = Instant::now() + dead;
     let mut byte = [0];
@@ -334,7 +329,17 @@ async fn connected(
             read = control_read.read(&mut byte) => match (read?, byte[0]) {
                 (0, _) => return Err(Error::Lost),
                 (_, wire::REVOKED) => return Err(Error::Refused(Refusal::Revoked)),
-                _ => deadline = Instant::now() + dead,
+                _ => {
+                    deadline = Instant::now() + dead;
+                    // The relay answers a ping only once it sends visitors this way: now the name is reachable.
+                    status.send_if_modified(|status| {
+                        let new = !matches!(status, Status::Online { .. });
+                        if new {
+                            *status = Status::Online { host: host.clone(), port: relay.port };
+                        }
+                        new
+                    });
+                }
             },
             Some(mut stream) = inbound.next() => {
                 let incoming = incoming.clone();

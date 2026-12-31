@@ -86,6 +86,10 @@ unwrap_used = "warn"
 [profile.dev]
 debug = "line-tables-only"
 
+# Unoptimised cryptography takes over a second for one commit of a large group, which tests and daily use both feel.
+[profile.dev.package."*"]
+opt-level = 2
+
 [profile.dev.package.sqzer-rav1d]
 opt-level = 3
 

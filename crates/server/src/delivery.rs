@@ -71,7 +71,8 @@ pub async fn send_commit(app: &Arc<App>, s: &Session, req: protocol::SendCommit)
             return Err(Error::bad_request("The commit is missing."));
         }
         // One made for an older list would leave out who joined since, or keep who left.
-        let current = listed(c, conversation)?
+        let now_listed = listed(c, conversation)?;
+        let current = now_listed
             .iter()
             .fold(Sha256::new(), |hash, device| hash.chain_update(device))
             .finalize();
@@ -102,6 +103,13 @@ pub async fn send_commit(app: &Arc<App>, s: &Session, req: protocol::SendCommit)
             params![conversation, room.epoch, print, now],
         )?;
         key_packages::spend(c, conversation, room.epoch)?;
+        for device in now_listed {
+            c.execute(
+                "INSERT INTO group_devices (conversation_id, device_id, listed_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (conversation_id, device_id) DO UPDATE SET listed_at = ?3",
+                params![conversation, device, now],
+            )?;
+        }
         let mut posts = Vec::new();
         // Before the first epoch nobody else holds the group.
         if req.epoch > 0 {

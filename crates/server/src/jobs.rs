@@ -12,7 +12,7 @@ use crate::{Error, audit, backup, conversations, files, policy};
 const EVERY: Duration = Duration::from_secs(60);
 
 /// What each retention setting, in days, deletes from one org (`?1`) once older than the cutoff (`?2`).
-const RETENTION: [(&str, &str); 5] = [
+const RETENTION: [(&str, &str); 6] = [
     (
         keys::RETENTION_UNDELIVERED_DAYS,
         "DELETE FROM mailbox WHERE created_at < ?2 AND device_id IN (SELECT id FROM devices WHERE org_id = ?1)",
@@ -24,6 +24,10 @@ const RETENTION: [(&str, &str); 5] = [
     (
         keys::RETENTION_UNDELIVERED_DAYS,
         "DELETE FROM commits WHERE created_at < ?2 AND conversation_id IN (SELECT id FROM conversations WHERE org_id = ?1)",
+    ),
+    (
+        keys::RETENTION_UNDELIVERED_DAYS,
+        "DELETE FROM group_devices WHERE listed_at < ?2 AND conversation_id IN (SELECT id FROM conversations WHERE org_id = ?1)",
     ),
     (
         keys::RETENTION_AUDIT_LOG_DAYS,

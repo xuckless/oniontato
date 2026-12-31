@@ -21,8 +21,11 @@ use crate::{
 };
 
 const MEMBERS_PAGE: u32 = 200;
-/// How much each member adds to the span in which devices take their turn at a commit.
-const TURN_MS: u32 = 20;
+/// How much each member adds to the span in which devices take their turn at a commit: about one turn each this far
+/// apart, which has to be longer than it takes to hear of another's commit. Whoever makes a change doesn't wait.
+const TURN_MS: u32 = 100;
+/// The longest span, so that a large group whose devices are mostly away doesn't wait long for one that is here.
+const TURNS_MS: u32 = 5000;
 /// How long a commit or a welcome that should be on its way may take.
 const PATIENCE: Duration = Duration::from_secs(30);
 /// By wire value, from `ROLE_GUEST` = 1.
@@ -291,7 +294,8 @@ pub(crate) async fn upsert(ctx: &Ctx, wire: protocol::Conversation) -> Result<Id
 
 /// This device's moment within a span that grows with the conversation.
 fn turn(wire: &protocol::Conversation) -> Result<Duration, Error> {
-    let span = TURN_MS * (wire.member_ids.len() as u32).max(1);
+    let members = (wire.member_ids.len() as u32).max(1);
+    let span = TURN_MS.saturating_mul(members).min(TURNS_MS);
     Ok(Duration::from_millis(
         (u32::from_le_bytes(random()?) % span).into(),
     ))
@@ -371,7 +375,7 @@ pub(crate) async fn devices(ctx: &Ctx, id: Id) -> Result<protocol::ConversationD
     let get = protocol::GetConversationDevices {
         conversation_id: id.0.to_vec().into(),
     };
-    let list = reply!(
+    let mut list = reply!(
         ctx.conn
             .request(client_frame::Body::GetConversationDevices(get))
             .await?,
@@ -400,9 +404,17 @@ pub(crate) async fn devices(ctx: &Ctx, id: Id) -> Result<protocol::ConversationD
             ));
         }
     }
+    // Those gone from the list are admitted only under the same keys.
+    let mut former = Vec::with_capacity(list.former.len());
+    for device in std::mem::take(&mut list.former) {
+        if owner_known(ctx, &identity.account_key, me, &device)? != Some(false) {
+            former.push(device);
+        }
+    }
+    list.former = former;
     // Only now: the certs are checked against these account keys.
     ctx.crypto(|core| core.set_devices(id.0, &list.devices))?;
-    for device in &list.devices {
+    for device in list.devices.iter().chain(&list.former) {
         let cert = device.device.as_ref().ok_or(Error::Protocol)?;
         ctx.db
             .write(Table::Devices, &cert.device_id, 0, &device.user_id)?;

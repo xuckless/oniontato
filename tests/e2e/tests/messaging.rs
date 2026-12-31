@@ -2,10 +2,13 @@
 
 mod common;
 
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
 
 use common::{
-    Seat, Server,
+    PATIENCE, Seat, Server,
     proxy::{Proxy, Verdict, events},
     said,
 };
@@ -15,7 +18,7 @@ use oniontato_client_core::{
     state::{AsideKind, Body, Connection, Delivery, Role},
 };
 use oniontato_policy::{DAY_MS, HOUR_MS, MINUTE_MS, Value, keys};
-use oniontato_protocol::{Event, event, server_frame};
+use oniontato_protocol::{ErrorCode, Event, event, server_frame};
 use oniontato_server::{
     jobs,
     limits::{Rates, per_hour, per_minute},
@@ -1434,7 +1437,6 @@ async fn the_signature_says_who_wrote_it_not_the_server() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "fails: five commits where four are expected, and too slow under load"]
 async fn fifty_people_change_a_group_without_a_storm() {
     let server = Server::start_limited(Rates {
         register: per_hour(1000),
@@ -1443,7 +1445,19 @@ async fn fifty_people_change_a_group_without_a_storm() {
     })
     .await;
     let owner = server.org("home").await;
-    let ann = Seat::new("ann", owner).await;
+    let proxy = Proxy::start(&server).await;
+    // Every commit that lost the race to another device.
+    let refused = Arc::new(AtomicUsize::new(0));
+    let count = refused.clone();
+    proxy.filter(move |frame| {
+        if let Some(server_frame::Body::Error(error)) = &frame.body
+            && matches!(error.code(), ErrorCode::StaleEpoch | ErrorCode::Conflict)
+        {
+            count.fetch_add(1, Ordering::Relaxed);
+        }
+        Verdict::Pass
+    });
+    let ann = Seat::new("ann", proxy.through(&owner)).await;
     ann.set(&[
         choice(keys::CHANNELS_DEFAULT_CHANNELS, ""),
         number(keys::CHANNELS_MAX_GROUP_MEMBERS, 100),
@@ -1452,15 +1466,27 @@ async fn fifty_people_change_a_group_without_a_storm() {
     let mut crowd = Vec::new();
     for i in 0..50 {
         let name: &'static str = format!("person{i}").leak();
-        crowd.push(Seat::new(name, server.invite("home").await).await);
+        let invite = proxy.through(&server.invite("home").await);
+        crowd.push(Seat::new(name, invite).await);
     }
+    // Nobody can be added before their key packages are up.
+    let without =
+        "SELECT count(*) FROM devices WHERE id NOT IN (SELECT device_id FROM key_packages)";
+    tokio::time::timeout(PATIENCE, async {
+        while stored(&server, without).await > 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("everyone's key packages arrive");
     let names: Vec<&str> = crowd[..49].iter().map(|seat| seat.person.name).collect();
     let group = ann.makes("crowd", None, &names).await;
     for seat in &crowd[..49] {
         seat.enters(group).await;
     }
     ann.says(group, "hello").await;
-    let packages = "SELECT min(n) FROM (SELECT count(*) n FROM key_packages GROUP BY device_id)";
+    let packages = "SELECT count(*) FROM key_packages WHERE device_id IN
+        (SELECT d.id FROM devices d JOIN users u ON u.id = d.user_id WHERE u.username = 'person49')";
     let before = stored(&server, packages).await;
     let last = ann.id("person49").await;
     for (add, remove, members) in [
@@ -1491,12 +1517,19 @@ async fn fifty_people_change_a_group_without_a_storm() {
     for seat in &crowd[..49] {
         seat.reads(group, "made it").await;
     }
-    // One commit made the group and one each change; one package was spent for each time someone was added.
+    // Each change has one commit that counts. Were every device to send its own, about 200 would be refused; as each
+    // waits a turn and the first one settles it, far fewer are.
+    let lost = refused.load(Ordering::Relaxed);
+    eprintln!("commits that lost the race: {lost}");
+    assert!(lost < 100, "a storm: {lost} commits lost the race");
+    // One commit made the group and one each change. A package was spent for each time they were added, and at most one
+    // more: claimed by a device that hadn't heard of the removal yet. Lost commits waste none.
     assert_eq!(
         stored(&server, "SELECT epoch FROM conversations WHERE kind = 2").await,
         4
     );
-    assert_eq!(before - stored(&server, packages).await, 2);
+    let spent = before - stored(&server, packages).await;
+    assert!((2..=3).contains(&spent), "{spent} packages spent");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1614,6 +1647,43 @@ async fn a_session_that_ran_out_is_renewed_and_nothing_is_lost() {
         ann.finds(direct, "it", |_| true).await.delivery,
         Delivery::Sent
     );
+}
+
+/// The commits a device missed name people who have left since.
+#[tokio::test(flavor = "multi_thread")]
+async fn someone_behind_follows_past_those_who_came_and_went() {
+    let server = Server::start().await;
+    let [ann, mut ben, cat] = Seat::org(&server, ["ann", "ben", "cat"]).await;
+    let group = ann.makes("pair", None, &["ben"]).await;
+    ben.enters(group).await;
+    ann.says(group, "before").await;
+    ben.reads(group, "before").await;
+    ben.person.stop();
+    let cat_id = ann.id("cat").await;
+    for (add, remove) in [(vec![cat_id], vec![]), (vec![], vec![cat_id])] {
+        let joins = !add.is_empty();
+        ann.act(OrgAction::ChangeMembers {
+            conversation: group,
+            add,
+            remove,
+        });
+        if joins {
+            cat.enters(group).await;
+            cat.says(group, "passing through").await;
+            ann.reads(group, "passing through").await;
+        } else {
+            cat.sees("cat out", |a| {
+                a.conversations.iter().all(|c| c.id != group).then_some(())
+            })
+            .await;
+        }
+    }
+    ann.says(group, "after").await;
+    ben.person.start();
+    ben.enters(group).await;
+    let passing = ben.reads(group, "passing through").await;
+    assert_eq!(passing.sender, ben.id("cat").await);
+    ben.reads(group, "after").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

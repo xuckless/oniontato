@@ -27,6 +27,14 @@ CREATE TABLE commits (
     PRIMARY KEY (conversation_id, epoch)
 );
 
+-- The devices a group's accepted commits were made for, kept as long as such a commit may be undelivered.
+CREATE TABLE group_devices (
+    conversation_id BLOB NOT NULL REFERENCES conversations (id) ON DELETE CASCADE,
+    device_id       BLOB NOT NULL REFERENCES devices (id) ON DELETE CASCADE,
+    listed_at       INTEGER NOT NULL,
+    PRIMARY KEY (conversation_id, device_id)
+);
+
 -- Devices that can't follow their group: they missed a commit for good, or left and came back before a commit took
 -- them out. They are not listed until the next commit has taken them out; then they are added again.
 CREATE TABLE lost_devices (

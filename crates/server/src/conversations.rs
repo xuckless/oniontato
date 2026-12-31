@@ -773,6 +773,40 @@ pub async fn pin_message(app: &Arc<App>, s: &Session, req: protocol::PinMessage)
     Ok(server_frame::Body::Conversation(conversation))
 }
 
+/// The devices of the current members, and those no longer listed that an accepted commit was made for.
+const DEVICES: [&str; 2] = [
+    "SELECT u.id, u.account_key, d.id, d.cert FROM conversation_members m
+     JOIN users u ON u.id = m.user_id JOIN devices d ON d.user_id = u.id
+     WHERE m.conversation_id = ?1 AND d.revoked_at IS NULL AND NOT EXISTS
+         (SELECT 1 FROM lost_devices l WHERE l.conversation_id = ?1 AND l.device_id = d.id)
+     ORDER BY u.id, d.id",
+    "SELECT u.id, u.account_key, d.id, d.cert FROM group_devices g
+     JOIN devices d ON d.id = g.device_id JOIN users u ON u.id = d.user_id
+     WHERE g.conversation_id = ?1 AND (d.revoked_at IS NOT NULL OR NOT EXISTS
+         (SELECT 1 FROM conversation_members m WHERE m.conversation_id = ?1 AND m.user_id = u.id)
+         OR EXISTS (SELECT 1 FROM lost_devices l WHERE l.conversation_id = ?1 AND l.device_id = d.id))
+     ORDER BY u.id, d.id",
+];
+
+fn devices_listed(
+    c: &Connection,
+    sql: &str,
+    conversation: [u8; 16],
+) -> Result<Vec<conversation_devices::One>, Error> {
+    let mut statement = c.prepare_cached(sql)?;
+    let rows = statement.query_map([conversation], |row| {
+        Ok(conversation_devices::One {
+            user_id: row.get::<_, Vec<u8>>(0)?.into(),
+            account_key: row.get::<_, Vec<u8>>(1)?.into(),
+            device: Some(protocol::DeviceCert {
+                device_id: row.get::<_, Vec<u8>>(2)?.into(),
+                cert: row.get::<_, Vec<u8>>(3)?.into(),
+            }),
+        })
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
 pub async fn get_conversation_devices(
     app: &Arc<App>,
     s: &Session,
@@ -780,28 +814,12 @@ pub async fn get_conversation_devices(
 ) -> Reply {
     let conversation = id16(&req.conversation_id)?;
     let user = s.user;
-    let (epoch, devices) = app
+    let (epoch, devices, former) = app
         .db
         .read(move |c| {
             let epoch = joined(c, conversation, user)?.epoch;
-            let mut statement = c.prepare(
-                "SELECT u.id, u.account_key, d.id, d.cert FROM conversation_members m
-                 JOIN users u ON u.id = m.user_id JOIN devices d ON d.user_id = u.id
-                 WHERE m.conversation_id = ?1 AND d.revoked_at IS NULL AND NOT EXISTS
-                     (SELECT 1 FROM lost_devices l WHERE l.conversation_id = ?1 AND l.device_id = d.id)
-                     ORDER BY u.id, d.id",
-            )?;
-            let rows = statement.query_map([conversation], |row| {
-                Ok(conversation_devices::One {
-                    user_id: row.get::<_, Vec<u8>>(0)?.into(),
-                    account_key: row.get::<_, Vec<u8>>(1)?.into(),
-                    device: Some(protocol::DeviceCert {
-                        device_id: row.get::<_, Vec<u8>>(2)?.into(),
-                        cert: row.get::<_, Vec<u8>>(3)?.into(),
-                    }),
-                })
-            })?;
-            Ok((epoch, rows.collect::<Result<Vec<_>, _>>()?))
+            let [current, former] = DEVICES.map(|sql| devices_listed(c, sql, conversation));
+            Ok((epoch, current?, former?))
         })
         .await?;
     Ok(server_frame::Body::ConversationDevices(
@@ -809,6 +827,7 @@ pub async fn get_conversation_devices(
             conversation_id: req.conversation_id,
             devices,
             epoch: epoch.cast_unsigned(),
+            former,
         },
     ))
 }

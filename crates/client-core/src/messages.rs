@@ -728,19 +728,33 @@ pub(crate) async fn flush(ctx: &Ctx) -> Result<(), Error> {
     Ok(())
 }
 
-/// Runs a call that checks leaves against the server's list, fetching the list if it turns out to be old.
+/// Runs a call that checks leaves against the server's list, fetching the list if it turns out to be old. A commit or
+/// welcome from before this device heard of a change names devices that have gone since: those the server says were
+/// listed are admitted, and taken out again at once, before anything more is encrypted.
 async fn listed<T>(
     ctx: &Ctx,
     conversation: Id,
     call: impl Fn(&mut Core) -> oniontato_crypto::Result<T>,
 ) -> Result<T, Error> {
-    match ctx.crypto(&call) {
-        Err(Error::Crypto(oniontato_crypto::Error::Unlisted)) => {
-            conversations::devices(ctx, conversation).await?;
-            ctx.crypto(&call)
-        }
-        result => result,
+    let unlisted = |result: &Result<T, Error>| {
+        matches!(
+            result,
+            Err(Error::Crypto(oniontato_crypto::Error::Unlisted))
+        )
+    };
+    let result = ctx.crypto(&call);
+    if !unlisted(&result) {
+        return result;
     }
+    let list = conversations::devices(ctx, conversation).await?;
+    let result = ctx.crypto(&call);
+    if !unlisted(&result) {
+        return result;
+    }
+    let once_listed = [list.devices, list.former].concat();
+    ctx.crypto(|core| core.set_devices(conversation.0, &once_listed))?;
+    ctx.later(Due::Reconcile(conversation), Duration::ZERO);
+    ctx.crypto(&call)
 }
 
 async fn incoming(ctx: &Ctx, event: protocol::Event, source: Source) -> Result<(), Error> {

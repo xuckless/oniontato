@@ -63,6 +63,8 @@ message ConversationDevices {
   bytes conversation_id = 1;
   repeated One devices = 2;
   uint64 epoch = 3;
+  // Those that are no longer listed but were when a commit was accepted: a device catching up meets them.
+  repeated One former = 4;
 }
 
 // MLS delivery. The server orders commits and never sees inside them. A device whose member list differs from the group

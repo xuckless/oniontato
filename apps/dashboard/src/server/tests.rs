@@ -332,14 +332,10 @@ fn stopping_keeps_the_window_working_and_quitting_waits(cx: &mut TestAppContext)
 
 /// The server, built by the cargo that built this test.
 fn built_server() -> PathBuf {
+    // Of the whole workspace, as the tests were built: for the one package alone cargo picks other features for what it
+    // depends on, and compiles most of it again, for minutes on a fresh computer.
     let built = Command::new(env!("CARGO"))
-        .args([
-            "build",
-            "-p",
-            "oniontato-server",
-            "--bin",
-            "oniontato-server",
-        ])
+        .args(["build", "--workspace", "--bin", "oniontato-server"])
         .arg("--message-format=json")
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .stderr(Stdio::inherit())

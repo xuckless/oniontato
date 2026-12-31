@@ -71,6 +71,12 @@ pub struct Here {
 }
 
 impl Here {
+    /// The server's settings as its folder holds them.
+    pub fn config(&self) -> Option<ServerConfig> {
+        let json = std::fs::read(self.data.join("server.json")).ok()?;
+        serde_json::from_slice(&json).ok()
+    }
+
     pub fn command(&self, subcommand: &str) -> Command {
         let mut command = Command::new(&self.program);
         command
@@ -234,9 +240,8 @@ impl Link {
                 Source::Typed(url, token) => Arc::new(Api::new(&url, &token)?),
                 // The child's admin API: plain HTTP on this computer, with the token the server made.
                 Source::Local(here) => {
-                    let port = std::fs::read(here.data.join("server.json"))
-                        .ok()
-                        .and_then(|json| serde_json::from_slice::<ServerConfig>(&json).ok())
+                    let port = here
+                        .config()
                         .and_then(|config| config.listen.rsplit_once(':')?.1.parse::<u16>().ok())
                         .unwrap_or(8443);
                     let output = here
@@ -280,4 +285,4 @@ pub fn start(here: Here) -> Answer<Host> {
 }
 
 #[cfg(test)]
-mod tests;
+pub mod tests;

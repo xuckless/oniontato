@@ -3,18 +3,19 @@
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use oniontato_admin_api::{
-    AuditLog, AuditRow, BackupRow, Backups, ChannelRow, Channels, InviteRow, Invites, MemberRow,
-    Members, OrgSummary, Orgs, PolicyValues, ServerConfig,
+    ApiError, AuditLog, AuditRow, BackupRow, Backups, ChannelRow, Channels, CreatedInvite,
+    InviteRow, Invites, MemberRow, Members, NewInvite, OrgSummary, Orgs, PolicyValues,
+    ServerConfig,
 };
 use oniontato_policy::Policy;
 use oniontato_ui_kit::policy_form::PolicyForm;
 use parallax::{gpui::Task, prelude::*};
 use parallax_app_storage::app_folders;
-use parallax_desktop_app_lifecycle::set_start_at_login;
 
 use crate::{
-    APP_ID, NAME,
-    api::{Answer, Api},
+    APP_ID,
+    api::{Answer, Api, plain},
+    computer::Computer,
     server::{self, Here, Host, Link, LinkEvent, Then},
 };
 
@@ -42,7 +43,8 @@ pub enum Data {
     Channels(Vec<ChannelRow>),
     Policy(PolicyValues),
     Audit(Vec<AuditRow>),
-    Backups(Vec<BackupRow>),
+    /// The backups, and the settings that say where they are.
+    Backups(Vec<BackupRow>, ServerConfig),
     /// Edited in place until saved.
     Config(ServerConfig),
 }
@@ -126,8 +128,8 @@ pub static PAGES: [PageRow; 9] = [
         title: "Backups",
         of_org: false,
         load: |api, _, _| {
-            api.get("backups")
-                .map(|list: Backups| Data::Backups(list.backups))
+            let list: Backups = api.get("backups")?;
+            Ok(Data::Backups(list.backups, api.get("config")?))
         },
     },
     PageRow {
@@ -138,10 +140,27 @@ pub static PAGES: [PageRow; 9] = [
     },
 ];
 
-/// A change asked of the server. It answers with an invite link when it made one.
-pub type Job = Arc<dyn Fn(&Api) -> Answer<Option<String>> + Send + Sync>;
+/// A change asked of the server. It answers with what is now to be shown.
+pub type Job = Arc<dyn Fn(&Api) -> Result<Shown, ApiError> + Send + Sync>;
+
+/// What the server handed over to be shown until the person moves on.
+#[derive(Default)]
+pub enum Shown {
+    #[default]
+    Nothing,
+    /// An invite just made for `org`, and what it was made with, for another like it.
+    Invite {
+        org: String,
+        made: CreatedInvite,
+        new: NewInvite,
+    },
+    BackupKey(String),
+}
 
 pub struct Dashboard {
+    computer: Computer,
+    /// Holds the computer awake for the server kept here, until it is dropped.
+    awake: Task<()>,
     /// Where a server of this computer's own lives, or why there is nowhere.
     here: Answer<Here>,
     pub link: Link,
@@ -152,8 +171,9 @@ pub struct Dashboard {
     /// Text fields and choices of the page shown, by id.
     pub drafts: BTreeMap<&'static str, SharedString>,
     pub picks: BTreeMap<&'static str, usize>,
-    pub invite_link: Option<String>,
-    pub notice: Option<String>,
+    pub shown: Shown,
+    /// What went wrong last, and the setting it names if it does.
+    pub notice: Option<ApiError>,
     pub form: Option<Entity<PolicyForm>>,
     /// Org settings changed and not yet saved.
     pub changes: Policy,
@@ -171,7 +191,7 @@ pub fn installed() -> Answer<Here> {
 }
 
 impl Dashboard {
-    pub fn new(here: Answer<Here>, cx: &mut Context<Self>) -> Self {
+    pub fn new(here: Answer<Here>, computer: Computer, cx: &mut Context<Self>) -> Self {
         cx.on_app_quit(|this: &mut Self, _| {
             this.quit();
             async {}
@@ -182,6 +202,8 @@ impl Dashboard {
             .as_ref()
             .is_ok_and(|here| here.data.join("oniontato.db").exists());
         let mut this = Self {
+            computer,
+            awake: Task::ready(()),
             here,
             link: Link::default(),
             page: Page::Overview,
@@ -190,7 +212,7 @@ impl Dashboard {
             before: None,
             drafts: BTreeMap::new(),
             picks: BTreeMap::new(),
-            invite_link: None,
+            shown: Shown::Nothing,
             notice: None,
             form: None,
             changes: Policy::default(),
@@ -262,6 +284,10 @@ impl Dashboard {
         self.link = std::mem::take(&mut self.link).on(event);
         if !was_up && matches!(self.link, Link::Up { .. }) {
             self.reload(cx);
+            self.stay_awake(cx);
+        }
+        if matches!(self.link, Link::Off { .. } | Link::Stopping { .. }) {
+            self.awake = Task::ready(());
         }
         if !was_stopping && matches!(self.link, Link::Stopping { .. }) {
             self.watch_stop(cx);
@@ -270,6 +296,39 @@ impl Dashboard {
         if start_again {
             self.run_here(cx);
         }
+        cx.notify();
+    }
+
+    /// For a server kept here whose settings ask for it: the computer stays awake while it runs.
+    fn stay_awake(&mut self, cx: &mut Context<Self>) {
+        let Link::Up {
+            host: Host::Child { here, .. },
+            ..
+        } = &self.link
+        else {
+            return;
+        };
+        if !here.config().is_some_and(|config| config.keep_awake) {
+            self.awake = Task::ready(());
+            return;
+        }
+        let ask = self.computer.stay_awake;
+        self.awake = cx.spawn(async move |this, cx| {
+            match cx.background_executor().spawn(async move { ask() }).await {
+                // Held until this task is dropped.
+                Ok(_held) => std::future::pending().await,
+                Err(problem) => {
+                    // Fails only when the dashboard is gone.
+                    let _ = this.update(cx, |this, cx| {
+                        this.problem(format!("This computer may still sleep: {problem}"), cx);
+                    });
+                }
+            }
+        });
+    }
+
+    pub fn problem(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
+        self.notice = Some(plain(message));
         cx.notify();
     }
 
@@ -317,7 +376,7 @@ impl Dashboard {
         self.page = page;
         self.before = None;
         self.notice = None;
-        self.invite_link = None;
+        self.shown = Shown::Nothing;
         self.reset(cx);
     }
 
@@ -357,7 +416,9 @@ impl Dashboard {
             let _ = this.update(cx, |this, cx| {
                 if let Ok(Data::Policy(values)) = &data {
                     let values: &PolicyValues = values;
-                    let shown = Policy::from_wire(&values.settings);
+                    let mut shown = Policy::from_wire(&values.settings);
+                    // What was changed and not yet saved stays on the form.
+                    shown.values.extend(this.changes.values.clone());
                     let dashboard = cx.weak_entity();
                     this.form = Some(cx.new(|_| {
                         PolicyForm::new(shown, move |key, value, _, cx| {
@@ -384,26 +445,31 @@ impl Dashboard {
         let work = cx.background_executor().spawn(async move {
             let done = job(&api)?;
             // So the org list is right at once, not at the next heartbeat.
-            Ok::<_, String>((done, api.get::<Orgs>("orgs")?.orgs))
+            Ok::<_, ApiError>((done, api.get::<Orgs>("orgs").map_err(plain)?.orgs))
         });
         cx.spawn(async move |this, cx| {
             let done = work.await;
             // Fails only when the dashboard is gone.
             let _ = this.update(cx, |this, cx| match done {
-                Ok((invite, orgs)) => {
+                Ok((shown, orgs)) => {
                     if let Link::Up { seen, .. } = &mut this.link {
                         seen.orgs = orgs;
                     }
                     this.notice = None;
-                    this.invite_link = invite;
+                    this.shown = shown;
                     this.reset(cx);
                 }
-                Err(problem) => {
-                    this.notice = Some(problem);
-                    // A refused policy must not stay on the form as if it held: ask again for what does.
+                Err(refused) => {
+                    // A refused value must not stay on the form as if it held, so ask again for what does. What else
+                    // was changed is kept when the server says which setting it was.
                     if matches!(this.load, Load::Ready(Data::Policy(_))) {
-                        this.reset(cx);
+                        match &refused.field {
+                            Some(key) => drop(this.changes.values.remove(key)),
+                            None => this.changes.values.clear(),
+                        }
+                        this.reload(cx);
                     }
+                    this.notice = Some(refused);
                     cx.notify();
                 }
             });
@@ -421,13 +487,12 @@ impl Dashboard {
             }
         );
         if child {
-            let at_login = set_start_at_login(NAME, config.start_at_login, cx);
+            let at_login = (self.computer.start_at_login)(config.start_at_login, cx);
             cx.spawn(async move |this, cx| {
                 if let Err(error) = at_login.await {
                     // Fails only when the dashboard is gone.
                     let _ = this.update(cx, |this, cx| {
-                        this.notice = Some(format!("Start at login can't be set: {error}"));
-                        cx.notify();
+                        this.problem(format!("Start at login can't be set: {error}"), cx);
                     });
                 }
             })
@@ -436,7 +501,7 @@ impl Dashboard {
         self.act(
             Arc::new(move |api| {
                 api.call::<ServerConfig>(reqwest::Method::PUT, "config", Some(&config))?;
-                Ok(None)
+                Ok(Shown::Nothing)
             }),
             cx,
         );

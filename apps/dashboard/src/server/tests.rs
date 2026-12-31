@@ -17,14 +17,15 @@ use tempfile::TempDir;
 
 use super::{GRACE, Here, Host, Link, LinkEvent, Process, Seen, Then, program, start};
 use crate::{
-    api::Api,
+    api::{Api, plain},
     dashboard::{Dashboard, Data, Load, Page},
+    page_tests::{self, stand_in},
 };
 
 /// Long enough for a build machine that is busy; reaching it is a failure.
 const PATIENCE: Duration = Duration::from_secs(60);
 
-fn until(what: &str, mut done: impl FnMut() -> bool) {
+pub fn until(what: &str, mut done: impl FnMut() -> bool) {
     let end = Instant::now() + PATIENCE;
     while !done() {
         assert!(Instant::now() < end, "gave up waiting: {what}");
@@ -257,7 +258,7 @@ fn stopping_keeps_the_window_working_and_quitting_waits(cx: &mut TestAppContext)
         let folder = TempDir::new().expect("a folder");
         let here = staying(folder.path(), on_term);
         let data = here.data.clone();
-        let dashboard = cx.new(|cx| Dashboard::new(Ok(here), cx));
+        let dashboard = cx.new(|cx| Dashboard::new(Ok(here), stand_in(), cx));
         dashboard.update(cx, |dashboard, cx| dashboard.run_here(cx));
         until("the script is up", || !pid(&data).is_empty());
         let first = pid(&data);
@@ -314,7 +315,7 @@ fn built_server() -> PathBuf {
 }
 
 /// A server's data folder that listens on ports of its own, on this computer only.
-fn own_folder(program: &Path) -> (TempDir, Here, u16) {
+pub fn own_folder(program: &Path) -> (TempDir, Here, u16) {
     let folder = TempDir::new().expect("a folder");
     let port = TcpListener::bind("127.0.0.1:0")
         .and_then(|free| free.local_addr())
@@ -334,6 +335,7 @@ fn own_folder(program: &Path) -> (TempDir, Here, u16) {
         dashboard_access: DashboardAccess::ThisComputer as i32,
         backup_every_hours: 24,
         backup_keep: 7,
+        backup_encrypted: true,
         log_level: "warn".into(),
         ..ServerConfig::default()
     };
@@ -374,12 +376,13 @@ fn a_real_server_is_kept_and_does_not_outlive_its_keeper(cx: &mut TestAppContext
     let program = built_server();
     the_dashboard_keeps_it(&program, cx);
     it_does_not_outlive_its_keeper(&program);
+    page_tests::walk(&program, cx);
 }
 
 fn the_dashboard_keeps_it(program: &Path, cx: &mut TestAppContext) {
     let (_folder, here, port) = own_folder(program);
     let kept = here.clone();
-    let dashboard = cx.new(|cx| Dashboard::new(Ok(kept), cx));
+    let dashboard = cx.new(|cx| Dashboard::new(Ok(kept), stand_in(), cx));
     assert!(!listening(port), "nothing runs before it was ever set up");
     dashboard.update(cx, |dashboard, cx| dashboard.run_here(cx));
     wait(cx, &dashboard, "the server answers", up);
@@ -393,7 +396,7 @@ fn the_dashboard_keeps_it(program: &Path, cx: &mut TestAppContext) {
     assert!(!listening(port), "off means the server is gone");
 
     // Set up before: the next dashboard starts it by itself.
-    let again = cx.new(|cx| Dashboard::new(Ok(here), cx));
+    let again = cx.new(|cx| Dashboard::new(Ok(here), stand_in(), cx));
     wait(cx, &again, "the server answers again", up);
     again.update(cx, |dashboard, _| dashboard.quit());
     assert!(!listening(port), "quitting waits for the server to be gone");
@@ -404,7 +407,7 @@ fn the_dashboard_keeps_it(program: &Path, cx: &mut TestAppContext) {
 fn a_server_that_ends_by_itself_is_told_with_the_end_of_its_log(cx: &mut TestAppContext) {
     let folder = TempDir::new().expect("a folder");
     let here = scripted(folder.path(), "echo the port is taken; exit 3");
-    let dashboard = cx.new(|cx| Dashboard::new(Ok(here), cx));
+    let dashboard = cx.new(|cx| Dashboard::new(Ok(here), stand_in(), cx));
     dashboard.update(cx, |dashboard, cx| dashboard.run_here(cx));
     let ended = |dashboard: &Dashboard| {
         matches!(&dashboard.link, Link::Off { problem: Some(problem) }
@@ -449,7 +452,7 @@ fn it_does_not_outlive_its_keeper(program: &Path) {
 /// A save the server refuses must leave no value on the form that the org does not have.
 #[gpui::test]
 fn a_refused_policy_is_asked_for_again(cx: &mut TestAppContext) {
-    let dashboard = cx.new(|cx| Dashboard::new(Err("nowhere".into()), cx));
+    let dashboard = cx.new(|cx| Dashboard::new(Err("nowhere".into()), stand_in(), cx));
     dashboard.update(cx, |dashboard, cx| {
         dashboard.link = Link::Up {
             host: attached("a"),
@@ -462,7 +465,7 @@ fn a_refused_policy_is_asked_for_again(cx: &mut TestAppContext) {
             .values
             .insert("a".into(), oniontato_policy::Value::Number(1));
         dashboard.act(
-            Arc::new(|_| Err("Your role does not allow this.".into())),
+            Arc::new(|_| Err(plain("Your role does not allow this."))),
             cx,
         );
     });
@@ -472,8 +475,8 @@ fn a_refused_policy_is_asked_for_again(cx: &mut TestAppContext) {
     });
     dashboard.read_with(cx, |dashboard, _| {
         assert_eq!(
-            dashboard.notice.as_deref(),
-            Some("Your role does not allow this.")
+            dashboard.notice,
+            Some(plain("Your role does not allow this."))
         );
         assert!(dashboard.changes.values.is_empty() && dashboard.form.is_none());
     });

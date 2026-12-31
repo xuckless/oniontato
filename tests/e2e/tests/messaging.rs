@@ -2232,10 +2232,21 @@ async fn a_device_left_behind_asks_to_be_added_again() {
     let cat = Seat::new("cat", server.invite("home").await).await;
     let group = ann.makes("pair", None, &["ben"]).await;
     ben.enters(group).await;
-    proxy.filter(|frame| {
+    // Ben hears of no commit, and gets no key package to make one of his own with.
+    // He was welcomed once; the next welcome takes him in again.
+    let welcomed = Arc::new(AtomicUsize::new(0));
+    let count = welcomed.clone();
+    proxy.filter(move |frame| {
+        if let Some(server_frame::Body::ClaimedKeyPackages(claimed)) = &mut frame.body {
+            claimed.packages.clear();
+        }
         for event in events(frame) {
-            if matches!(event.body, Some(event::Body::MlsCommit(_))) {
-                event.body = None;
+            match event.body {
+                Some(event::Body::MlsCommit(_)) => event.body = None,
+                Some(event::Body::MlsWelcome(_)) if event.conversation_id[..] == group.0 => {
+                    count.fetch_add(1, Ordering::Relaxed);
+                }
+                _ => {}
             }
         }
         Verdict::Pass
@@ -2246,10 +2257,10 @@ async fn a_device_left_behind_asks_to_be_added_again() {
         remove: vec![],
     });
     cat.enters(group).await;
-    // Ben out, then in again.
-    let epoch = || stored(&server, "SELECT epoch FROM conversations WHERE kind = 2");
+    // What he can't open tells him that he is behind. Ben out, then in again.
+    ann.says(group, "not for his old keys").await;
     tokio::time::timeout(PATIENCE * 6, async {
-        while epoch().await < 4 {
+        while welcomed.load(Ordering::Relaxed) == 0 {
             tokio::task::yield_now().await;
         }
     })

@@ -925,8 +925,8 @@ async fn the_org_settings_take_effect_and_refusals_are_in_words() {
     cat.act(OrgAction::OpenDirect(other));
     let cats = cat
         .person
-        .conversation(cat.account, "cat and ann", |c| {
-            c.kind == ConversationKind::Direct
+        .conversation(cat.account, "cat and ann, with its keys", |c| {
+            c.kind == ConversationKind::Direct && c.membership == Membership::Joined
         })
         .await;
     ann.knows(cats).await;

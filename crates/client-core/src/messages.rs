@@ -906,6 +906,8 @@ async fn incoming(ctx: &Ctx, event: protocol::Event, source: Source) -> Result<(
                 Ok(Received::Commit { .. }) => return Ok(()),
                 Err(Error::Crypto(error)) => {
                     log::warn!("a message did not open: {error}");
+                    // It may be of an epoch this device never heard of.
+                    ctx.later(Due::Reconcile(conversation), Duration::ZERO);
                     (sender, Vec::new())
                 }
                 Err(error) => return Err(error),

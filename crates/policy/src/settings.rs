@@ -374,9 +374,9 @@ settings! {
         "Sign out when idle",
         "Ends a session after this long without use; 0 turns it off.",
         Kind::Number { min: 0, max: 720, unit: Unit::Hours }, DefaultValue::Number(0);
-    SECURITY_APP_LOCK = "security.app_lock", Security, Client, false,
+    SECURITY_APP_LOCK = "security.app_lock", Security, Client, true,
         "Require app lock",
-        "Apps ask for biometrics or a PIN before showing this org.",
+        "Apps ask for a PIN before showing this org.",
         Kind::Flag, DefaultValue::Flag(false);
     SECURITY_WEB_CLIENT = "security.web_client", Security, Server, true,
         "Web client allowed",

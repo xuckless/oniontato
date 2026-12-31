@@ -694,6 +694,31 @@ async fn a_new_device_waits_for_approval_where_the_org_asks_it() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_request_taken_back_leaves_the_name_free() {
+    let server = Server::start().await;
+    let ann = Person::new("annabell.q");
+    let a = ann.join(server.org("home").await).await;
+    let admin = (&ann, a);
+    set(admin, &[(keys::JOINING_MODE, text("approval"))]).await;
+    let link = shared_link(admin).await;
+
+    for _ in 0..2 {
+        let ben = Person::new("benedict.q");
+        enter(&ben, &link, "");
+        let b = connected(&ben, "waiting", |c| *c == Connection::Waiting).await;
+        request(admin, "benedict.q").await;
+        ben.act(b, OrgAction::WithdrawRequest);
+        ben.until("the org forgotten", |s| s.accounts.is_empty().then_some(()))
+            .await;
+        ann.until("the request gone", |s| {
+            let requests = &in_account(s, a)?.join_requests;
+            requests.is_empty().then_some(())
+        })
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn roles_guests_and_the_orgs_looks_reach_everyone() {
     let server = Server::start().await;
     let owner = server.org("home").await;

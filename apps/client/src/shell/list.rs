@@ -6,11 +6,12 @@ use oniontato_client_core::{
     state::{Connection, Conversation, ConversationKind, Membership, OrgPage, Route},
 };
 use oniontato_ui_kit::{
-    avatar, count_badge, row, section_label,
+    avatar, count_badge, image_source, row, section_label,
     text::{ago, now_ms},
 };
 use parallax::{
     gpui::Role,
+    gpui::img,
     prelude::*,
     widgets::{
         AvatarSize, Heading, Space, Text,
@@ -19,7 +20,7 @@ use parallax::{
     },
 };
 
-use super::{Run, commands};
+use super::{Run, commands, pages::withdraw_button};
 use crate::store;
 
 const SECTIONS: [(&str, ConversationKind); 3] = [
@@ -230,8 +231,16 @@ impl Render for ListPane {
             .flex_col()
             .gap(Space::Inline.px(window, cx))
             .p(Space::Related.px(window, cx))
+            .children(
+                account
+                    .org_banner
+                    .as_ref()
+                    .and_then(image_source)
+                    .map(|source| img(source).w_full().h(rems(5.))),
+            )
             .child(Heading::h3(account.org_name.clone()))
             .children(status.map(Text::muted))
+            .children((account.connection == Connection::Waiting).then(|| withdraw_button(id)))
             .children(retry.then(|| {
                 Button::new("reconnect", "Reconnect")
                     .variant(Variant::Secondary)

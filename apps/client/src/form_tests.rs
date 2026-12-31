@@ -6,14 +6,15 @@ use std::sync::Arc;
 use oniontato_client_core::{
     Action, Id,
     action::OrgAction,
-    state::{AppState, OrgPage, Role},
+    state::{AppState, Notice, OrgPage, Role},
 };
-use oniontato_policy::{Policy, Value, keys};
+use oniontato_policy::{Kind, Policy, SETTINGS, Value, keys};
 use parallax::gpui::{self, TestAppContext};
 
 use crate::{
     app_tests::{at, home},
     testing::{
+        Core as _, Screen,
         Step::{self, *},
         WIDE, open,
     },
@@ -202,4 +203,51 @@ fn a_timer_is_the_one_its_label_says_after_the_limits_change(cx: &mut TestAppCon
         disappear_after_ms: Some(90 * 86_400_000),
     };
     assert_eq!(screen.taken(), [Action::Org(home(), sent)]);
+}
+
+/// The org's refusal arrives as a problem and no new policy.
+#[gpui::test]
+fn a_refused_change_shows_the_org_s_value_again(cx: &mut TestAppContext) {
+    let flag = SETTINGS
+        .iter()
+        .find(|s| s.works && s.kind == Kind::Flag)
+        .expect("a switch that works")
+        .label;
+    // A typed setting, a switch and a choice: the control and what is done to it.
+    let rows: [(&str, &[Step]); 3] = [
+        (TTL, &[Click(TTL), Type("0"), Press("enter")]),
+        (flag, &[Click(flag)]),
+        (
+            "Who may invite",
+            &[Click("Who may invite"), Press("up"), Press("enter")],
+        ),
+    ];
+    for (control, steps) in rows {
+        let holds = |screen: &mut Screen| {
+            let nodes = screen.nodes();
+            let node = nodes
+                .iter()
+                .find(|node| node.label() == Some(control))
+                .expect("the control");
+            format!("{:?} {:?}", node.value(), node.toggled())
+        };
+        let mut screen = open(cx, settings(&[]), WIDE);
+        screen.tall();
+        let before = holds(&mut screen);
+        steps.iter().for_each(|step| screen.act(step));
+        assert_eq!(screen.taken().len(), 1, "{control}");
+        assert_ne!(holds(&mut screen), before, "{control}: what was asked for");
+        let mut refused = settings(&[]);
+        refused.notices_made += 1;
+        refused.notices.push(Notice {
+            id: refused.notices_made,
+            text: "Your role does not allow this.".into(),
+            problem: true,
+        });
+        screen.show(refused);
+        screen.draw();
+        assert_eq!(holds(&mut screen), before, "{control}: what the org has");
+        assert_eq!(screen.taken(), [], "{control}");
+        screen.close();
+    }
 }

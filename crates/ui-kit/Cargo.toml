@@ -8,6 +8,10 @@ rust-version.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# The headless window that the apps' tests act in.
+test-support = ["parallax/test-support"]
+
 [lints]
 workspace = true
 

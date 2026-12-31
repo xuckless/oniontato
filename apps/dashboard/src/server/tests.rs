@@ -15,13 +15,17 @@ use parallax::{
 };
 use tempfile::TempDir;
 
-use super::{Here, Host, Link, LinkEvent, Seen, program, start};
-use crate::{api::Api, dashboard::Dashboard};
+use super::{GRACE, Here, Host, Link, LinkEvent, Process, Seen, Then, program, start};
+use crate::{
+    api::{Api, plain},
+    dashboard::{Dashboard, Data, Load, Page},
+    page_tests::{self, stand_in},
+};
 
 /// Long enough for a build machine that is busy; reaching it is a failure.
 const PATIENCE: Duration = Duration::from_secs(60);
 
-fn until(what: &str, mut done: impl FnMut() -> bool) {
+pub fn until(what: &str, mut done: impl FnMut() -> bool) {
     let end = Instant::now() + PATIENCE;
     while !done() {
         assert!(Instant::now() < end, "gave up waiting: {what}");
@@ -66,20 +70,38 @@ fn seen() -> Seen {
     }
 }
 
+/// A child's host: any program will do, as the link only asks it to stop and looks whether it has.
+fn child() -> Host {
+    let program = std::env::current_exe().expect("this program");
+    let spawned = Command::new(&program)
+        .arg("--list")
+        .stdout(Stdio::null())
+        .spawn()
+        .expect("started");
+    Host::Child {
+        process: Process::new(spawned),
+        here: Here {
+            program,
+            data: PathBuf::new(),
+        },
+    }
+}
+
 /// A link as its state, the host it keeps and what went wrong.
 fn told(link: &Link) -> (&'static str, &str, Option<&str>) {
-    let url = |host: &Host| match host {
-        Host::Attached { url, .. } => url.clone(),
-        Host::Child { .. } => String::new(),
+    let kept = |host: &Host| match host {
+        Host::Attached { url, .. } if url == "a" => "a",
+        Host::Attached { .. } => "b",
+        Host::Child { .. } => "child",
     };
     match link {
         Link::Off { problem } => ("off", "", problem.as_deref()),
-        Link::Connecting { host, problem } => (
-            "connecting",
-            if url(host) == "a" { "a" } else { "b" },
-            problem.as_deref(),
-        ),
-        Link::Up { host, .. } => ("up", if url(host) == "a" { "a" } else { "b" }, None),
+        Link::Connecting { host, problem } => ("connecting", kept(host), problem.as_deref()),
+        Link::Up { host, .. } => ("up", kept(host), None),
+        Link::Stopping { then, .. } => match then {
+            Then::Nothing => ("stopping", "child", None),
+            Then::StartAgain => ("restarting", "child", None),
+        },
     }
 }
 
@@ -98,33 +120,72 @@ fn every_event_has_its_next_state() {
         host: attached("a"),
         seen: seen(),
     };
+    let connecting_child: From = || Link::Connecting {
+        host: child(),
+        problem: None,
+    };
+    let up_child: From = || Link::Up {
+        host: child(),
+        seen: seen(),
+    };
+    let stopping: From = || {
+        let host = child();
+        Link::Up { host, seen: seen() }.on(LinkEvent::Stop(Then::Nothing))
+    };
+    let restarting: From = || {
+        let host = child();
+        Link::Up { host, seen: seen() }.on(LinkEvent::Stop(Then::StartAgain))
+    };
     let begin: Event = || LinkEvent::Start(attached("b"));
     let reached: Event = || LinkEvent::Reached(seen());
     let missed: Event = || LinkEvent::Missed("no answer".into());
     let exited: Event = || LinkEvent::Exited("it ended".into());
-    let stop: Event = || LinkEvent::Stop;
+    let stop: Event = || LinkEvent::Stop(Then::Nothing);
+    let restart: Event = || LinkEvent::Stop(Then::StartAgain);
+    let gone: Event = || LinkEvent::Gone;
+
     let stopped = ("off", "", None);
     let kept = ("off", "", Some("before"));
     let started = ("connecting", "b", None);
     let answered = ("up", "a", None);
     let retrying = ("connecting", "a", Some("no answer"));
     let ended = ("off", "", Some("it ended"));
+    let asked = ("stopping", "child", None);
+    let again = ("restarting", "child", None);
     let rows = [
         (off, begin, started),
         (off, reached, kept),
         (off, missed, kept),
         (off, exited, kept),
-        (off, stop, stopped),
+        (off, stop, kept),
+        (off, restart, kept),
+        (off, gone, kept),
         (connecting, begin, started),
         (connecting, reached, answered),
         (connecting, missed, retrying),
         (connecting, exited, ended),
         (connecting, stop, stopped),
+        (connecting, restart, stopped),
+        (connecting, gone, ("connecting", "a", None)),
         (up, begin, started),
         (up, reached, answered),
         (up, missed, retrying),
         (up, exited, ended),
         (up, stop, stopped),
+        (up, gone, answered),
+        (connecting_child, stop, asked),
+        (connecting_child, restart, again),
+        (up_child, stop, asked),
+        (up_child, restart, again),
+        (stopping, begin, started),
+        (stopping, reached, asked),
+        (stopping, missed, asked),
+        (stopping, exited, asked),
+        (stopping, stop, asked),
+        (stopping, restart, again),
+        (stopping, gone, stopped),
+        (restarting, stop, asked),
+        (restarting, gone, stopped),
     ];
     for (row, (from, event, next)) in rows.into_iter().enumerate() {
         assert_eq!(told(&from().on(event())), next, "row {row}");
@@ -151,19 +212,80 @@ fn a_child_is_asked_to_stop_and_killed_if_it_will_not() {
     let rows = [("echo asked > \"$3/asked\"; exit 0", true), ("", false)];
     for (on_term, asked) in rows {
         let folder = TempDir::new().expect("a folder");
-        let body =
-            format!("trap '{on_term}' TERM\necho $$ > \"$3/pid\"\nwhile :; do sleep 0.05; done");
-        let here = scripted(folder.path(), &body);
+        let here = staying(folder.path(), on_term);
         let data = here.data.clone();
         let host = start(here).expect("started");
-        let pid = || std::fs::read_to_string(data.join("pid")).unwrap_or_default();
-        until("the script is up", || pid().ends_with('\n'));
+        until("the script is up", || !pid(&data).is_empty());
+        let running = pid(&data);
         drop(host);
         assert_eq!(data.join("asked").exists(), asked, "{on_term:?}");
         // Gone, and collected: no process by that number is left of it.
+        assert!(!alive(&running), "{on_term:?}");
+    }
+}
+
+/// A script that says who it is and stays until stopped; `on_term` is what it does about SIGTERM.
+#[cfg(unix)]
+fn staying(folder: &Path, on_term: &str) -> Here {
+    // Only `serve` stays: asked anything else, as the probe asks for a token, it fails at once.
+    let body = format!(
+        "[ \"$1\" = serve ] || exit 1\ntrap '{on_term}' TERM\necho $$ > \"$3/pid\"\n\
+         while :; do sleep 0.05; done"
+    );
+    scripted(folder, &body)
+}
+
+/// The number the script wrote, once it has: a new one for each start.
+#[cfg(unix)]
+fn pid(data: &Path) -> String {
+    std::fs::read_to_string(data.join("pid"))
+        .ok()
+        .filter(|pid| pid.ends_with('\n'))
+        .map(|pid| pid.trim().to_owned())
+        .unwrap_or_default()
+}
+
+#[cfg(unix)]
+fn alive(pid: &str) -> bool {
+    Path::new("/proc").join(pid).exists()
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn stopping_keeps_the_window_working_and_quitting_waits(cx: &mut TestAppContext) {
+    // What the server does about SIGTERM: go at once, or not at all, which takes the whole grace.
+    for on_term in ["exit 0", ""] {
+        let folder = TempDir::new().expect("a folder");
+        let here = staying(folder.path(), on_term);
+        let data = here.data.clone();
+        let dashboard = cx.new(|cx| Dashboard::new(Ok(here), stand_in(), cx));
+        dashboard.update(cx, |dashboard, cx| dashboard.run_here(cx));
+        until("the script is up", || !pid(&data).is_empty());
+        let first = pid(&data);
+
+        let asked = Instant::now();
+        dashboard.update(cx, |dashboard, cx| {
+            dashboard.send(LinkEvent::Stop(Then::StartAgain), cx)
+        });
         assert!(
-            !Path::new("/proc").join(pid().trim()).exists(),
-            "{on_term:?}"
+            asked.elapsed() < GRACE / 2,
+            "{on_term:?}: asking returns at once"
+        );
+        dashboard.read_with(cx, |dashboard, _| {
+            assert_eq!(told(&dashboard.link).0, "restarting", "{on_term:?}");
+        });
+        // Gone, then started anew.
+        wait(cx, &dashboard, "it has started again", |dashboard| {
+            let next = pid(&data);
+            matches!(dashboard.link, Link::Connecting { .. }) && !next.is_empty() && next != first
+        });
+        assert!(!alive(&first), "{on_term:?}");
+
+        let second = pid(&data);
+        dashboard.update(cx, |dashboard, _| dashboard.quit());
+        assert!(
+            !alive(&second),
+            "{on_term:?}: nothing is left behind a quit"
         );
     }
 }
@@ -193,7 +315,7 @@ fn built_server() -> PathBuf {
 }
 
 /// A server's data folder that listens on ports of its own, on this computer only.
-fn own_folder() -> (TempDir, Here, u16) {
+pub fn own_folder(program: &Path) -> (TempDir, Here, u16) {
     let folder = TempDir::new().expect("a folder");
     let port = TcpListener::bind("127.0.0.1:0")
         .and_then(|free| free.local_addr())
@@ -213,13 +335,14 @@ fn own_folder() -> (TempDir, Here, u16) {
         dashboard_access: DashboardAccess::ThisComputer as i32,
         backup_every_hours: 24,
         backup_keep: 7,
+        backup_encrypted: true,
         log_level: "warn".into(),
         ..ServerConfig::default()
     };
     let config = serde_json::to_vec(&config).expect("serialised");
     std::fs::write(data.join("server.json"), config).expect("written");
     let here = Here {
-        program: built_server(),
+        program: program.to_owned(),
         data,
     };
     (folder, here, port)
@@ -247,22 +370,36 @@ fn up(dashboard: &Dashboard) -> bool {
     matches!(dashboard.link, Link::Up { .. })
 }
 
+/// One test for both, so that the server is built once.
 #[gpui::test]
-fn the_dashboard_keeps_a_real_server(cx: &mut TestAppContext) {
-    let (_folder, here, port) = own_folder();
+fn a_real_server_is_kept_and_does_not_outlive_its_keeper(cx: &mut TestAppContext) {
+    let program = built_server();
+    the_dashboard_keeps_it(&program, cx);
+    it_does_not_outlive_its_keeper(&program);
+    page_tests::walk(&program, cx);
+}
+
+fn the_dashboard_keeps_it(program: &Path, cx: &mut TestAppContext) {
+    let (_folder, here, port) = own_folder(program);
     let kept = here.clone();
-    let dashboard = cx.new(|cx| Dashboard::new(Ok(kept), cx));
+    let dashboard = cx.new(|cx| Dashboard::new(Ok(kept), stand_in(), cx));
     assert!(!listening(port), "nothing runs before it was ever set up");
     dashboard.update(cx, |dashboard, cx| dashboard.run_here(cx));
     wait(cx, &dashboard, "the server answers", up);
     assert!(listening(port));
-    dashboard.update(cx, |dashboard, cx| dashboard.send(LinkEvent::Stop, cx));
-    assert!(!listening(port), "stopping waits for the server to be gone");
+    dashboard.update(cx, |dashboard, cx| {
+        dashboard.send(LinkEvent::Stop(Then::Nothing), cx)
+    });
+    wait(cx, &dashboard, "the server has stopped", |dashboard| {
+        matches!(dashboard.link, Link::Off { .. })
+    });
+    assert!(!listening(port), "off means the server is gone");
 
     // Set up before: the next dashboard starts it by itself.
-    let again = cx.new(|cx| Dashboard::new(Ok(here), cx));
+    let again = cx.new(|cx| Dashboard::new(Ok(here), stand_in(), cx));
     wait(cx, &again, "the server answers again", up);
-    again.update(cx, |dashboard, cx| dashboard.send(LinkEvent::Stop, cx));
+    again.update(cx, |dashboard, _| dashboard.quit());
+    assert!(!listening(port), "quitting waits for the server to be gone");
 }
 
 #[cfg(unix)]
@@ -270,7 +407,7 @@ fn the_dashboard_keeps_a_real_server(cx: &mut TestAppContext) {
 fn a_server_that_ends_by_itself_is_told_with_the_end_of_its_log(cx: &mut TestAppContext) {
     let folder = TempDir::new().expect("a folder");
     let here = scripted(folder.path(), "echo the port is taken; exit 3");
-    let dashboard = cx.new(|cx| Dashboard::new(Ok(here), cx));
+    let dashboard = cx.new(|cx| Dashboard::new(Ok(here), stand_in(), cx));
     dashboard.update(cx, |dashboard, cx| dashboard.run_here(cx));
     let ended = |dashboard: &Dashboard| {
         matches!(&dashboard.link, Link::Off { problem: Some(problem) }
@@ -280,32 +417,67 @@ fn a_server_that_ends_by_itself_is_told_with_the_end_of_its_log(cx: &mut TestApp
 }
 
 /// A dashboard that dies can't stop anything: the server notices that the pipe to it has closed.
-#[test]
-fn a_server_kept_as_a_child_does_not_outlive_its_keeper() {
+fn it_does_not_outlive_its_keeper(program: &Path) {
     // The flag, and whether closing the server's input ends it.
     for (flag, ends) in [(Some("--until-stdin-closes"), true), (None, false)] {
-        let (_folder, here, port) = own_folder();
-        let mut child = here
+        let (_folder, here, port) = own_folder(program);
+        let spawned = here
             .command("serve")
             .args(flag)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .spawn()
             .expect("started");
+        // Stopped by its drop, so that a failing row leaves no server running.
+        let mut server = Process::new(spawned);
         until("the server listens", || listening(port));
-        drop(child.stdin.take());
+        drop(server.child.stdin.take());
         if ends {
             let mut status = None;
             until("the server ends", || {
-                status = child.try_wait().expect("asked");
+                status = server.child.try_wait().expect("asked");
                 status.is_some()
             });
             assert!(status.is_some_and(|status| status.success()), "{status:?}");
         } else {
             std::thread::sleep(Duration::from_millis(500));
-            assert!(child.try_wait().expect("asked").is_none(), "still running");
-            child.kill().expect("killed");
-            child.wait().expect("collected");
+            assert!(
+                server.child.try_wait().expect("asked").is_none(),
+                "still running"
+            );
         }
     }
+}
+
+/// A save the server refuses must leave no value on the form that the org does not have.
+#[gpui::test]
+fn a_refused_policy_is_asked_for_again(cx: &mut TestAppContext) {
+    let dashboard = cx.new(|cx| Dashboard::new(Err("nowhere".into()), stand_in(), cx));
+    dashboard.update(cx, |dashboard, cx| {
+        dashboard.link = Link::Up {
+            host: attached("a"),
+            seen: seen(),
+        };
+        dashboard.page = Page::Settings;
+        dashboard.load = Load::Ready(Data::Policy(Default::default()));
+        dashboard
+            .changes
+            .values
+            .insert("a".into(), oniontato_policy::Value::Number(1));
+        dashboard.act(
+            Arc::new(|_| Err(plain("Your role does not allow this."))),
+            cx,
+        );
+    });
+    // The page is loaded anew: this server has no org to load it for, which shows that it was asked.
+    wait(cx, &dashboard, "the page is asked for again", |dashboard| {
+        matches!(dashboard.load, Load::Failed(_))
+    });
+    dashboard.read_with(cx, |dashboard, _| {
+        assert_eq!(
+            dashboard.notice,
+            Some(plain("Your role does not allow this."))
+        );
+        assert!(dashboard.changes.values.is_empty() && dashboard.form.is_none());
+    });
 }

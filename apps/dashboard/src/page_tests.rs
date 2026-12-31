@@ -1,0 +1,320 @@
+//! Every page in a headless window, against a real server that this dashboard keeps and another looks after.
+
+use std::{
+    cell::RefCell,
+    path::Path,
+    process::Command,
+    rc::Rc,
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
+use oniontato_admin_api::{Invites, ServerConfig};
+use oniontato_policy::{Value, keys};
+use oniontato_ui_kit::testing::{self, Screen};
+use parallax::gpui::{Entity, TestAppContext, px, size};
+use tempfile::TempDir;
+
+use crate::{
+    computer::{Awake, Computer},
+    dashboard::{Dashboard, Data, Load, Shown},
+    server::{
+        Here, Link,
+        tests::{own_folder, until},
+    },
+    settings::{NETWORK_RISK, PLAIN_BACKUP_RISK, PLAIN_HTTP_RISK},
+};
+
+/// How many times over the computer is being kept awake.
+static AWAKE: AtomicUsize = AtomicUsize::new(0);
+
+struct Held;
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        AWAKE.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// A computer that is not asked anything of: tests set nothing on the real one.
+pub fn stand_in() -> Computer {
+    Computer {
+        start_at_login: |_, _| parallax::gpui::Task::ready(Ok(())),
+        stay_awake: || {
+            AWAKE.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(Held) as Awake)
+        },
+    }
+}
+
+/// A dashboard in a window tall enough that nothing has to be scrolled to.
+struct Window {
+    screen: Screen,
+    dashboard: Entity<Dashboard>,
+}
+
+impl Window {
+    fn open(here: Result<Here, String>, cx: &mut TestAppContext) -> Self {
+        let made = Rc::new(RefCell::new(None));
+        let slot = made.clone();
+        let mut screen = testing::open(
+            cx,
+            1100.,
+            |_| {},
+            move |_, cx| {
+                *slot.borrow_mut() = Some(cx.entity());
+                Dashboard::new(here, stand_in(), cx)
+            },
+        );
+        screen.cx.simulate_resize(size(px(1100.), px(12000.)));
+        screen.draw();
+        let dashboard = made.borrow_mut().take().expect("made");
+        Self { screen, dashboard }
+    }
+
+    /// Lets the server answer until `done`, then draws what came of it.
+    fn wait(&mut self, what: &str, done: impl Fn(&Dashboard) -> bool) {
+        until(what, || {
+            self.screen.frames(2);
+            self.screen.cx.cx.read(|cx| done(self.dashboard.read(cx)))
+        });
+        self.screen.draw();
+    }
+
+    fn loaded(&mut self, what: &str) {
+        self.wait(what, |dashboard| matches!(dashboard.load, Load::Ready(_)));
+    }
+
+    fn page(&mut self, title: &str) {
+        self.screen.click(title);
+        self.loaded(title);
+    }
+
+    fn fill(&mut self, field: &str, text: &str) {
+        self.screen.click(field);
+        self.screen.type_text(text);
+    }
+
+    fn says(&mut self, part: &str) {
+        assert!(
+            self.screen.says(part),
+            "not said: {part:?} in {:#?}",
+            self.screen.words()
+        );
+    }
+
+    fn read<T>(&mut self, look: impl FnOnce(&Dashboard) -> T) -> T {
+        self.screen.cx.cx.read(|cx| look(self.dashboard.read(cx)))
+    }
+
+    /// The link of the invite on show.
+    fn invite(&mut self) -> Option<String> {
+        self.read(|dashboard| match &dashboard.shown {
+            Shown::Invite { made, .. } => Some(made.link.clone()),
+            _ => None,
+        })
+    }
+}
+
+fn open_invites(dashboard: &Dashboard) -> usize {
+    let Link::Up { seen, .. } = &dashboard.link else {
+        return 0;
+    };
+    let invites: Result<Invites, _> = seen.api.get("orgs/farm/invites");
+    invites.map_or(0, |invites| invites.invites.len())
+}
+
+pub fn walk(program: &Path, cx: &mut TestAppContext) {
+    let (_folder, here, port) = own_folder(program);
+    let mut app = Window::open(Ok(here.clone()), cx);
+
+    // First start: nothing is set up until the person says so.
+    app.screen.click("Run a server here");
+    app.wait("the server is up", |d| matches!(d.link, Link::Up { .. }));
+    app.loaded("the overview");
+    app.screen.click("Create your first org");
+    app.loaded("the orgs");
+
+    app.fill("Short name, permanent (a-z, 0-9, -)", "farm");
+    app.fill("Name", "Farm");
+    app.screen.click("Create org and owner invite");
+    app.wait("the owner's invite", |d| {
+        matches!(d.shown, Shown::Invite { .. })
+    });
+    app.says("isn't shown again");
+    app.says("only works on the server's own computer");
+    let first = app.invite().expect("a link");
+    app.says(&first);
+    app.screen.click("Copy link");
+    app.screen.click("Make a new invite in its place");
+    app.wait(
+        "another invite",
+        |d| matches!(&d.shown, Shown::Invite { made, .. } if made.link != first),
+    );
+    assert_eq!(app.read(open_invites), 1, "the one replaced is gone");
+
+    app.page("Members");
+    app.says("Nothing here yet.");
+
+    app.page("Invites");
+    app.says("Joins as Owner");
+    app.screen.click("Create invite");
+    app.wait(
+        "a member's invite",
+        |d| matches!(&d.shown, Shown::Invite { new, .. } if new.role.is_none()),
+    );
+    app.loaded("the invites");
+    app.says("Joins as Member");
+
+    app.page("Channels");
+    app.fill("Name", "yard");
+    app.screen
+        .click("Server-readable: the server can read its messages");
+    app.screen.click("Create channel");
+    app.wait("the channel's refusal", |d| d.notice.is_some());
+    // Off unless the org turns it on, and the page says which setting it is.
+    app.says("Server-readable channels: This is turned off in this org.");
+    app.screen
+        .click("Server-readable: the server can read its messages");
+    app.screen.click("Create channel");
+    app.wait("the channel", |d| {
+        matches!(&d.load, Load::Ready(Data::Channels(list)) if list.iter().any(|c| c.name == "yard"))
+    });
+    app.says("yard");
+
+    // A refusal that names its setting loses that change alone.
+    app.page("Org settings");
+    app.dashboard.update(&mut app.screen.cx.cx, |d, _| {
+        let changes = &mut d.changes.values;
+        changes.insert(keys::JOINING_INVITE_TTL_HOURS.into(), Value::Number(-1));
+        changes.insert(keys::JOINING_INVITE_USES.into(), Value::Number(5));
+    });
+    app.screen.click("Save changes");
+    app.wait("the refusal", |d| d.notice.is_some());
+    app.loaded("the settings again");
+    let (field, kept) = app.read(|d| {
+        let field = d.notice.as_ref().and_then(|refused| refused.field.clone());
+        (field, d.changes.values.keys().cloned().collect::<Vec<_>>())
+    });
+    assert_eq!(field.as_deref(), Some(keys::JOINING_INVITE_TTL_HOURS));
+    assert_eq!(kept, [keys::JOINING_INVITE_USES]);
+    app.screen.click("Save changes");
+    app.wait("saved", |d| {
+        d.changes.values.is_empty() && d.notice.is_none() && matches!(d.load, Load::Ready(_))
+    });
+    let saved = app.read(|d| match &d.load {
+        Load::Ready(Data::Policy(values)) => {
+            oniontato_policy::Policy::from_wire(&values.settings).number(keys::JOINING_INVITE_USES)
+        }
+        _ => 0,
+    });
+    assert_eq!(saved, 5);
+
+    app.page("Audit log");
+    app.says("changed settings");
+    app.screen.click("Older");
+    app.loaded("older entries");
+    app.screen.click("Newest");
+    app.loaded("the newest");
+
+    app.page("Backups");
+    app.says("somewhere other than this computer");
+    app.screen.click("Back up now");
+    app.wait(
+        "the backup",
+        |d| matches!(&d.load, Load::Ready(Data::Backups(rows, _)) if !rows.is_empty()),
+    );
+    app.screen.click("Show the backup key");
+    app.wait("the key", |d| matches!(d.shown, Shown::BackupKey(_)));
+    app.loaded("the backups");
+    let key = app.read(|d| match &d.shown {
+        Shown::BackupKey(key) => key.clone(),
+        _ => String::new(),
+    });
+    let printed = here.command("backup-key").output().expect("runs");
+    assert_eq!(String::from_utf8_lossy(&printed.stdout).trim(), key);
+    app.says(&key);
+    app.screen.click("Copy key");
+    restores(&mut app, &here, &key);
+
+    app.page("Server settings");
+    app.fill("Bandwidth limit (Mbit/s, 0 is none)", "2");
+    for (control, risk) in [
+        ("Let other computers use plain HTTP", PLAIN_HTTP_RISK),
+        ("Encrypt backups", PLAIN_BACKUP_RISK),
+    ] {
+        assert!(!app.screen.says(risk), "{control}");
+        app.screen.click(control);
+        app.says(risk);
+    }
+    app.screen.click("Who may use the dashboard");
+    app.screen.press("end");
+    app.screen.press("enter");
+    app.says(NETWORK_RISK);
+    app.screen
+        .click("Keep this computer awake while the server runs");
+    app.screen.click("Start when I log in");
+    app.screen.click("Save");
+    app.wait(
+        "saved",
+        |d| matches!(&d.load, Load::Ready(Data::Config(config)) if config.keep_awake),
+    );
+    let written = std::fs::read(here.data.join("server.json")).expect("written");
+    let written: ServerConfig = serde_json::from_slice(&written).expect("read");
+    assert_eq!(written.bandwidth_bps, 2_000_000);
+    assert!(written.plain_http_for_others && !written.backup_encrypted);
+    assert!(written.start_at_login && written.keep_awake);
+    assert_eq!(written.dashboard_access, 1);
+
+    // Another dashboard looks after it from outside, with its token.
+    let token = here.command("admin-token").output().expect("runs");
+    let mut other = Window::open(Err("no program here".into()), cx);
+    other.fill("Server address", &format!("http://127.0.0.1:{port}"));
+    other.fill("Admin token", String::from_utf8_lossy(&token.stdout).trim());
+    other.screen.click("Connect");
+    other.wait("attached", |d| matches!(d.link, Link::Up { .. }));
+    other.page("Server settings");
+    other.says("set in the dashboard on the server's own computer");
+    other.screen.click("Start when I log in");
+    assert!(other.read(|d| matches!(&d.load, Load::Ready(Data::Config(c)) if c.start_at_login)));
+    other.page("Overview");
+    other.screen.click("Disconnect");
+    other.says("Run a server here");
+    other.screen.close();
+
+    // Asked for in the settings, so the computer is kept awake from the next start until the server is stopped.
+    assert_eq!(AWAKE.load(Ordering::SeqCst), 0);
+    app.screen.click("Restart the server");
+    app.wait("up again", |d| matches!(d.link, Link::Up { .. }));
+    until("kept awake", || {
+        app.screen.frames(2);
+        AWAKE.load(Ordering::SeqCst) == 1
+    });
+    app.loaded("the page again");
+    app.page("Overview");
+    app.screen.click("Stop the server");
+    app.wait("stopped", |d| matches!(d.link, Link::Off { .. }));
+    assert_eq!(AWAKE.load(Ordering::SeqCst), 0);
+    app.screen.close();
+}
+
+/// Runs the command the backups page shows, as it is shown but for where it restores to.
+fn restores(app: &mut Window, here: &Here, key: &str) {
+    let shown = app
+        .screen
+        .words()
+        .into_iter()
+        .find(|words| words.contains(" restore \""))
+        .expect("the command");
+    let folder = TempDir::new().expect("a folder");
+    std::fs::write(folder.path().join("backup.key"), key).expect("written");
+    let data = format!("--data-dir \"{}\"", here.data.display());
+    assert!(shown.ends_with(&data), "{shown}");
+    let run = shown.replace(&data, "--data-dir restored-data");
+    let status = Command::new("sh")
+        .args(["-c", &run])
+        .current_dir(folder.path())
+        .status()
+        .expect("runs");
+    assert!(status.success(), "{run}");
+    assert!(folder.path().join("restored-data/oniontato.db").exists());
+}

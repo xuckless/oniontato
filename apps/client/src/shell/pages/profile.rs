@@ -3,9 +3,10 @@
 use oniontato_client_core::{
     AccountId, Action, Id,
     action::OrgAction,
-    state::{Role, Trust},
+    state::{Account, Member, Role, Trust},
 };
-use oniontato_ui_kit::{avatar, choice, empty_state, section_label, text::safety_lines};
+use oniontato_policy::keys;
+use oniontato_ui_kit::{avatar, choice, empty_state, note, section_label, text::safety_lines};
 use parallax::{
     prelude::*,
     widgets::{
@@ -14,10 +15,51 @@ use parallax::{
         generic::{Button, Select, TextField},
     },
 };
-use parallax_system::{ImageKinds, ImagePick, pick_images};
 
-use super::{ROLES, account, action_button, confirmed_button, follow, my_role, page, role_name};
+use super::{
+    ROLES, account, action_button, confirmed_button, follow, my_role, page, pick_picture, standing,
+};
 use crate::store;
+
+/// The org's own roles, to give one or take it away, where the org has them.
+fn custom_role_choice(account: &Account, member: &Member) -> Option<AnyElement> {
+    if !account.policy.flag(keys::CHANNELS_CUSTOM_ROLES) || account.custom_roles.is_empty() {
+        return None;
+    }
+    let (id, who, plain) = (account.id, member.id, member.role);
+    let roles: Vec<Id> = account.custom_roles.iter().map(|role| role.id).collect();
+    let held = member
+        .custom_role
+        .and_then(|held| roles.iter().position(|role| *role == held))
+        .map_or(0, |at| at + 1);
+    let names = ["None".to_owned()]
+        .into_iter()
+        .chain(account.custom_roles.iter().map(|role| role.name.clone()));
+    Some(
+        choice(
+            // The list reads its options when first shown, so other roles must be another list.
+            Select::new(
+                SharedString::from(format!("custom-{:?}-{}", who.0, roles.len())),
+                Some(held),
+                names.map(SharedString::from),
+            )
+            .label("Custom role")
+            .on_change(move |chosen, _, cx| {
+                let Some(at) = *chosen else { return };
+                let action = match at.checked_sub(1).and_then(|at| roles.get(at)) {
+                    Some(&role) => OrgAction::SetCustomRole { member: who, role },
+                    // Naming the role they have on its own takes the other one away.
+                    None => OrgAction::SetRole {
+                        member: who,
+                        role: plain,
+                    },
+                };
+                store::send(Action::Org(id, action), cx);
+            }),
+        )
+        .into_any_element(),
+    )
+}
 
 pub struct ProfilePage {
     account: AccountId,
@@ -65,8 +107,12 @@ impl Render for ProfilePage {
             )
             .into_any_element(),
             Heading::h3(member.display_name.clone()).into_any_element(),
-            Text::muted(format!("@{} · {}", member.username, role_name(member.role)))
-                .into_any_element(),
+            note(format!(
+                "@{} · {}",
+                member.username,
+                standing(account, member)
+            ))
+            .into_any_element(),
         ];
         body.extend(
             member
@@ -104,16 +150,9 @@ impl Render for ProfilePage {
                     .variant(Variant::Secondary)
                     .on_click(cx.listener(|this, _, window, cx| {
                         let account = this.account;
-                        let picked = pick_images(window, cx, ImagePick::new(ImageKinds::Images));
+                        let picked = pick_picture(window, cx);
                         cx.spawn(async move |this, cx| {
-                            let read = async {
-                                // Closing the picker without a choice gives no files.
-                                let Some(file) = picked.await?.into_iter().next() else {
-                                    return Ok(None);
-                                };
-                                cx.update(|cx| file.read(cx)).await.map(Some)
-                            };
-                            let result: Result<_, parallax_system::Error> = read.await;
+                            let result = picked.await;
                             this.update(cx, |this, cx| {
                                 this.problem = None;
                                 match result {
@@ -204,6 +243,7 @@ impl Render for ProfilePage {
                         )
                         .into_any_element(),
                     );
+                    body.extend(custom_role_choice(account, member));
                 }
                 let suspend = OrgAction::Suspend {
                     member: who,

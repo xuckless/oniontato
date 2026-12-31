@@ -6,13 +6,13 @@ use oniontato_client_core::{
     Action,
     state::{AppState, Join},
 };
-use oniontato_ui_kit::note;
+use oniontato_ui_kit::{note, text::SESSION_ONLY};
 use parallax::{
     prelude::*,
     widgets::{
         Heading, Space, Spinner, Text,
         button::elastic::Variant,
-        generic::{Button, TextField},
+        generic::{Button, Switch, TextField},
     },
 };
 
@@ -23,6 +23,8 @@ pub struct Welcome {
     username: SharedString,
     display_name: SharedString,
     device_name: Option<SharedString>,
+    /// Keep nothing of the account on this computer.
+    session_only: bool,
 }
 
 fn button(label: &'static str, variant: Variant, action: Action) -> Button {
@@ -56,6 +58,20 @@ impl Welcome {
         )
     }
 
+    /// The choice to keep nothing on this computer, with what that costs.
+    fn keeping(&self, cx: &mut Context<Self>) -> [AnyElement; 2] {
+        [
+            Switch::new("session-only", self.session_only)
+                .label("Keep nothing on this computer")
+                .on_change(cx.listener(|this, on: &bool, _, cx| {
+                    this.session_only = *on;
+                    cx.notify();
+                }))
+                .into_any_element(),
+            note(SESSION_ONLY).into_any_element(),
+        ]
+    }
+
     /// The linking in progress, else the joining.
     fn step(&self, state: &AppState, cx: &mut Context<Self>) -> (&'static str, Vec<AnyElement>) {
         if let Some(linking) = link_progress(&state.link) {
@@ -67,32 +83,33 @@ impl Welcome {
         match &state.join {
             Join::Idle => {
                 let link = self.link.trim().to_owned();
-                (
-                    "Join an org",
-                    vec![
-                        note("Paste an invite link from someone in the org.").into_any_element(),
-                        self.field("Invite link", &self.link, |this, v| this.link = v, cx)
-                            .into_any_element(),
-                        self.device_name(cx),
-                        button(
-                            "Open invite",
-                            Variant::Primary,
-                            Action::OpenInvite { link: link.clone() },
-                        )
-                        .disabled(link.is_empty())
+                let mut parts = vec![
+                    note("Paste an invite link from someone in the org.").into_any_element(),
+                    self.field("Invite link", &self.link, |this, v| this.link = v, cx)
                         .into_any_element(),
-                        button(
-                            "Link to my account",
-                            Variant::Ghost,
-                            Action::StartLink {
-                                invite: link.clone(),
-                                session_only: false,
-                            },
-                        )
-                        .disabled(link.is_empty())
-                        .into_any_element(),
-                    ],
-                )
+                    self.device_name(cx),
+                    button(
+                        "Open invite",
+                        Variant::Primary,
+                        Action::OpenInvite { link: link.clone() },
+                    )
+                    .disabled(link.is_empty())
+                    .into_any_element(),
+                ];
+                parts.extend(self.keeping(cx));
+                parts.push(
+                    button(
+                        "Link to my account",
+                        Variant::Ghost,
+                        Action::StartLink {
+                            invite: link.clone(),
+                            session_only: self.session_only,
+                        },
+                    )
+                    .disabled(link.is_empty())
+                    .into_any_element(),
+                );
+                ("Join an org", parts)
             }
             Join::Preview {
                 link,
@@ -112,7 +129,7 @@ impl Welcome {
                     username: username.clone(),
                     display_name: display_name.clone(),
                     rules: rules.clone(),
-                    session_only: false,
+                    session_only: self.session_only,
                 };
                 let label = if rules.is_empty() {
                     "Join"
@@ -129,7 +146,7 @@ impl Welcome {
                 .into_iter()
                 .flatten()
                 .filter(|text| !text.is_empty())
-                .map(|text| Text::body(text.to_owned()).into_any_element());
+                .map(|text| note(text.to_owned()).into_any_element());
                 (
                     "Join this org",
                     [Text::body(format!("{org_name} at {address}")).into_any_element()]
@@ -146,6 +163,9 @@ impl Welcome {
                             )
                             .into_any_element(),
                             self.device_name(cx),
+                        ])
+                        .chain(self.keeping(cx))
+                        .chain([
                             button(label, Variant::Primary, join)
                                 .disabled(username.is_empty() || display_name.is_empty())
                                 .into_any_element(),
@@ -166,10 +186,10 @@ impl Welcome {
     }
 }
 
-impl Render for Welcome {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (title, parts) = self.step(&store::state(cx), cx);
-        div().id("welcome").size_full().overflow_y_scroll().child(
+/// A titled column in the middle of the window, which scrolls.
+pub fn centred(title: &'static str, parts: Vec<AnyElement>, window: &Window, cx: &App) -> Div {
+    div().size_full().child(
+        div().id("centred").size_full().overflow_y_scroll().child(
             div()
                 .flex()
                 .flex_col()
@@ -180,6 +200,13 @@ impl Render for Welcome {
                 .p(Space::Section.px(window, cx))
                 .child(Heading::h2(title))
                 .children(parts),
-        )
+        ),
+    )
+}
+
+impl Render for Welcome {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (title, parts) = self.step(&store::state(cx), cx);
+        centred(title, parts, window, cx)
     }
 }

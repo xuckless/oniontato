@@ -13,7 +13,7 @@ use parallax::{
 
 use crate::{
     app_tests::at,
-    testing::{Screen, WIDE, open},
+    testing::{Core as _, Screen, WIDE, open},
 };
 
 /// What is checked, how many turns of the wheel up the person is, what then arrives (older numbers, then senders),

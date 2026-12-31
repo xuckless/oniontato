@@ -19,7 +19,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use oniontato_admin_api::{
     ApiError, AuditLog, BackupKey, BackupKit, BackupRow, Backups, CONTENT_TYPE, ChannelRow,
-    Channels, CreatedInvite, CreatedOrg, DashboardAccess, Health, InviteRow, Invites, Live,
+    Channels, CreatedInvite, CreatedOrg, DashboardAccess, Direct, Health, InviteRow, Invites, Live,
     LogLevel, LogLines, MemberChange, MemberRow, Members, NewChannel, NewInvite, NewOrg, OrgPatch,
     OrgSummary, Orgs, PATH, PolicyValues, ServerConfig, Status, TunnelStatus, WayChoice,
 };
@@ -230,6 +230,7 @@ fn created(app: &App, org: &str, invite: InviteRow, code: String) -> CreatedInvi
         org: org.to_owned(),
         code,
         server_key: app.key.id().to_vec().into(),
+        directory: crate::directory::share(app),
     };
     CreatedInvite {
         invite: Some(invite),
@@ -265,6 +266,8 @@ async fn status(_: Owner, State(app): State<Arc<App>>) -> Answer<Status> {
         people_in_calls: app.calls.people(),
         files_moving: app.stats.files.count(),
         worst: health::check(&app).await?.into_iter().next(),
+        router: Some(app.portmap.outcome().status()),
+        address_private: app.directory.keeps_private(),
     }))
 }
 
@@ -315,6 +318,11 @@ async fn put_config(
     // What runs a tunnel is a click of its own, and saving settings read before it must not undo it.
     let kept = Config::load(Path::new(&app.cfg.data_dir))?.0;
     config.tunnel = kept.tunnel;
+    config.keep_address_private = kept.keep_address_private;
+    let router = Direct::Router as i32;
+    if config.direct == router || kept.direct == router {
+        config.direct = kept.direct;
+    }
     // A new backup folder is marked as the chosen one, and used at once.
     if config.backup_folder != kept.backup_folder {
         backup::choose(&app, config.backup_folder.clone())?;

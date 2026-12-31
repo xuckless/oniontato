@@ -13,6 +13,7 @@ use std::{
     time::Duration,
 };
 
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use futures::StreamExt as _;
 use oniontato_admin_api::{
     ApiError, CONTENT_TYPE, CreatedInvite, CreatedOrg, NewInvite, NewOrg, prost::Message as Proto,
@@ -26,7 +27,7 @@ use oniontato_client_core::{
     },
 };
 use oniontato_policy::Value as Setting;
-use oniontato_protocol::{VERSIONS, Versions};
+use oniontato_protocol::{InviteLink, VERSIONS, Versions};
 use oniontato_server::{
     App, Db, admin,
     config::Config,
@@ -41,6 +42,7 @@ use tokio::runtime::Runtime;
 
 /// Only a failure waits this long. A hosted test machine is several times slower than a desk.
 pub const PATIENCE: Duration = Duration::from_secs(30);
+const INVITE: &str = "oniontato://join/";
 
 /// What a release of the server would bring: its schema and the protocol versions it speaks.
 #[derive(Clone, Copy)]
@@ -223,8 +225,14 @@ impl Server {
 
     /// Starts again on the same data folder and port.
     pub async fn restart(&mut self) {
+        self.restart_as(|_| {}).await;
+    }
+
+    /// Starts again on the same data folder, with what `configure` changes.
+    pub async fn restart_as(&mut self, configure: impl FnOnce(&mut Config)) {
         self.crash();
-        let config = Config(self.app.cfg.0.clone());
+        let mut config = Config(self.app.cfg.0.clone());
+        configure(&mut config);
         let rates = self.app.limits.rates;
         let (options, programs) = (self.options.clone(), self.programs.clone());
         let run = Self::run(
@@ -308,6 +316,8 @@ pub async fn admin_at<T: Proto + Default>(
     path: &str,
     body: impl Proto,
 ) -> Result<T, (u16, ApiError)> {
+    // Asked as this computer, also when the server listens to all.
+    let listen = listen.replace("0.0.0.0", "127.0.0.1");
     let answer = http
         .request(method, format!("http://{listen}/admin/api/{path}"))
         .bearer_auth(admin::token(dir).unwrap())
@@ -322,6 +332,29 @@ pub async fn admin_at<T: Proto + Default>(
         true => Ok(T::decode(bytes).unwrap()),
         false => Err((status.as_u16(), ApiError::decode(bytes).unwrap())),
     }
+}
+
+/// The same invite, leading to `address` and nowhere else.
+pub fn readdressed(link: &str, address: &str) -> String {
+    let mut invite = read_invite(link);
+    invite.addresses = vec![address.to_owned()];
+    format!("{INVITE}{}", URL_SAFE_NO_PAD.encode(invite.encode_to_vec()))
+}
+
+/// This computer's address on its network. Nothing is sent to find it; the address asked for is reserved for
+/// documentation.
+pub fn lan() -> std::net::IpAddr {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    socket
+        .connect("192.0.2.1:9")
+        .expect("a network besides loopback");
+    socket.local_addr().unwrap().ip()
+}
+
+/// The same invite, read.
+pub fn read_invite(link: &str) -> InviteLink {
+    let code = link.strip_prefix(INVITE).unwrap();
+    InviteLink::decode(URL_SAFE_NO_PAD.decode(code).unwrap().as_slice()).unwrap()
 }
 
 /// A port nobody listens on, to be bound a little later. Tests run as many processes at once, so each port is

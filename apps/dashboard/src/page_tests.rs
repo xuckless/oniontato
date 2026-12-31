@@ -382,6 +382,9 @@ pub fn first_start(program: &Path, cx: &mut TestAppContext) {
     let mut app = Window::open(Ok(here), cx);
     app.says("Create and get the invite");
     app.says("Cloudflare ends the connection's encryption");
+    app.says("open a port for the server");
+    app.says("Keep invites working when the address changes");
+    app.says("Computers in BitTorrent's public network");
     app.fill("Org name", "The Farm");
     app.fill("Your name", "Ann");
     // Not the way chosen beforehand: that one fetches a program from the internet.

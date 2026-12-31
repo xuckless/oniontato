@@ -46,3 +46,9 @@ as_text!(
     "TUNNEL_",
     "tunnel is none, cloudflare or tailscale"
 );
+as_text!(
+    direct_text,
+    Direct,
+    "DIRECT_",
+    "direct is off, home or router"
+);

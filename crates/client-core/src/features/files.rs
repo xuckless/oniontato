@@ -489,8 +489,8 @@ async fn upload(
             Some(key) => key.seal(index, count, &chunk)?,
             None => chunk,
         };
-        let address = url(ctx, file, index)?;
-        let put = || ctx.http.put(address.clone()).body(body.clone());
+        let (http, address) = url(ctx, file, index)?;
+        let put = || http.put(address.clone()).body(body.clone());
         with_ticket(ctx, file, TransferDirection::Up, &mut ticket, put).await?;
         show((index + 1) as f32 / count as f32);
     }
@@ -569,15 +569,14 @@ pub(crate) fn folder(dir: &Path, account: AccountId) -> PathBuf {
     join::database(dir, account).with_extension("files")
 }
 
-fn url(ctx: &Ctx, file: Id, index: u32) -> Result<String, Error> {
-    let address = ctx.conn.address();
-    if address.is_empty() {
-        return Err(Error::Offline);
-    }
-    Ok(format!(
+/// Where a chunk is, and the client that goes there.
+fn url(ctx: &Ctx, file: Id, index: u32) -> Result<(reqwest::Client, String), Error> {
+    let (address, http) = ctx.conn.files()?;
+    let url = format!(
         "{address}{FILES_PATH}/{:032x}/{index}",
         u128::from_be_bytes(file.0)
-    ))
+    );
+    Ok((http, url))
 }
 
 /// Makes one request with the file's ticket. An empty `ticket`, or one that no longer holds (it ran out, or the
@@ -732,8 +731,8 @@ async fn download(ctx: &Ctx, conversation: Id, message: Id, file: Id) -> Result<
         let mut size = 0;
         let mut ticket = Vec::new();
         for index in 0..count {
-            let address = url(ctx, file, index)?;
-            let get = || ctx.http.get(address.clone());
+            let (http, address) = url(ctx, file, index)?;
+            let get = || http.get(address.clone());
             let body = with_ticket(ctx, file, TransferDirection::Down, &mut ticket, get)
                 .await?
                 .bytes()

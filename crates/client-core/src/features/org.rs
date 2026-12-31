@@ -109,6 +109,7 @@ fn link(facts: &Facts, addresses: Vec<String>, code: String) -> String {
         org: facts.org.clone(),
         code,
         server_key: facts.server_key.clone().into(),
+        directory: facts.directory(),
     })
 }
 

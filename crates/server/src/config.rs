@@ -5,7 +5,7 @@ use std::ops::Deref;
 use std::path::Path;
 
 use oniontato_admin_api::server_config::Certificate;
-use oniontato_admin_api::{DashboardAccess, ServerConfig, Tunnel};
+use oniontato_admin_api::{DashboardAccess, Direct, ServerConfig, Tunnel};
 use oniontato_protocol::address;
 
 use crate::Error;
@@ -47,6 +47,8 @@ impl Default for Config {
             proxy: None,
             public_origins: Vec::new(),
             tunnel: Tunnel::None as i32,
+            direct: Direct::Off as i32,
+            keep_address_private: false,
         })
     }
 }

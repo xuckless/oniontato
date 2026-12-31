@@ -207,6 +207,7 @@ impl Issued {
             addresses: crate::reach::shareable(app),
             restore_floor: app.restore_floor,
             no_call_help: crate::reach::no_call_help(app),
+            directory: crate::directory::share(app),
         };
         Entry::SignedIn(Box::new(self.signed), Box::new(reply))
     }

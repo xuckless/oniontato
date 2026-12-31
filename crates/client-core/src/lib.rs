@@ -15,6 +15,7 @@ mod event;
 mod features;
 #[cfg(any(test, feature = "fixtures"))]
 pub mod fixtures;
+mod gone;
 mod join;
 mod lock;
 mod messages;

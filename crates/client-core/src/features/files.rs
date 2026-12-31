@@ -36,7 +36,7 @@ use crate::{
     ctx::{Ctx, Error, random, reply},
     db::Table,
     event::Input,
-    join, messages, reducer,
+    gone, join, messages, reducer,
     state::{AppState, Body, Privacy, Transfer},
 };
 
@@ -337,7 +337,7 @@ pub(crate) fn interrupted(ctx: &Ctx) -> Result<(), Error> {
         for file in std::fs::read_dir(folder?.path())? {
             let path = file?.path();
             if path.extension().is_some_and(|e| e == "part") {
-                std::fs::remove_file(path)?;
+                gone::delete(&ctx.dir, &[path]);
             }
         }
     }
@@ -755,7 +755,7 @@ async fn download(ctx: &Ctx, conversation: Id, message: Id, file: Id) -> Result<
             return Err(Error::Invalid("That file is gone."));
         }
         let path = into.join(name);
-        std::fs::rename(&part, &path)?;
+        oniontato_schema::persist(|| std::fs::rename(&part, &path))?;
         ctx.db.write(
             Table::LocalFiles,
             &file.0,

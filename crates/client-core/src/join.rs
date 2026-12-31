@@ -17,7 +17,7 @@ use crate::{
     db::{Db, Table},
     directory::Looks,
     event::Change,
-    features, messages, net,
+    features, gone, messages, net,
     state::{Account, Join, Keeps},
 };
 
@@ -322,12 +322,15 @@ pub(crate) fn sweep(dir: &Path, key: &[u8; 32], listed: &[AccountId]) -> Result<
             .and_then(|hex| u128::from_str_radix(hex, 16).ok())
             .map(|id| AccountId(id.to_be_bytes()))
             .filter(|account| !listed.contains(account));
+        // One that can't be opened, say from a newer app, is left alone.
         if let Some(account) = account
-            // One that can't be opened, say from a newer app, is left alone.
             && let Ok(db) = Db::open(&database(dir, account), key)
-            && db.read(Table::Meta, b"account")?.is_none()
         {
-            remove(dir, account);
+            let unfinished = db.read(Table::Meta, b"account")?.is_none();
+            db.close();
+            if unfinished {
+                remove(dir, account);
+            }
         }
     }
     Ok(())
@@ -416,21 +419,20 @@ fn introduce(
     Ok(())
 }
 
-/// Deletes an account's database and its journal.
+/// Deletes an account's database, its journal, its downloads and the copies made before updates.
 pub(crate) fn remove(dir: &Path, account: AccountId) {
     let path = database(dir, account);
-    // Its downloads and the copies made before updates go with it; there may be none.
-    let _ = std::fs::remove_dir_all(crate::features::files::folder(dir, account));
-    let _ = std::fs::remove_dir_all(oniontato_schema::folder(&path));
-    for suffix in ["", "-wal", "-shm", ".lock"] {
+    let beside = ["", "-wal", "-shm", ".lock"].map(|suffix| {
         let mut file = path.clone().into_os_string();
         file.push(suffix);
-        if let Err(error) = std::fs::remove_file(file)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            log::error!("removing an account's data: {error}");
-        }
-    }
+        PathBuf::from(file)
+    });
+    let mut all = vec![
+        crate::features::files::folder(dir, account),
+        oniontato_schema::folder(&path),
+    ];
+    all.extend(beside);
+    gone::delete(dir, &all);
 }
 
 /// The account as disk knows it.

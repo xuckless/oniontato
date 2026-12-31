@@ -26,7 +26,7 @@ use crate::{
     ctx::{Ctx, Due, Error},
     db::{Db, Table},
     event::{Change, Emit, Event, Input},
-    features, join, lock, messages,
+    features, gone, join, lock, messages,
     net::{Ask, Conn, Farewell, Link},
     reducer,
     state::{
@@ -302,6 +302,8 @@ impl Engine {
             .iter()
             .map(|id| AccountId(*id))
             .collect();
+        // Before anything is opened: what an earlier run could not delete.
+        gone::sweep(&self.config.data_dir)?;
         join::sweep(&self.config.data_dir, &self.config.storage_key, &self.order)?;
         match lock::exists(&self.local)? {
             true => self.apply(Event::Lock(Lock::Locked)),
@@ -349,6 +351,7 @@ impl Engine {
         running.tasks.iter().for_each(AbortHandle::abort);
         // Nothing may write a download again once its account is stopped.
         running.ctx.transfers.stop_all().await;
+        running.ctx.db.close();
     }
 
     fn save_order(&self) -> Result<(), Error> {
@@ -703,11 +706,13 @@ impl Engine {
             }
         }
         Self::stop(running).await;
-        join::remove(&self.config.data_dir, account);
         self.kept.remove(&account);
         self.order.retain(|a| *a != account);
+        // Out of the list first: an account still listed would be given a new, empty database at the next start.
+        let saved = self.save_order();
+        join::remove(&self.config.data_dir, account);
         self.apply(Event::Change(account, Change::Removed));
-        self.save_order()
+        saved
     }
 }
 

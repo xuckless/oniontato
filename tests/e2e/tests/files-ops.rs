@@ -5,7 +5,7 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use common::{PATIENCE, Person, Server, in_account};
+use common::{PATIENCE, Person, Server, deleted_but_held, in_account};
 use oniontato_admin_api::{
     Ack, BackupKey, BackupRow, MemberChange, MemberRow, PolicyValues, member_change,
 };
@@ -1060,6 +1060,11 @@ async fn a_downloaded_copy_and_its_key_go_with_the_message_the_conversation_and_
                 .filter(|name| !name.starts_with("client.db"))
                 .collect();
             assert_eq!(left, Vec::<String>::new(), "{event}");
+            assert_eq!(
+                deleted_but_held(pair.ben.dir()),
+                Vec::<String>::new(),
+                "{event}"
+            );
             continue;
         }
         pair.ben

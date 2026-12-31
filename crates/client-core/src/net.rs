@@ -29,6 +29,7 @@ use tokio_tungstenite::{
 use crate::{
     AccountId,
     client::Job,
+    conversations,
     ctx::{Ctx, Error, random, reply},
     db::{Db, Table},
     directory::{self, Looks},
@@ -432,6 +433,8 @@ impl Conn {
 pub(crate) struct Link {
     pub account: AccountId,
     pub facts: Facts,
+    /// The account's own database.
+    pub db: Db,
     pub core: Arc<Mutex<Core>>,
     pub emit: Emit,
     pub jobs: mpsc::UnboundedSender<Job>,
@@ -735,6 +738,14 @@ impl Link {
         self.facts.recovery = None;
         self.facts.learn(&session.addresses);
         self.facts.keep_directory(session.directory.as_ref());
+        // Before this socket carries anything, or counts as online: a group made meanwhile would be marked with the
+        // floor from before a restore, and never be spoken in, though the server took it.
+        self.db.write(
+            Table::Meta,
+            conversations::RESTORE_FLOOR,
+            0,
+            &session.restore_floor.to_be_bytes(),
+        )?;
         let http = match greeted.pin.take() {
             Some(pin) => trust::pinned_http(pin)?,
             None => self.http.clone(),

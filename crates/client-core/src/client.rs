@@ -416,6 +416,7 @@ impl Engine {
         let link = Link {
             account,
             facts,
+            db: ctx.db.clone(),
             core: ctx.core.clone(),
             emit: self.emit.clone(),
             jobs: jobs.clone(),

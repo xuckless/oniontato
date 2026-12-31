@@ -568,13 +568,6 @@ pub(crate) async fn connected(
     }
     facts.save(&ctx.db)?;
     ctx.emit.change(ctx.account, Change::Keeps(facts.keeps()));
-    // Before anything is sent, and before the mail that waits is read.
-    ctx.db.write(
-        Table::Meta,
-        conversations::RESTORE_FLOOR,
-        0,
-        &session.restore_floor.to_be_bytes(),
-    )?;
     // What the server held of this device's key packages before it went back is partly used up.
     let floor = session.restore_floor.to_be_bytes();
     let under = ctx.db.read(Table::Meta, PACKAGES_UNDER)?;

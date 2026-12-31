@@ -2,10 +2,13 @@
 //! can't make the next one. Devices reach a new epoch at slightly different moments; meanwhile the last key still
 //! opens for a little while, and what is sealed with a key we don't have yet waits.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
-use oniontato_crypto::{CallKey, Core};
-use oniontato_protocol::{self as protocol, CallSignalContent};
+use oniontato_crypto::{CallKey, CallRoute, Core};
+use oniontato_protocol::{
+    self as protocol, CallSignalContent, SignedCallSignal, prost::Message as _,
+};
+use zeroize::Zeroizing;
 
 use crate::{Id, ctx::Error};
 
@@ -55,6 +58,30 @@ impl<K> Ring<K> {
     }
 }
 
+/// The numbers of signals. A device's own only rise, also across its restarts as long as its clock does not go back;
+/// of the others' the highest taken is kept for each call, longer than the call's keys, so that joining a call again
+/// takes nothing twice.
+#[derive(Default)]
+pub(crate) struct Numbers {
+    sent: u64,
+    taken: HashMap<(Id, Vec<u8>), u64>,
+}
+
+impl Numbers {
+    pub(super) fn next(&mut self, now: i64) -> u64 {
+        self.sent = (self.sent + 1).max(now.unsigned_abs());
+        self.sent
+    }
+
+    /// False: this one, or a later one, has been taken.
+    pub(super) fn take(&mut self, call: Id, from: &[u8], number: u64) -> bool {
+        let last = self.taken.entry((call, from.to_vec())).or_default();
+        let new = number > *last;
+        *last = number.max(*last);
+        new
+    }
+}
+
 pub(crate) struct Keys {
     conversation: Id,
     call: Id,
@@ -98,8 +125,10 @@ impl Keys {
         }
     }
 
+    /// Signed by this device, then sealed, so that the server sees neither.
     pub(super) fn seal(
         &self,
+        core: &Core,
         from: &[u8],
         to: &[u8],
         content: &CallSignalContent,
@@ -109,23 +138,51 @@ impl Keys {
             .keys
             .get(&self.ring.newest)
             .ok_or(Error::Protocol)?;
+        let route = CallRoute {
+            conversation: self.conversation.0,
+            call: self.call.0,
+            epoch: self.ring.newest,
+            from,
+            to,
+        };
+        let content = content.encode_to_vec();
+        let signed = SignedCallSignal {
+            signature: core.sign_call_signal(&route, &content)?.into(),
+            content: content.into(),
+        };
+        let signed = Zeroizing::new(signed.encode_to_vec());
         Ok(protocol::CallSignal {
             call_id: self.call.0.to_vec().into(),
             device_id: to.to_vec().into(),
-            sealed: key.seal(from, to, content)?.into(),
+            sealed: key.seal(from, to, &signed)?.into(),
             epoch: self.ring.newest,
         })
     }
 
-    /// None: it waits for the key of its epoch.
+    /// The content, when the sender's own device signed it for here. None: it waits for the key of its epoch.
     pub(super) fn open(
         &mut self,
+        core: &Core,
         me: &[u8],
         signal: &protocol::CallSignal,
         now: i64,
     ) -> Result<Option<CallSignalContent>, Error> {
         match self.ring.look(signal.epoch, now) {
-            Look::Open(key) => Ok(Some(key.open(&signal.device_id, me, &signal.sealed)?)),
+            Look::Open(key) => {
+                let plain = key.open(&signal.device_id, me, &signal.sealed)?;
+                let signed =
+                    SignedCallSignal::decode(plain.as_slice()).map_err(|_| Error::Protocol)?;
+                let route = CallRoute {
+                    conversation: self.conversation.0,
+                    call: self.call.0,
+                    epoch: signal.epoch,
+                    from: &signal.device_id,
+                    to: me,
+                };
+                core.verify_call_signal(&route, &signed.content, &signed.signature)?;
+                let content = CallSignalContent::decode(signed.content);
+                content.map(Some).map_err(|_| Error::Protocol)
+            }
             Look::Wait if self.held.len() < HELD => {
                 self.held.push((signal.clone(), now + OVERLAP_MS));
                 Ok(None)
@@ -135,11 +192,12 @@ impl Keys {
         }
     }
 
-    /// What waited, in the order it came; those whose key is still missing come back to wait.
+    /// Those that waited and whose epoch has now come, in the order they came.
     pub(super) fn held(&mut self, now: i64) -> Vec<protocol::CallSignal> {
         self.held.retain(|(_, until)| *until > now);
-        std::mem::take(&mut self.held)
-            .into_iter()
+        let newest = self.ring.newest;
+        self.held
+            .extract_if(.., |(signal, _)| signal.epoch <= newest)
             .map(|(signal, _)| signal)
             .collect()
     }
@@ -189,5 +247,206 @@ mod tests {
         ring.turn(3, 'c', OVERLAP_MS - 1);
         assert_eq!(ring.look(1, OVERLAP_MS), Look::TooOld);
         assert_eq!(ring.look(2, OVERLAP_MS), Look::Open(&'b'));
+    }
+
+    #[test]
+    fn a_number_is_taken_once() {
+        let (one, two) = (Id([1; 16]), Id([2; 16]));
+        let mut numbers = Numbers::default();
+        for (name, call, from, number, wanted) in [
+            ("the first", one, b"a", 5, true),
+            ("the same again", one, b"a", 5, false),
+            ("an older one", one, b"a", 4, false),
+            ("a later one", one, b"a", 9, true),
+            ("another device's", one, b"b", 5, true),
+            ("another call's", two, b"a", 5, true),
+            ("unnumbered", two, b"b", 0, false),
+        ] {
+            assert_eq!(numbers.take(call, from, number), wanted, "{name}");
+        }
+        // Its own rise with the clock, and without it.
+        assert_eq!(numbers.next(100), 100);
+        assert_eq!(numbers.next(100), 101);
+        assert_eq!(numbers.next(50), 102);
+        assert_eq!(numbers.next(200), 200);
+    }
+
+    const CHAT: [u8; 16] = [3; 16];
+    const CALL: Id = Id([4; 16]);
+
+    /// An account with a device, as a group knows it.
+    struct Member {
+        core: Core,
+        device: Vec<u8>,
+        listed: oniontato_crypto::MemberDevice,
+    }
+
+    impl Member {
+        fn new(user: u8) -> Self {
+            let mut core = Core::open(&[user; 32], Vec::new()).unwrap();
+            let account = core.create_account([9; 16]).unwrap();
+            let listed = oniontato_crypto::MemberDevice {
+                user_id: vec![user; 16].into(),
+                account_key: account.account_key.into(),
+                device: Some(account.device.clone()),
+            };
+            Self {
+                device: account.device.device_id.to_vec(),
+                core,
+                listed,
+            }
+        }
+    }
+
+    /// Ann, ben and cat in one group.
+    fn group() -> [Member; 3] {
+        let mut members = [1, 2, 3].map(Member::new);
+        let listed: Vec<_> = members.iter().map(|m| m.listed.clone()).collect();
+        let packages: Vec<_> = members[1..]
+            .iter_mut()
+            .map(|m| {
+                let package = m.core.generate_key_packages(1).unwrap().remove(0);
+                (m.device.clone(), package)
+            })
+            .collect();
+        let [ann, others @ ..] = &mut members;
+        ann.core.create_group(CHAT).unwrap();
+        let commit = ann
+            .core
+            .reconcile(CHAT, &listed, &packages)
+            .unwrap()
+            .unwrap();
+        ann.core.commit_accepted(CHAT).unwrap();
+        for other in others {
+            other.core.set_devices(CHAT, &listed).unwrap();
+            other.core.join(&commit.welcome, CHAT).unwrap();
+        }
+        members
+    }
+
+    fn muted() -> CallSignalContent {
+        CallSignalContent {
+            body: Some(protocol::call_signal_content::Body::Restart(true)),
+            sequence: 1,
+        }
+    }
+
+    #[test]
+    fn only_the_senders_own_signature_is_taken() {
+        let [ann, ben, cat] = group();
+        let mut keys = Keys::new(&ben.core, Id(CHAT), CALL).unwrap();
+        let epoch = ben.core.epoch(CHAT).unwrap();
+        let route = CallRoute {
+            conversation: CHAT,
+            call: CALL.0,
+            epoch,
+            from: &ann.device,
+            to: &ben.device,
+        };
+        let content = muted().encode_to_vec();
+        let mut altered = muted();
+        altered.sequence = 2;
+        let altered = altered.encode_to_vec();
+        // Each is sealed as ann's signal to ben in this call, which every member of the group can do.
+        for (name, signer, signed, sent, taken) in [
+            ("ann's own", &ann, Some(route), &content, true),
+            ("cat posing as ann", &cat, Some(route), &content, false),
+            ("no signature", &ann, None, &content, false),
+            (
+                "moved from another call",
+                &ann,
+                Some(CallRoute {
+                    call: [5; 16],
+                    ..route
+                }),
+                &content,
+                false,
+            ),
+            (
+                "moved from another conversation",
+                &ann,
+                Some(CallRoute {
+                    conversation: [5; 16],
+                    ..route
+                }),
+                &content,
+                false,
+            ),
+            (
+                "moved from another receiver",
+                &ann,
+                Some(CallRoute {
+                    to: &cat.device,
+                    ..route
+                }),
+                &content,
+                false,
+            ),
+            (
+                "moved from another epoch",
+                &ann,
+                Some(CallRoute {
+                    epoch: epoch + 1,
+                    ..route
+                }),
+                &content,
+                false,
+            ),
+            ("altered content", &ann, Some(route), &altered, false),
+        ] {
+            let signature = signed.map_or_else(Vec::new, |signed| {
+                signer.core.sign_call_signal(&signed, &content).unwrap()
+            });
+            let signal = forged(&cat.core, &route, sent, signature);
+            let opened = keys.open(&ben.core, &ben.device, &signal, 0);
+            assert_eq!(opened.is_ok(), taken, "{name}");
+        }
+    }
+
+    /// A signal sealed with the group's call key by whoever holds `core`, saying it goes `route`.
+    fn forged(
+        core: &Core,
+        route: &CallRoute,
+        content: &[u8],
+        signature: Vec<u8>,
+    ) -> protocol::CallSignal {
+        let signed = SignedCallSignal {
+            content: content.to_vec().into(),
+            signature: signature.into(),
+        };
+        let key = core.call_key(route.conversation, route.call).unwrap();
+        let sealed = key
+            .seal(route.from, route.to, &signed.encode_to_vec())
+            .unwrap();
+        protocol::CallSignal {
+            call_id: route.call.to_vec().into(),
+            device_id: route.from.to_vec().into(),
+            sealed: sealed.into(),
+            epoch: route.epoch,
+        }
+    }
+
+    #[test]
+    fn a_device_removed_from_the_group_is_not_heard_while_its_key_still_opens() {
+        let [mut ann, mut ben, cat] = group();
+        let mut keys = Keys::new(&ben.core, Id(CHAT), CALL).unwrap();
+        let theirs = Keys::new(&cat.core, Id(CHAT), CALL).unwrap();
+        let signal = theirs
+            .seal(&cat.core, &cat.device, &ben.device, &muted())
+            .unwrap();
+        // The server names the sender to the receiver.
+        let signal = protocol::CallSignal {
+            device_id: cat.device.clone().into(),
+            ..signal
+        };
+        let opened = keys.open(&ben.core, &ben.device, &signal, 0).unwrap();
+        assert_eq!(opened, Some(muted()));
+
+        let listed = [ann.listed.clone(), ben.listed.clone()];
+        let commit = ann.core.reconcile(CHAT, &listed, &[]).unwrap().unwrap();
+        ann.core.commit_accepted(CHAT).unwrap();
+        ben.core.decrypt(CHAT, &commit.commit).unwrap();
+        assert!(keys.follow(&ben.core, 0), "a new epoch");
+        assert!(keys.open(&ben.core, &ben.device, &signal, 1).is_err());
     }
 }

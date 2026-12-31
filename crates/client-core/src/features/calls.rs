@@ -33,7 +33,7 @@ use crate::{
     },
 };
 
-pub(crate) use keys::Keys;
+pub(crate) use keys::{Keys, Numbers};
 
 /// A level above this counts as speaking.
 const SPEAKING: f32 = 0.1;
@@ -310,13 +310,17 @@ async fn leave(ctx: &Ctx, id: Id) -> Result<(), Error> {
     }
 }
 
-/// Seals one signal to one device of the call. Nobody waits for it: a signal that gets lost is mended by the media
+/// Signs and seals one signal to one device of the call. Nobody waits for it: a signal that gets lost is mended by the media
 /// engine's next try, and by saying our state again once connected.
 fn send(ctx: &Ctx, to: &[u8], body: Sealed) -> Result<(), Error> {
     let from = mine(ctx)?.1;
-    let content = protocol::CallSignalContent { body: Some(body) };
+    let content = protocol::CallSignalContent {
+        body: Some(body),
+        sequence: ctx.call_numbers().next(now()),
+    };
+    let core = ctx.core();
     let signal = match ctx.call_keys().as_ref() {
-        Some(keys) => keys.seal(&from, to, &content)?,
+        Some(keys) => keys.seal(&core, &from, to, &content)?,
         // The call has ended.
         None => return Ok(()),
     };
@@ -347,7 +351,7 @@ fn listen(
             };
             let Some(ctx) = ctx.upgrade() else { return };
             let result = match event {
-                None => reopen(&ctx).await,
+                None => signalled(&ctx, None).await,
                 Some(MediaEvent::Signal { peer, signal }) => {
                     let body = match signal {
                         Signal::Offer(sdp) => Sealed::Offer(sdp),
@@ -507,7 +511,11 @@ fn mesh(ctx: &Ctx, id: Id, joined: &mut Joined, call: &protocol::Call) -> Result
         .peers
         .iter()
         .filter(|p| p.device_id[..] != me[..])
-        .filter_map(|p| Some((Id::from_slice(&p.user_id)?, p.device_id.to_vec())))
+        // Whose device it is: as this device checked for itself, where it has.
+        .filter_map(|p| {
+            let user = owner(ctx, &p.device_id).or_else(|| Id::from_slice(&p.user_id))?;
+            Some((user, p.device_id.to_vec()))
+        })
         .collect();
     let wanted: Vec<Vec<u8>> = others.iter().map(|(_, device)| device.clone()).collect();
     say(ctx, Event::Peers(id, others, call.expires_at));
@@ -1074,39 +1082,52 @@ pub(crate) async fn connected(ctx: &Arc<Ctx>) {
     }
 }
 
-/// Signals that waited for a key which has now come.
-async fn reopen(ctx: &Arc<Ctx>) -> Result<(), Error> {
+/// Takes the signals that waited for a key which has now come, then `new`: in the order they came, which their
+/// numbers rely on.
+async fn signalled(ctx: &Arc<Ctx>, new: Option<&protocol::CallSignal>) -> Result<(), Error> {
+    let slot = ctx.call.lock().await;
+    let Some(Live {
+        id,
+        stage: Stage::Joined(joined),
+        ..
+    }) = slot.as_ref()
+    else {
+        return Ok(());
+    };
     let held = ctx.call_keys().as_mut().map(|keys| keys.held(now()));
-    for signal in held.unwrap_or_default() {
-        if let Err(error) = signalled(ctx, &signal).await {
+    for signal in held.unwrap_or_default().iter().chain(new) {
+        if let Err(error) = take(ctx, *id, joined, signal) {
             log::warn!("call signal: {error}");
         }
     }
     Ok(())
 }
 
-async fn signalled(ctx: &Arc<Ctx>, signal: &protocol::CallSignal) -> Result<(), Error> {
-    let slot = ctx.call.lock().await;
-    let Some(Live {
-        id,
-        stage: Stage::Joined(Joined { media, peers, .. }),
-        ..
-    }) = slot.as_ref()
-    else {
-        return Ok(());
-    };
+/// Acts on one signal, if a device of the call signed it for here and it wasn't taken before.
+fn take(
+    ctx: &Arc<Ctx>,
+    id: Id,
+    joined: &Joined,
+    signal: &protocol::CallSignal,
+) -> Result<(), Error> {
     let from = &signal.device_id[..];
-    if signal.call_id[..] != id.0 || !peers.iter().any(|peer| peer == from) {
+    if signal.call_id[..] != id.0 || !joined.peers.iter().any(|peer| peer == from) {
         return Ok(());
     }
     let me = mine(ctx)?.1;
-    let opened = match ctx.call_keys().as_mut() {
-        Some(keys) => keys.open(&me, signal, now())?,
-        None => return Ok(()),
+    let opened = {
+        let core = ctx.core();
+        match ctx.call_keys().as_mut() {
+            Some(keys) => keys.open(&core, &me, signal, now())?,
+            None => None,
+        }
     };
     let Some(content) = opened else {
         return Ok(());
     };
+    if !ctx.call_numbers().take(id, from, content.sequence) {
+        return Err(Error::Invalid("a call signal came a second time"));
+    }
     let signal = match content.body {
         Some(Sealed::Offer(sdp)) => Signal::Offer(sdp),
         Some(Sealed::Answer(sdp)) => Signal::Answer(sdp),
@@ -1119,16 +1140,16 @@ async fn signalled(ctx: &Arc<Ctx>, signal: &protocol::CallSignal) -> Result<(), 
         Some(Sealed::Media(sending)) => {
             say(
                 ctx,
-                Event::Peer(*id, from.to_vec(), PeerChange::Sending(sending)),
+                Event::Peer(id, from.to_vec(), PeerChange::Sending(sending)),
             );
             return Ok(());
         }
         Some(Sealed::Reaction(emoji)) => {
-            return show_reaction(ctx, *id, owner(ctx, from), emoji);
+            return show_reaction(ctx, id, owner(ctx, from).unwrap_or_default(), emoji);
         }
         Some(Sealed::Captured(captured)) => {
             let who = ctx.me().and_then(|a| {
-                let member = a.members.get(&owner(ctx, from))?;
+                let member = a.members.get(&owner(ctx, from)?)?;
                 Some(member.display_name.clone())
             });
             let what = if captured.screen { "screen" } else { "camera" };
@@ -1138,22 +1159,19 @@ async fn signalled(ctx: &Arc<Ctx>, signal: &protocol::CallSignal) -> Result<(), 
         }
         None => return Err(Error::Protocol),
     };
-    Ok(media.signal(from, signal)?)
+    Ok(joined.media.signal(from, signal)?)
 }
 
 /// Whose device it is, as the group's own list has it.
-fn owner(ctx: &Ctx, device: &[u8]) -> Id {
+fn owner(ctx: &Ctx, device: &[u8]) -> Option<Id> {
     let user = ctx.db.read(crate::db::Table::Devices, device);
-    user.ok()
-        .flatten()
-        .and_then(|user| Id::from_slice(&user))
-        .unwrap_or_default()
+    user.ok().flatten().and_then(|user| Id::from_slice(&user))
 }
 
 pub(super) async fn on_push(ctx: Arc<Ctx>, body: &server_frame::Body) -> Result<bool, Error> {
     match body {
         server_frame::Body::Call(call) => step(&ctx, Input::Server(call.clone())).await?,
-        server_frame::Body::CallSignal(signal) => signalled(&ctx, signal).await?,
+        server_frame::Body::CallSignal(signal) => signalled(&ctx, Some(signal)).await?,
         _ => return Ok(false),
     }
     Ok(true)

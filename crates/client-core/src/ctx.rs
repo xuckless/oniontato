@@ -94,6 +94,8 @@ pub(crate) struct Ctx {
     pub call: tokio::sync::Mutex<Option<crate::features::calls::Live>>,
     /// The keys of that call's signals, which follow the group's epochs.
     pub call_keys: Mutex<Option<crate::features::calls::Keys>>,
+    /// The numbers of call signals, sent and taken.
+    pub call_numbers: Mutex<crate::features::calls::Numbers>,
     /// Told when `call_keys` gained one.
     pub new_call_key: Arc<tokio::sync::Notify>,
 }
@@ -114,6 +116,12 @@ impl Ctx {
             self.new_call_key.notify_one();
         }
         Ok(out?)
+    }
+
+    pub(crate) fn call_numbers(&self) -> MutexGuard<'_, crate::features::calls::Numbers> {
+        self.call_numbers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Taken after [`Ctx::core`] where both are needed.

@@ -280,6 +280,7 @@ impl Engine {
             sending: tokio::sync::Mutex::default(),
             call: tokio::sync::Mutex::default(),
             call_keys: Mutex::default(),
+            call_numbers: Mutex::default(),
             new_call_key: Arc::default(),
         });
         let loaded = join::load(&ctx, &facts)?;

@@ -105,6 +105,13 @@ The outcome is one of: opened; no answer; refused; the home shares its address (
 100.64/10, or another than the public directory sees). Both ports open or neither does. IPv6 is left out: the server
 listens on IPv4 only.
 
+While the ports are open the server renews both and reads the address again every two minutes, so a home whose address
+changes is followed within that time, and a router that restarted is told again. One failed check is repeated before
+anything is taken back.
+
+Limits: IPv4 only. A router that answers UPnP searches only when they are sent to the whole network reads as "no
+answer", since the server asks the router alone.
+
 While it is open, the outside address is one of the server's addresses, and calls are offered the relay at both its home
 and its outside address.
 

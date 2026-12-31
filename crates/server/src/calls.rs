@@ -305,7 +305,7 @@ impl Calls {
     }
 
     /// Where the relay is reached: from home, and from outside if the router lets it. None before it started.
-    fn relay_addresses(&self) -> Vec<String> {
+    pub fn relay_addresses(&self) -> Vec<String> {
         let Some(relay) = self.relay.get() else {
             return Vec::new();
         };

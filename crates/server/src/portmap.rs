@@ -1,9 +1,11 @@
 //! Asking the home router to open the server's two ports, over PCP, NAT-PMP or UPnP. Only mappings with a lease are
 //! asked for and given back; no other setting of the router is read or changed, and nobody's mapping is replaced.
 //!
-//! Off -> (wanted) Asking -> Opened -> (renewal fails, or the network is another) Asking, or
-//! Asking -> NoAnswer | Refused | Shared -> (the network is another, or the host asks) Asking.
-//! From anywhere -> (no longer wanted, or the server stops) Off, the ports given back.
+//! Off -> (wanted) Asking -> Opened or NoAnswer | Refused | Shared.
+//! Opened -> (checked every few minutes; new ports or a new address) Opened, or
+//! -> (two checks in a row fail, the address is shared, or the network is another) ports given back -> Asking.
+//! NoAnswer | Refused | Shared -> (the network is another, or the host asks) Asking.
+//! From anywhere -> (no longer wanted) Off, or (the server stops) end; the ports are given back first.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::num::NonZeroU16;
@@ -32,6 +34,11 @@ const TRIES: TimeoutConfig = TimeoutConfig {
     max_retries: 2,
     max_retry_timeout: None,
 };
+/// How often open ports are renewed and the address read again: what someone away waits for after it changed. It also
+/// brings back what a router forgot when it restarted.
+const CHECK: Duration = Duration::from_secs(2 * 60);
+/// How soon a check that failed is made again, before anything is taken back.
+const RECHECK: Duration = Duration::from_secs(10);
 const UPNP: Duration = Duration::from_secs(3);
 /// Outside ports asked for over UPnP when one is taken.
 const PORTS_ASKED: usize = 3;
@@ -288,6 +295,49 @@ struct Opened {
     address: Ipv4Addr,
 }
 
+/// Why open ports are no longer to be counted on.
+enum Lost {
+    /// The router didn't answer this time, or said no.
+    Missed,
+    Shared,
+}
+
+impl Opened {
+    fn outcome(&self) -> Outcome {
+        Outcome::Opened {
+            address: SocketAddr::new(self.address.into(), self.web.outside()),
+            call: self.calls.outside(),
+        }
+    }
+
+    /// How long until they are looked after again.
+    fn pause(&self) -> Duration {
+        let lasts = self.web.lasts().min(self.calls.lasts());
+        Duration::from_secs(u64::from(lasts / 2).max(1)).min(CHECK)
+    }
+
+    /// Renews both and reads the address and the outside ports again.
+    async fn check(&mut self, app: &App) -> Result<(), Lost> {
+        if !(self.web.renew().await && self.calls.renew().await) {
+            return Err(Lost::Missed);
+        }
+        let address = self.web.address(self.near).await.ok_or(Lost::Missed)?;
+        if address != self.address {
+            // What the internet sees is asked anew with the router's new address.
+            if shared(address, directory::seen(app).await) {
+                return Err(Lost::Shared);
+            }
+            self.address = address;
+        }
+        Ok(())
+    }
+
+    async fn close(self) {
+        self.web.close().await;
+        self.calls.close().await;
+    }
+}
+
 /// Both or neither.
 async fn open(
     router: Router,
@@ -391,7 +441,19 @@ fn announce(app: &App, outcome: Outcome) {
     };
     app.calls.outside_relay(relay);
     reach::router_is(app, origin);
-    app.portmap.outcome.send_replace(outcome);
+    app.portmap
+        .outcome
+        .send_if_modified(|before| std::mem::replace(before, outcome) != outcome);
+}
+
+/// Returns once this computer's way to the router is another than `near`.
+async fn moved(router: Router, near: Option<Near>) {
+    loop {
+        sleep(NETWORK).await;
+        if router.near() != near {
+            return;
+        }
+    }
 }
 
 /// Holds the ports open while they are wanted. Returns once the server stops and they are given back.
@@ -402,6 +464,7 @@ pub(crate) async fn run(app: Arc<App>, web: u16) {
     loop {
         let now = *asked.borrow_and_update();
         let Some(router) = now.router.filter(|_| now.wanted) else {
+            announce(&app, Outcome::Off);
             tokio::select! {
                 () = asked_to_stop(&mut stopping) => return,
                 _ = asked.changed() => continue,
@@ -410,54 +473,45 @@ pub(crate) async fn run(app: Arc<App>, web: u16) {
         announce(&app, Outcome::Asking);
         let near = router.near();
         let seen = directory::seen(&app).await;
-        let mut held = match open(router, web, calls, seen).await {
-            Ok(opened) => {
-                announce(
-                    &app,
-                    Outcome::Opened {
-                        address: SocketAddr::new(opened.address.into(), opened.web.outside()),
-                        call: opened.calls.outside(),
-                    },
-                );
-                Some(opened)
-            }
+        let mut opened = match open(router, web, calls, seen).await {
+            Ok(opened) => opened,
             Err(outcome) => {
                 announce(&app, outcome);
-                None
-            }
-        };
-        let near = held.as_ref().map(|opened| opened.near).or(near);
-        // Until something calls for asking again.
-        let ends = loop {
-            let renew = held.as_ref().map(|opened| {
-                let lasts = opened.web.lasts().min(opened.calls.lasts());
-                Duration::from_secs(u64::from(lasts / 2).max(1))
-            });
-            tokio::select! {
-                () = asked_to_stop(&mut stopping) => break true,
-                _ = asked.changed() => break false,
-                () = async {
-                    loop {
-                        sleep(NETWORK).await;
-                        if router.near() != near {
-                            return;
-                        }
-                    }
-                } => break false,
-                () = sleep(renew.unwrap_or_default()), if renew.is_some() => {
-                    let Some(opened) = held.as_mut() else { continue };
-                    if !(opened.web.renew().await && opened.calls.renew().await) {
-                        break false;
-                    }
+                tokio::select! {
+                    () = asked_to_stop(&mut stopping) => return,
+                    _ = asked.changed() => continue,
+                    () = moved(router, near) => continue,
                 }
             }
         };
-        announce(&app, Outcome::Off);
-        if let Some(opened) = held {
-            opened.web.close().await;
-            opened.calls.close().await;
-        }
-        if ends {
+        announce(&app, opened.outcome());
+        let mut missed = false;
+        let stopped = loop {
+            let pause = match missed {
+                true => opened.pause().min(RECHECK),
+                false => opened.pause(),
+            };
+            tokio::select! {
+                () = asked_to_stop(&mut stopping) => break true,
+                // A host who asks again while they are open has them checked at once.
+                _ = asked.changed() => if !asked.borrow().wanted {
+                    break false;
+                },
+                () = moved(router, Some(opened.near)) => break false,
+                () = sleep(pause) => {}
+            }
+            match opened.check(&app).await {
+                Ok(()) => {
+                    missed = false;
+                    announce(&app, opened.outcome());
+                }
+                Err(Lost::Missed) if !missed => missed = true,
+                // Asked afresh, which says how things stand.
+                Err(Lost::Missed | Lost::Shared) => break false,
+            }
+        };
+        opened.close().await;
+        if stopped {
             return;
         }
     }

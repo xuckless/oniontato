@@ -193,7 +193,7 @@ const FIELDS: [Field; 12] = [
     },
     Field {
         id: "backup-keep",
-        label: "Backups to keep",
+        label: "Backups to keep (deleted data stays in them until they are gone)",
         get: |c| Some(c.backup_keep.to_string()),
         set: |c, t| number(t, &mut c.backup_keep),
     },

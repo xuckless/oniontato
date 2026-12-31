@@ -73,7 +73,7 @@ message ServerConfig {
   uint64 keep_disk_free = 9;
   optional string backup_folder = 10;
   uint32 backup_every_hours = 11;     // 0: no schedule
-  uint32 backup_keep = 12;
+  uint32 backup_keep = 12;            // deleted and expired data stays in backups until they are gone
   bool backup_encrypted = 13;
   bool start_at_login = 14;           // the dashboard's process acts on it
   string log_level = 15;

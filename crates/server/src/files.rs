@@ -155,33 +155,9 @@ pub(crate) fn check_types(policy: &Policy, plaintext: &[u8]) -> Result<(), Error
         return Ok(());
     };
     for attachment in text.attachments {
-        // As it lands on disk: trailing dots and spaces are dropped.
-        let name = attachment.name.trim_end_matches(['.', ' ']).to_lowercase();
-        let extension = name.rsplit_once('.').map_or("", |(_, extension)| extension);
-        let listed = |key| {
-            policy
-                .text(key)
-                .split(',')
-                .map(|item| item.trim().trim_start_matches('.').to_lowercase())
-                .filter(|item| !item.is_empty())
-                .collect::<Vec<_>>()
-        };
-        let allowed = listed(keys::FILES_ALLOWED_TYPES);
-        if !allowed.is_empty() && !allowed.iter().any(|item| item == extension) {
-            return Err(Error::policy(
-                keys::FILES_ALLOWED_TYPES,
-                "This org does not accept this type of file here.",
-            ));
-        }
-        if listed(keys::FILES_BLOCKED_TYPES)
-            .iter()
-            .any(|item| item == extension)
-        {
-            return Err(Error::policy(
-                keys::FILES_BLOCKED_TYPES,
-                "This org does not accept this type of file here.",
-            ));
-        }
+        policy.check_file_name(&attachment.name).map_err(|key| {
+            Error::policy(key, "This org does not accept this type of file here.")
+        })?;
     }
     Ok(())
 }

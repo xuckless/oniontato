@@ -73,7 +73,7 @@ pub async fn list(
         .await
 }
 
-/// Drops what the org's retention settings no longer keep, and sessions and invites long past use.
+/// Drops what the org's retention settings no longer keep, and sessions and invites that can't be used any more.
 pub async fn prune(app: &App) -> Result<(), Error> {
     let now = app.now();
     app.db
@@ -96,9 +96,10 @@ pub async fn prune(app: &App) -> Result<(), Error> {
                 }
             }
             c.execute("DELETE FROM sessions WHERE expires_at <= ?1", [now])?;
+            // One that can't be used any more tells nothing the audit log doesn't.
             c.execute(
-                "DELETE FROM invites WHERE expires_at <= ?1",
-                [now - 30 * DAY_MS],
+                "DELETE FROM invites WHERE expires_at <= ?1 OR revoked_at IS NOT NULL OR uses_left = 0",
+                [now],
             )?;
             Ok(())
         })

@@ -431,6 +431,25 @@ pub async fn run(app: &App) -> Result<BackupRow, Error> {
     .map_err(Error::internal)?
 }
 
+/// Removes what a backup cut off by a crash left behind: a plain copy of the database, or half an archive.
+pub fn clean_up(app: &App) -> Result<(), Error> {
+    for (folder, prefix, suffix) in [
+        (PathBuf::from(&app.cfg.data_dir), "backup-", ".db"),
+        (folder(app), PREFIX, ".partial"),
+    ] {
+        // There may be no backup folder yet.
+        for entry in std::fs::read_dir(folder).into_iter().flatten() {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with(prefix) && name.ends_with(suffix) {
+                std::fs::remove_file(entry.path())?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Makes the backup the schedule asks for, if one is due. 0 hours turns the schedule off.
 pub async fn run_if_due(app: &App) -> Result<(), Error> {
     let every = i64::from(app.cfg.backup_every_hours) * oniontato_policy::HOUR_MS;

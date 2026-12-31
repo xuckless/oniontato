@@ -399,6 +399,31 @@ impl Policy {
             .collect()
     }
 
+    /// Whether a server-readable channel takes a file of this name. The setting at fault otherwise.
+    pub fn check_file_name(&self, name: &str) -> Result<(), &'static str> {
+        // As it lands on disk: trailing dots and spaces are dropped.
+        let name = name.trim_end_matches(['.', ' ']).to_lowercase();
+        let extension = name.rsplit_once('.').map_or("", |(_, extension)| extension);
+        let listed = |key| {
+            self.text(key)
+                .split(',')
+                .map(|item| item.trim().trim_start_matches('.').to_lowercase())
+                .filter(|item| !item.is_empty())
+                .collect::<Vec<_>>()
+        };
+        let allowed = listed(keys::FILES_ALLOWED_TYPES);
+        if !allowed.is_empty() && !allowed.iter().any(|item| item == extension) {
+            return Err(keys::FILES_ALLOWED_TYPES);
+        }
+        if listed(keys::FILES_BLOCKED_TYPES)
+            .iter()
+            .any(|item| item == extension)
+        {
+            return Err(keys::FILES_BLOCKED_TYPES);
+        }
+        Ok(())
+    }
+
     /// The values that were set, as the protocol's `Session.policy` and `Policy.settings`.
     pub fn to_wire(&self) -> Vec<protocol::Setting> {
         self.values

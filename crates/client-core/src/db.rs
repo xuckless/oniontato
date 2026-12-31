@@ -40,10 +40,12 @@ pub(crate) enum Table {
     Commits,
     /// For the feature modules.
     Extra,
+    /// Actions taken on and not yet carried out, oldest first.
+    Accepted,
 }
 
 impl Table {
-    const ALL: [Self; 13] = [
+    const ALL: [Self; 14] = [
         Self::Meta,
         Self::Crypto,
         Self::Members,
@@ -57,6 +59,7 @@ impl Table {
         Self::Devices,
         Self::Commits,
         Self::Extra,
+        Self::Accepted,
     ];
 
     fn name(self) -> &'static str {
@@ -74,6 +77,7 @@ impl Table {
             Self::Devices => "devices",
             Self::Commits => "commits",
             Self::Extra => "extra",
+            Self::Accepted => "accepted",
         }
     }
 }

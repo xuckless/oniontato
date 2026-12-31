@@ -1156,8 +1156,85 @@ async fn everyone_talks_at_once() {
     }
 }
 
+/// Closing the app while the server answers nothing: the account's worker is stuck on the first thing asked of it, and
+/// everything asked after that waits behind it.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "fails: a message sent just before the app closes never reaches the others"]
+async fn what_was_accepted_survives_closing_the_app() {
+    let server = Server::start().await;
+    let owner = server.org("home").await;
+    let proxy = Proxy::start(&server).await;
+    let ann = Seat::new("ann", owner).await;
+    let mut ben = Seat::new("ben", proxy.through(&server.invite("home").await)).await;
+    ann.set(&[on(keys::SECURITY_READABLE_CHANNELS)]).await;
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("recipe.txt");
+    std::fs::write(&file, "boil, then mash").unwrap();
+
+    for (name, readable) in [("secret", None), ("open", Some(true))] {
+        let chat = ann.makes(name, readable, &["ben"]).await;
+        ben.enters(chat).await;
+        let kept = ben.says(chat, "to delete").await;
+        let changed = ben.says(chat, "to edit").await;
+        ann.reads(chat, "to edit").await;
+
+        proxy.filter(|_| Verdict::Drop);
+        ben.person.say(ben.account, chat, "1");
+        let send = |text: &str, files| OrgAction::Send {
+            conversation: chat,
+            text: text.into(),
+            reply_to: None,
+            files,
+        };
+        ben.act(OrgAction::Edit {
+            conversation: chat,
+            message: changed.key,
+            text: "edited".into(),
+        });
+        ben.act(OrgAction::Delete {
+            conversation: chat,
+            message: kept.key,
+        });
+        ben.act(send("2", vec![]));
+        ben.act(send("with a file", vec![file.clone()]));
+        ben.act(OrgAction::SetDraft {
+            conversation: chat,
+            text: "half a thou".into(),
+        });
+        let quit = std::time::Instant::now();
+        ben.person.stop();
+        assert!(quit.elapsed() < std::time::Duration::from_secs(5), "{name}");
+
+        proxy.filter(|_| Verdict::Pass);
+        ben.person.start();
+        for text in ["1", "edited", "2", "with a file"] {
+            ann.reads(chat, text).await;
+        }
+        ben.enters(chat).await;
+        ben.sees("everything sent", |a| {
+            let messages = &a.timelines.get(&chat)?.messages;
+            (messages.len() == 5 && messages.iter().all(|m| m.seq > 0)).then_some(())
+        })
+        .await;
+        // Once each, and the deleted one gone for both.
+        let timeline = [
+            None,
+            Some("edited"),
+            Some("1"),
+            Some("2"),
+            Some("with a file"),
+        ]
+        .map(|text| text.map(str::to_owned));
+        assert_eq!(ann.timeline(chat), timeline, "{name}");
+        assert_eq!(ben.timeline(chat), timeline, "{name}");
+        ben.sees("the draft", |a| {
+            let c = a.conversations.iter().find(|c| c.id == chat)?;
+            (c.draft == "half a thou").then_some(())
+        })
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn crashes_and_restarts_lose_and_repeat_nothing() {
     let mut server = Server::start().await;
     let [mut ann, mut ben, cat] = Seat::org(&server, ["ann", "ben", "cat"]).await;

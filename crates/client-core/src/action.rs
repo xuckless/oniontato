@@ -40,7 +40,7 @@ pub enum Action {
     Org(AccountId, OrgAction),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum OrgAction {
     Open(OrgPage),
     Reconnect,

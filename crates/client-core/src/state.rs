@@ -29,7 +29,7 @@ pub enum Route {
     AppSettings,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum OrgPage {
     /// The list, with nothing chosen.
     #[default]
@@ -116,7 +116,7 @@ pub struct Aside {
     pub messages: Vec<Message>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum AsideKind {
     Pins,
     /// The message with this seq and what was said under it.
@@ -149,7 +149,18 @@ pub enum Connection {
     },
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    serde::Serialize,
+    serde::Deserialize,
+)]
 pub enum Role {
     Guest,
     #[default]
@@ -184,7 +195,7 @@ pub enum Trust {
     KeyChanged,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ConversationKind {
     #[default]
     Direct,

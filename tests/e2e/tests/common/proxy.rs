@@ -5,9 +5,13 @@ use std::sync::{Arc, Mutex};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use futures::{SinkExt as _, StreamExt as _};
 use oniontato_protocol::{
-    Event, Events, InviteLink, ServerFrame, prost::Message as _, server_frame::Body,
+    Event, Events, InviteLink, ServerFrame, WS_PATH, prost::Message as _, server_frame::Body,
 };
-use tokio::{net::TcpListener, sync::broadcast, task::JoinHandle};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    sync::broadcast,
+    task::JoinHandle,
+};
 use tokio_tungstenite::{accept_async, connect_async, tungstenite::Message};
 
 const LINK: &str = "oniontato://join/";
@@ -39,21 +43,18 @@ impl Proxy {
     pub async fn start(server: &super::Server) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = format!("http://{}", listener.local_addr().unwrap());
-        let url = format!(
-            "ws://{}{}",
-            server.app.cfg.listen,
-            oniontato_protocol::WS_PATH
-        );
+        let server = server.app.cfg.listen.clone();
         let filter: Arc<Mutex<Filter>> = Arc::new(Mutex::new(Box::new(|_| Verdict::Pass)));
         let (extra, _) = broadcast::channel(16);
         let (judge, injected) = (filter.clone(), extra.clone());
         let task = tokio::spawn(async move {
             loop {
                 let (socket, _) = listener.accept().await.unwrap();
-                let (url, judge, injected) = (url.clone(), judge.clone(), injected.subscribe());
+                let (server, judge, injected) =
+                    (server.clone(), judge.clone(), injected.subscribe());
                 // Either side going away ends both.
                 tokio::spawn(async move {
-                    let _ = between(socket, &url, judge, injected).await;
+                    let _ = between(socket, &server, judge, injected).await;
                 });
             }
         });
@@ -93,14 +94,25 @@ impl Proxy {
     }
 }
 
+/// The socket's frames are judged; everything else, such as a file's chunks, goes through untouched.
 async fn between(
-    socket: tokio::net::TcpStream,
-    url: &str,
+    mut socket: TcpStream,
+    server: &str,
     judge: Arc<Mutex<Filter>>,
     mut injected: broadcast::Receiver<ServerFrame>,
 ) -> Result<(), tokio_tungstenite::tungstenite::Error> {
+    let wanted = format!("GET {WS_PATH} ");
+    let mut start = vec![0; wanted.len()];
+    while socket.peek(&mut start).await? < start.len() {
+        tokio::task::yield_now().await;
+    }
+    if start != wanted.as_bytes() {
+        let mut server = TcpStream::connect(server).await?;
+        tokio::io::copy_bidirectional(&mut socket, &mut server).await?;
+        return Ok(());
+    }
     let mut client = accept_async(socket).await?;
-    let (mut server, _) = connect_async(url).await?;
+    let (mut server, _) = connect_async(format!("ws://{server}{WS_PATH}")).await?;
     loop {
         tokio::select! {
             Some(up) = client.next() => server.send(up?).await?,

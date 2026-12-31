@@ -11,11 +11,10 @@ use std::{
 
 use futures::{Stream, StreamExt};
 use oniontato_media::{CallMedia, MediaConfig, MediaEvent};
-use oniontato_protocol::{self as protocol, client_frame, server_frame};
+use oniontato_protocol::{self as protocol, server_frame};
 use tokio::{
     sync::{mpsc, watch},
     task::AbortHandle,
-    time::timeout,
 };
 
 use crate::{
@@ -32,7 +31,6 @@ use crate::{
 };
 
 const TYPING_SHOWS: Duration = Duration::from_secs(6);
-const SIGN_OUT_WAIT: Duration = Duration::from_secs(5);
 
 pub struct ClientConfig {
     pub data_dir: PathBuf,
@@ -53,6 +51,8 @@ pub(crate) enum Job {
     Connected(Box<protocol::Challenge>, Box<protocol::Session>),
     Push(Box<server_frame::Body>),
     Action(OrgAction),
+    /// A lasting action, written down under the key; see `messages::accept`.
+    Accepted(Id, OrgAction),
 }
 
 /// The handle the interface holds. Dropping it stops the engine.
@@ -71,16 +71,19 @@ impl Client {
         let (publish, states) = watch::channel(Arc::new(AppState::default()));
         let media = Arc::new(Mutex::new(None));
         let (emit, factory) = (Emit(input.clone()), media.clone());
-        let engine =
-            std::thread::spawn(move || {
-                match tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                {
-                    Ok(runtime) => runtime.block_on(run(config, queue, publish, emit, factory)),
-                    Err(error) => log::error!("the engine did not start: {error}"),
+        let engine = std::thread::spawn(move || {
+            match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => {
+                    runtime.block_on(run(config, queue, publish, emit, factory));
+                    // A look-up of the server's name may hang; quitting doesn't wait for it.
+                    runtime.shutdown_background();
                 }
-            });
+                Err(error) => log::error!("the engine did not start: {error}"),
+            }
+        });
         Self {
             input,
             states,
@@ -283,6 +286,12 @@ impl Engine {
         });
         let loaded = join::load(&ctx, &facts)?;
         self.apply(Event::Account(Box::new(loaded)));
+        // What was accepted last time, before anything new is.
+        let uploads = messages::resume(&ctx, |action| {
+            let action = Action::Org(account, action.clone());
+            self.publish
+                .send_modify(|s| reducer::act(Arc::make_mut(s), &action));
+        })?;
         let (jobs, queue) = mpsc::unbounded_channel();
         let link = Link {
             account,
@@ -293,7 +302,7 @@ impl Engine {
         };
         let tasks = [
             tokio::spawn(link.run(wire)).abort_handle(),
-            tokio::spawn(work(ctx.clone(), queue)).abort_handle(),
+            tokio::spawn(work(ctx.clone(), queue, uploads)).abort_handle(),
         ];
         self.accounts.insert(account, Running { ctx, jobs, tasks });
         Ok(())
@@ -390,7 +399,7 @@ impl Engine {
             }
             Action::Go(Route::Org { account, page }) => self.job(account, OrgAction::Open(page)),
             Action::Go(_) | Action::DismissNotice(_) => {}
-            Action::Org(account, OrgAction::SignOut) => self.sign_out(account).await?,
+            Action::Org(account, OrgAction::SignOut) => self.sign_out(account)?,
             Action::Org(account, OrgAction::Reconnect) => {
                 if let Some(running) = self.accounts.get(&account) {
                     running.ctx.conn.reconnect();
@@ -403,33 +412,34 @@ impl Engine {
 
     fn job(&self, account: AccountId, action: OrgAction) {
         if let Some(running) = self.accounts.get(&account) {
+            let job = if messages::lasting(&action) {
+                // On disk before anything else happens, so that neither a busy worker nor the end of the app loses it.
+                match messages::accept(&running.ctx, &action) {
+                    Ok(key) => Job::Accepted(key, action),
+                    Err(error) => return self.emit.problem(error),
+                }
+            } else {
+                Job::Action(action)
+            };
             // The worker lives as long as its entry here.
-            let _ = running.jobs.send(Job::Action(action));
+            let _ = running.jobs.send(job);
         }
     }
 
-    /// Tells the server, now or once it can be reached, and wipes this device's copy.
-    async fn sign_out(&mut self, account: AccountId) -> Result<(), Error> {
+    /// Wipes this device's copy, and tells the server now or once it can be reached.
+    fn sign_out(&mut self, account: AccountId) -> Result<(), Error> {
         let Some(running) = self.accounts.remove(&account) else {
             return Ok(());
         };
-        let body = client_frame::Body::SignOut(protocol::SignOut {});
-        let told = running.ctx.conn.online()
-            && matches!(
-                timeout(SIGN_OUT_WAIT, running.ctx.conn.request(body)).await,
-                Ok(Ok(_))
-            );
         running.tasks.iter().for_each(AbortHandle::abort);
-        if !told {
-            match Farewell::keep(&running.ctx, &self.local) {
-                Ok((row, farewell)) => drop(tokio::spawn(farewell.say(
-                    self.local.clone(),
-                    row,
-                    self.config.storage_key,
-                ))),
-                // The wipe goes on.
-                Err(error) => self.emit.problem(error),
-            }
+        match Farewell::keep(&running.ctx, &self.local) {
+            Ok((row, farewell)) => drop(tokio::spawn(farewell.say(
+                self.local.clone(),
+                row,
+                self.config.storage_key,
+            ))),
+            // The wipe goes on.
+            Err(error) => self.emit.problem(error),
         }
         drop(running);
         join::remove(&self.config.data_dir, account);
@@ -448,22 +458,32 @@ enum Intake {
 }
 
 /// Takes one account's jobs in order, does what is due, and removes messages whose time is up.
-async fn work(ctx: Arc<Ctx>, mut jobs: mpsc::UnboundedReceiver<Job>) {
+async fn work(
+    ctx: Arc<Ctx>,
+    mut jobs: mpsc::UnboundedReceiver<Job>,
+    mut uploads: Vec<(Id, OrgAction)>,
+) {
     let mut intake = Intake::Open;
     loop {
         // `asked`: the person did this, so they hear how it failed.
         let (result, asked) = tokio::select! {
             job = jobs.recv() => {
                 let Some(job) = job else { return };
-                let asked = matches!(job, Job::Action(_));
+                let asked = matches!(job, Job::Action(_) | Job::Accepted(..));
                 let events = matches!(&job, Job::Push(body) if matches!(**body, server_frame::Body::Events(_)));
                 match job {
                     Job::Connected(..) => intake = Intake::Open,
                     _ if events && intake == Intake::Held => continue,
                     _ => {}
                 }
-                let catches_up = events || matches!(job, Job::Connected(..));
-                let result = do_job(&ctx, job).await;
+                let connects = matches!(job, Job::Connected(..));
+                let catches_up = events || connects;
+                let mut result = do_job(&ctx, job).await;
+                if connects && result.is_ok() {
+                    for (key, action) in uploads.drain(..) {
+                        result = messages::carry_out(&ctx, key, action).await;
+                    }
+                }
                 if catches_up && matches!(result, Err(Error::Offline | Error::Storage(_))) {
                     intake = Intake::Held;
                     ctx.conn.reconnect();
@@ -499,6 +519,7 @@ async fn do_job(ctx: &Arc<Ctx>, job: Job) -> Result<(), Error> {
     match job {
         Job::Connected(challenge, session) => join::connected(ctx, *challenge, *session).await,
         Job::Push(body) => push(ctx, *body).await,
+        Job::Accepted(key, action) => messages::carry_out(ctx, key, action).await,
         Job::Action(action) => match action {
             A::Open(OrgPage::Conversation(conversation)) => messages::open(ctx, conversation),
             A::OpenDirect(_)
@@ -510,44 +531,9 @@ async fn do_job(ctx: &Arc<Ctx>, job: Job) -> Result<(), Error> {
             | A::DeleteConversation(_)
             | A::Pin { .. }
             | A::Mute { .. } => conversations::handle(ctx, action).await,
-            A::Send {
-                conversation,
-                text,
-                reply_to,
-                files,
-            } if !files.is_empty() => {
-                // Uploads take long; the message joins the queue when they are done.
-                let ctx = ctx.clone();
-                tokio::spawn(async move {
-                    let content = async {
-                        let mut attachments = Vec::with_capacity(files.len());
-                        for path in files {
-                            attachments
-                                .push(features::files::upload(&ctx, conversation, &path).await?);
-                        }
-                        messages::text(&ctx, conversation, text, reply_to, attachments)
-                    };
-                    match content.await {
-                        Ok(content) => {
-                            if let Err(error) =
-                                messages::send_content(&ctx, conversation, content).await
-                            {
-                                ctx.emit.problem(error);
-                            }
-                        }
-                        Err(error) => ctx.emit.problem(error),
-                    }
-                });
-                Ok(())
-            }
-            A::Send { .. }
-            | A::SetDraft { .. }
-            | A::Retry { .. }
-            | A::Edit { .. }
-            | A::Delete { .. }
+            A::Retry { .. }
             | A::Remove { .. }
             | A::React { .. }
-            | A::SendInThread { .. }
             | A::OpenAside { .. }
             | A::ShowMessage { .. }
             | A::LoadOlder(_)

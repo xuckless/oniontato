@@ -572,6 +572,17 @@ fn check(
 pub(crate) async fn send_content(
     ctx: &Ctx,
     conversation: Id,
+    content: protocol::Content,
+) -> Result<(), Error> {
+    write_down(ctx, conversation, Id(random()?), content)?;
+    flush(ctx).await
+}
+
+/// Shows what is said and puts it in the outbox. Doing this again for the same `key` changes nothing.
+fn write_down(
+    ctx: &Ctx,
+    conversation: Id,
+    key: Id,
     mut content: protocol::Content,
 ) -> Result<(), Error> {
     let chat = Chat::load(&ctx.db, conversation)?;
@@ -588,10 +599,8 @@ pub(crate) async fn send_content(
         Some(seq) => by_seq(ctx, conversation, seq)?.map(|(key, message)| (key.0, message)),
         None => None,
     };
-    let key = Id(random()?);
-    let written = now();
     let bytes = content.encode_to_vec();
-    let mut message = Stored::new(me(ctx), 0, written, bytes.clone());
+    let mut message = Stored::new(me(ctx), 0, now(), bytes.clone());
     message.status = Status::Sending;
     absorb(ctx, conversation, key, message, Source::Live)?;
     queue(
@@ -602,8 +611,7 @@ pub(crate) async fn send_content(
             content: bytes,
             before,
         },
-    )?;
-    flush(ctx).await
+    )
 }
 
 fn queue(ctx: &Ctx, key: Id, outgoing: &Outgoing) -> Result<(), Error> {
@@ -1173,9 +1181,41 @@ async fn say(ctx: &Ctx, conversation: Id, body: content::Body) -> Result<(), Err
     .await
 }
 
-pub(crate) async fn handle(ctx: &Ctx, action: OrgAction) -> Result<(), Error> {
+/// Whether the action is on disk from the moment the client takes it until what it does is, so that it is carried out
+/// whatever ends the app. Name it here and handle it in [`keep`].
+pub(crate) fn lasting(action: &OrgAction) -> bool {
+    matches!(
+        action,
+        OrgAction::Send { .. }
+            | OrgAction::SendInThread { .. }
+            | OrgAction::Edit { .. }
+            | OrgAction::Delete { .. }
+            | OrgAction::SetDraft { .. }
+    )
+}
+
+/// Writes a lasting action down. The key returned is also that of the message it sends.
+pub(crate) fn accept(ctx: &Ctx, action: &OrgAction) -> Result<Id, Error> {
+    let key = Id(random()?);
+    let row = serde_json::to_vec(action).map_err(|e| Error::Storage(e.to_string()))?;
+    ctx.db.write(Table::Accepted, &key.0, 0, &row)?;
+    Ok(key)
+}
+
+fn done(ctx: &Ctx, key: Id) -> Result<(), Error> {
+    ctx.db.remove(Table::Accepted, &key.0)
+}
+
+/// What a lasting action does on this device. Returns whether it left something in the outbox. Never waits.
+fn keep(ctx: &Ctx, key: Id, action: OrgAction) -> Result<bool, Error> {
+    let say = |conversation, body| {
+        let content = protocol::Content {
+            body: Some(body),
+            ..Default::default()
+        };
+        write_down(ctx, conversation, key, content)
+    };
     match action {
-        // Files are uploaded before this; see the client's dispatch.
         OrgAction::Send {
             conversation,
             text: written,
@@ -1183,7 +1223,41 @@ pub(crate) async fn handle(ctx: &Ctx, action: OrgAction) -> Result<(), Error> {
             ..
         } => {
             let content = text(ctx, conversation, written, reply_to, Vec::new())?;
-            send_content(ctx, conversation, content).await?;
+            write_down(ctx, conversation, key, content)?;
+        }
+        OrgAction::SendInThread {
+            conversation,
+            thread,
+            text: written,
+        } => {
+            let mut content = text(ctx, conversation, written, None, Vec::new())?;
+            if let Some(content::Body::Text(text)) = &mut content.body {
+                text.thread_seq = Some(thread);
+            }
+            write_down(ctx, conversation, key, content)?;
+        }
+        OrgAction::Edit {
+            conversation,
+            message,
+            text,
+        } => {
+            let seq = seq(ctx, conversation, message)?;
+            let edit = protocol::Edit { seq, text };
+            say(conversation, content::Body::Edit(edit))?;
+        }
+        OrgAction::Delete {
+            conversation,
+            message,
+        } => {
+            let seq = read(ctx, conversation, message)?.seq;
+            if seq == 0 {
+                erase(ctx, conversation, message)?;
+                return Ok(false);
+            }
+            say(
+                conversation,
+                content::Body::Delete(protocol::Delete { seq }),
+            )?;
         }
         OrgAction::SetDraft { conversation, text } => {
             let mut chat = Chat::load(&ctx.db, conversation)?;
@@ -1203,7 +1277,91 @@ pub(crate) async fn handle(ctx: &Ctx, action: OrgAction) -> Result<(), Error> {
                 };
                 ctx.conn.notify(client_frame::Body::Typing(typing));
             }
+            return Ok(false);
         }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+/// [`keep`], after which the action is no longer waiting; a refused one isn't either, the person hears why.
+fn settle_action(ctx: &Ctx, key: Id, action: OrgAction) -> Result<bool, Error> {
+    let kept = keep(ctx, key, action);
+    done(ctx, key)?;
+    kept
+}
+
+/// Uploads the files of a message, then sends it. Without a server, the action waits for the next start.
+fn upload_and_send(ctx: &Arc<Ctx>, key: Id, action: OrgAction) {
+    let OrgAction::Send {
+        conversation,
+        text: written,
+        reply_to,
+        files,
+    } = action
+    else {
+        return;
+    };
+    let ctx = ctx.clone();
+    tokio::spawn(async move {
+        let sent = async {
+            let mut attachments = Vec::with_capacity(files.len());
+            for path in files {
+                attachments.push(features::files::upload(&ctx, conversation, &path).await?);
+            }
+            let content = text(&ctx, conversation, written, reply_to, attachments)?;
+            write_down(&ctx, conversation, key, content)?;
+            done(&ctx, key)?;
+            flush(&ctx).await
+        };
+        if let Err(error) = sent.await {
+            if !matches!(error, Error::Offline | Error::Http(_) | Error::Storage(_))
+                && let Err(error) = done(&ctx, key)
+            {
+                ctx.emit.problem(error);
+            }
+            ctx.emit.problem(error);
+        }
+    });
+}
+
+fn has_files(action: &OrgAction) -> bool {
+    matches!(action, OrgAction::Send { files, .. } if !files.is_empty())
+}
+
+/// Carries out an action that [`accept`] wrote down.
+pub(crate) async fn carry_out(ctx: &Arc<Ctx>, key: Id, action: OrgAction) -> Result<(), Error> {
+    if has_files(&action) {
+        upload_and_send(ctx, key, action);
+    } else if settle_action(ctx, key, action)? {
+        flush(ctx).await?;
+    }
+    Ok(())
+}
+
+/// Carries out what was accepted and not done when the app last ended, telling `taken` about each action in order.
+/// Uploads are returned, to be carried out once there is a connection.
+pub(crate) fn resume(
+    ctx: &Ctx,
+    mut taken: impl FnMut(&OrgAction),
+) -> Result<Vec<(Id, OrgAction)>, Error> {
+    let mut uploads = Vec::new();
+    for row in ctx.db.scan(Table::Accepted)? {
+        let key = Id::from_slice(&row.key).ok_or(Error::Protocol)?;
+        let action: OrgAction =
+            serde_json::from_slice(&row.value).map_err(|e| Error::Storage(e.to_string()))?;
+        taken(&action);
+        if has_files(&action) {
+            uploads.push((key, action));
+        } else if let Err(error) = settle_action(ctx, key, action) {
+            ctx.emit.problem(error);
+        }
+    }
+    Ok(uploads)
+}
+
+pub(crate) async fn handle(ctx: &Ctx, action: OrgAction) -> Result<(), Error> {
+    match action {
         OrgAction::Retry {
             conversation,
             message: key,
@@ -1222,35 +1380,6 @@ pub(crate) async fn handle(ctx: &Ctx, action: OrgAction) -> Result<(), Error> {
                     },
                 )?;
                 flush(ctx).await?;
-            }
-        }
-        OrgAction::Edit {
-            conversation,
-            message,
-            text,
-        } => {
-            let seq = seq(ctx, conversation, message)?;
-            say(
-                ctx,
-                conversation,
-                content::Body::Edit(protocol::Edit { seq, text }),
-            )
-            .await?;
-        }
-        OrgAction::Delete {
-            conversation,
-            message: key,
-        } => {
-            let message = read(ctx, conversation, key)?;
-            if message.seq == 0 {
-                erase(ctx, conversation, key)?;
-            } else {
-                say(
-                    ctx,
-                    conversation,
-                    content::Body::Delete(protocol::Delete { seq: message.seq }),
-                )
-                .await?;
             }
         }
         OrgAction::Remove {
@@ -1284,17 +1413,6 @@ pub(crate) async fn handle(ctx: &Ctx, action: OrgAction) -> Result<(), Error> {
                 .any(|(e, who)| *e == emoji && who.contains(&mine));
             let reaction = protocol::Reaction { seq, emoji, remove };
             say(ctx, conversation, content::Body::Reaction(reaction)).await?;
-        }
-        OrgAction::SendInThread {
-            conversation,
-            thread,
-            text: written,
-        } => {
-            let mut content = text(ctx, conversation, written, None, Vec::new())?;
-            if let Some(content::Body::Text(text)) = &mut content.body {
-                text.thread_seq = Some(thread);
-            }
-            send_content(ctx, conversation, content).await?;
         }
         OrgAction::OpenAside { conversation, kind } => aside(ctx, conversation, kind).await?,
         OrgAction::ShowMessage { conversation, seq } => show(ctx, conversation, seq).await?,

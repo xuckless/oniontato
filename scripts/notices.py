@@ -3,6 +3,7 @@
 The texts come from each crate's own source folder, so no tool has to be installed. A crate that ships none gets the
 standard text of its licence from licenses/, and a licence with no text there stops the build.
 """
+import os
 import re
 from pathlib import Path
 
@@ -65,7 +66,13 @@ def texts_of(package, licenses):
 
 
 def webrtc_notices(target):
-    """libwebrtc's own notices, from the one download this build linked."""
+    """libwebrtc's own notices, from the library this build linked: LK_CUSTOM_WEBRTC's, or else the one download."""
+    custom = os.environ.get("LK_CUSTOM_WEBRTC")
+    if custom:
+        notices = Path(custom) / "LICENSE.md"
+        if not notices.is_file():
+            raise SystemExit(f"LK_CUSTOM_WEBRTC is set, and {notices} is not there. Nothing was packed.")
+        return notices.read_text(encoding="utf-8", errors="replace")
     found = {
         file.read_text(encoding="utf-8", errors="replace")
         for pattern in (f"release/build/scratch/*/{WEBRTC}", f"*/release/build/scratch/*/{WEBRTC}")

@@ -7,6 +7,7 @@ macOS needs `cargo parallax` 0.12, which makes the .app bundles. Nothing is sign
 """
 import datetime
 import json
+import os
 import platform
 import shutil
 import subprocess
@@ -17,6 +18,7 @@ from pathlib import Path
 
 # No __pycache__ is left in the repository.
 sys.dont_write_bytecode = True
+from codec_check import check
 from notices import closure, third_party
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -42,10 +44,15 @@ ARCHIVES = {
 ICONS = {"linux": ("oniontato-icon.svg", "icon.svg"), "windows": ("oniontato.ico", "oniontato.ico")}
 # Put beside the programs of every archive: it checks the next update.
 CHECKER = "oniontato-release"
+# A release compiles none of webrtc-sys's code for H.264 and H.265 on video hardware, whatever this computer has: it
+# looks for each where these say.
+NO_HARDWARE_CODECS = {"CUDA_HOME": "no-cuda-in-a-release", "LK_JETSON_MMAPI_DIR": "no-jetson-in-a-release"}
+if SYSTEM == "linux":
+    NO_HARDWARE_CODECS["PKG_CONFIG"] = str(ROOT / "scripts" / "pkg-config-without-libva")
 
 
 def run(*command, cwd=ROOT):
-    subprocess.run([str(part) for part in command], cwd=cwd, check=True)
+    subprocess.run([str(part) for part in command], cwd=cwd, check=True, env={**os.environ, **NO_HARDWARE_CODECS})
 
 
 def build():
@@ -76,6 +83,7 @@ def stage(name, row, target, version, meta):
     shutil.rmtree(into, ignore_errors=True)
     into.mkdir(parents=True)
     release = target / "release"
+    programs = []
     for _, package, title in row["apps"]:
         if SYSTEM == "macos":
             bundle = into / f"{title}.app"
@@ -84,10 +92,12 @@ def stage(name, row, target, version, meta):
                 shutil.copy2(release / program, bundle / "Contents" / "MacOS" / program)
             # Adding a program breaks the bundle's signature. This one says nothing about who made it.
             run("codesign", "--force", "--deep", "--sign", "-", bundle)
+            programs += (bundle / "Contents" / "MacOS").iterdir()
         else:
             for program in [package, *row["programs"]]:
-                shutil.copy2(release / f"{program}{EXE}", into / f"{program}{EXE}")
-    shutil.copy2(release / f"{CHECKER}{EXE}", into / f"{CHECKER}{EXE}")
+                programs.append(shutil.copy2(release / f"{program}{EXE}", into / f"{program}{EXE}"))
+    programs.append(shutil.copy2(release / f"{CHECKER}{EXE}", into / f"{CHECKER}{EXE}"))
+    check(programs)
     if SYSTEM in ICONS:
         source, as_name = ICONS[SYSTEM]
         shutil.copy2(ROOT / "assets" / "brand" / source, into / as_name)

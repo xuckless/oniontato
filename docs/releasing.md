@@ -6,6 +6,23 @@ A release holds the archives, `install.sh`, `install.ps1` and three files about 
 date, and each file's SHA-256), `SHA256SUMS.sig` (Ed25519, in `ssh-keygen -Y` form) and `SHA256SUMS.hybrid` (Ed25519
 and ML-DSA-65).
 
+## Releases are blocked until the codec question is settled
+
+The libwebrtc that builds download (LiveKit's) has OpenH264 and FFmpeg in it: H.264 and others that patents cover, and
+FFmpeg's LGPL, whose terms we don't meet yet. Calls negotiate only VP8, VP9 and AV1, but the code is still in the app.
+So `scripts/package.py` refuses a program that contains either, or code for H.264 or H.265 on video hardware, and no
+release can be made. `cargo build` is not affected.
+
+The way out being prepared is a libwebrtc of our own without them:
+
+1. On GitHub: Actions, libwebrtc, Run workflow, for one system or all. It keeps the zips and their `SHA256SUMS` on the
+   run and publishes nothing.
+2. Before it is used: put the zips somewhere people can fetch them, and write each one's address and SHA-256 in
+   `scripts/webrtc-pins.json`, as `{"linux-x64-release": {"url": "https://...", "sha256": "..."}}`.
+3. `python3 scripts/webrtc_fetch.py` checks the zip, unpacks it and prints what `LK_CUSTOM_WEBRTC` must be. With that
+   variable set, `scripts/package.py` builds with the library and takes its licence texts. `release.yml` does not set it
+   yet.
+
 ## What a signature proves
 
 - A first install trusts the web page the command was copied from. Somebody who can change that page or the GitHub

@@ -1,0 +1,6 @@
+#!/bin/sh
+# pkg-config as a release build sees it: there is no libva, so webrtc-sys compiles no H.264 encoder for VAAPI.
+for argument; do
+    if [ "$argument" = libva ]; then exit 1; fi
+done
+exec pkg-config "$@"

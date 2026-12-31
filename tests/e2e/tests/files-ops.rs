@@ -616,6 +616,20 @@ async fn files_arrive_whole_and_the_server_holds_only_ciphertext() {
             assert!(!holds(&database, needle), "{name}");
         }
     }
+
+    // Under a cap, a larger picture arrives smaller.
+    pair.set(&[(keys::FILES_MEDIA_QUALITY, Value::Text("low".into()))])
+        .await;
+    let large = folder.path().join("large.png");
+    image::RgbImage::from_fn(2000, 1000, |x, y| {
+        image::Rgb([x as u8, y as u8, (x ^ y) as u8])
+    })
+    .save(&large)
+    .unwrap();
+    send(&pair.ann, pair.a, pair.direct, "capped", &[large]);
+    let got = fetched(&pair.ben, pair.b, pair.direct, "capped").await;
+    let smaller = image::open(&got[0]).unwrap();
+    assert_eq!((smaller.width(), smaller.height()), (1280, 640));
 }
 
 /// A private channel of ann and ben that the server can read, or a group that it can't.

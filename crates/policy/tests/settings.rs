@@ -355,7 +355,7 @@ fn the_docs_table_and_the_list_agree() {
         {
             continue;
         }
-        let (name, by, v1) = (cells[1], cells[3], cells[4] == "✓");
+        let (name, by) = (cells[1], cells[3]);
         let listed = rows
             .get(name)
             .unwrap_or_else(|| panic!("docs row without settings: {name}"));
@@ -364,7 +364,11 @@ fn the_docs_table_and_the_list_agree() {
             let setting = find(key).unwrap_or_else(|| panic!("no setting {key}"));
             assert!(seen_keys.insert(setting.key), "{key} in two rows");
             assert_eq!(Some(setting.group), group, "{key}: group");
-            assert!(v1 || !setting.works, "{key} works but is not v1");
+            // Nothing may claim to work that is not built: links between orgs, email, updates and crash reports. The
+            // server's own settings are in its `ServerConfig`; no org's policy acts on them.
+            let elsewhere = matches!(setting.group, Group::Connections | Group::Server)
+                || setting.key == keys::JOINING_ALLOWED_EMAIL_DOMAINS;
+            assert!(!(elsewhere && setting.works), "{key} claims to work");
             let expected = match by {
                 // The row says S, but the server can't see inside a call.
                 _ if key == keys::CALLS_SCREEN_SHARING => EnforcedBy::Client,

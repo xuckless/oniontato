@@ -242,11 +242,11 @@ settings! {
         "Download per member per day",
         "How much one member can download in a day.",
         Kind::Number { min: MIB, max: 1024 * GIB, unit: Unit::Bytes }, DefaultValue::Number(5 * GIB);
-    FILES_UPLOAD_SPEED_BPS = "files.upload_speed_bps", Files, Server, false,
+    FILES_UPLOAD_SPEED_BPS = "files.upload_speed_bps", Files, Server, true,
         "Upload speed per member",
         "The fastest one member can upload; 0 means no limit.",
         Kind::Number { min: 0, max: 10_000_000_000, unit: Unit::BitsPerSecond }, DefaultValue::Number(0);
-    FILES_DOWNLOAD_SPEED_BPS = "files.download_speed_bps", Files, Server, false,
+    FILES_DOWNLOAD_SPEED_BPS = "files.download_speed_bps", Files, Server, true,
         "Download speed per member",
         "The fastest one member can download; 0 means no limit.",
         Kind::Number { min: 0, max: 10_000_000_000, unit: Unit::BitsPerSecond }, DefaultValue::Number(0);
@@ -266,23 +266,23 @@ settings! {
         "Files expire after",
         "Days until a file is deleted from the server; 0 keeps it.",
         Kind::Number { min: 0, max: 3650, unit: Unit::Days }, DefaultValue::Number(30);
-    FILES_ALLOWED_TYPES = "files.allowed_types", Files, ServerWhenReadable, false,
+    FILES_ALLOWED_TYPES = "files.allowed_types", Files, ServerWhenReadable, true,
         "Allowed file types",
         "In server-readable channels, only these file extensions are accepted, separated by commas; empty allows all.",
         Kind::Text { max_chars: 2000 }, DefaultValue::Text("");
-    FILES_BLOCKED_TYPES = "files.blocked_types", Files, ServerWhenReadable, false,
+    FILES_BLOCKED_TYPES = "files.blocked_types", Files, ServerWhenReadable, true,
         "Blocked file types",
         "These file extensions are refused in server-readable channels, separated by commas.",
         Kind::Text { max_chars: 2000 }, DefaultValue::Text("");
-    FILES_STRIP_LOCATION = "files.strip_location", Files, Client, false,
+    FILES_STRIP_LOCATION = "files.strip_location", Files, Client, true,
         "Remove photo location",
         "Apps remove where it was taken from JPEG, PNG, WebP and HEIC pictures and MP4 and MOV videos before sending.",
         Kind::Flag, DefaultValue::Flag(true);
-    FILES_MEDIA_QUALITY = "files.media_quality", Files, Client, false,
+    FILES_MEDIA_QUALITY = "files.media_quality", Files, Client, true,
         "Picture quality cap",
         "How much apps shrink pictures before sending. Videos are sent as they are.",
         Kind::Choice(QUALITY), DefaultValue::Text("original");
-    FILES_AUTO_DOWNLOAD_MAX_BYTES = "files.auto_download_max_bytes", Files, Client, false,
+    FILES_AUTO_DOWNLOAD_MAX_BYTES = "files.auto_download_max_bytes", Files, Client, true,
         "Automatic download limit",
         "Apps fetch files up to this size without asking; 0 always asks.",
         Kind::Number { min: 0, max: GIB, unit: Unit::Bytes }, DefaultValue::Number(10 * MIB);
@@ -418,7 +418,7 @@ settings! {
         "Keep server-readable history",
         "Days the server keeps messages in server-readable channels.",
         Kind::Number { min: 1, max: 3650, unit: Unit::Days }, DefaultValue::Number(365);
-    RETENTION_LAST_SEEN = "retention.last_seen", Retention, Server, false,
+    RETENTION_LAST_SEEN = "retention.last_seen", Retention, Server, true,
         "Store last seen",
         "Remembers when each member was last online.",
         Kind::Flag, DefaultValue::Flag(true);
@@ -438,15 +438,15 @@ settings! {
         "Keep access log",
         "Days an access log entry is kept.",
         Kind::Number { min: 1, max: 365, unit: Unit::Days }, DefaultValue::Number(7);
-    RETENTION_ON_LEAVE = "retention.on_leave", Retention, Server, false,
+    RETENTION_ON_LEAVE = "retention.on_leave", Retention, Server, true,
         "When a member leaves",
-        "Whether the member's data is kept or erased.",
+        "Whether the member's data is kept or erased. Choosing erase also erases those who already left.",
         Kind::Choice(ON_LEAVE), DefaultValue::Text("erase");
-    RETENTION_MEMBER_EXPORT = "retention.member_export", Retention, Server, false,
+    RETENTION_MEMBER_EXPORT = "retention.member_export", Retention, Server, true,
         "Members may export their data",
         "Lets members download a copy of their account data.",
         Kind::Flag, DefaultValue::Flag(true);
-    RETENTION_MEMBER_DELETE = "retention.member_delete", Retention, Server, false,
+    RETENTION_MEMBER_DELETE = "retention.member_delete", Retention, Server, true,
         "Members may delete their account",
         "Lets members delete their account themselves.",
         Kind::Flag, DefaultValue::Flag(true);
@@ -520,7 +520,7 @@ settings! {
         Kind::Number { min: 1, max: 365, unit: Unit::Count }, DefaultValue::Number(7);
     SERVER_BACKUP_ENCRYPTED = "server.backup_encrypted", Server, Server, false,
         "Encrypt backups",
-        "Protects backup files with a passphrase.",
+        "Seals backup files with a key kept on the server's computer; keep a copy of it elsewhere.",
         Kind::Flag, DefaultValue::Flag(true);
     SERVER_START_AT_LOGIN = "server.start_at_login", Server, Server, false,
         "Start at login",

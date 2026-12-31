@@ -273,7 +273,7 @@ impl Dashboard {
                 "No address for others: invites work only on this computer".to_owned()
             }
             Some(Reach::Connecting(_)) => "Connecting".to_owned(),
-            Some(Reach::Online(_)) if status.tested_from_here => {
+            Some(Reach::Online(_)) if !status.led_here.is_empty() => {
                 "Online. Tested from this computer.".to_owned()
             }
             Some(Reach::Online(_)) => "Online".to_owned(),

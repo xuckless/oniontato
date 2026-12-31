@@ -254,7 +254,7 @@ async fn status(_: Owner, State(app): State<Arc<App>>) -> Answer<Status> {
         storage_used,
         disk_free,
         tunnel: Some(reach::tunnel_status(&app)),
-        tested_from_here: reach::tested(&app),
+        led_here: reach::led_here(&app),
     }))
 }
 

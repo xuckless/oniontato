@@ -50,7 +50,7 @@ message Status {
   uint64 disk_free = 12;
   TunnelStatus tunnel = 13;
   // `online` rests on an address of the owner's or a tunnel's having led back here, asked from this computer.
-  bool tested_from_here = 14;
+  repeated string led_here = 14;
 }
 
 // A way in that the server itself runs a program for.

@@ -32,7 +32,8 @@ use oniontato_tunnel::Options;
 use tempfile::TempDir;
 use tokio::runtime::Runtime;
 
-pub const PATIENCE: Duration = Duration::from_secs(10);
+/// Only a failure waits this long. A hosted test machine is several times slower than a desk.
+pub const PATIENCE: Duration = Duration::from_secs(30);
 
 pub struct Server {
     pub app: Arc<App>,

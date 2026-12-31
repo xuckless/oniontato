@@ -280,7 +280,7 @@ async fn one_choice_gives_an_invite_that_a_real_client_joins_by_and_stop_closes_
     tunnel(server, Tunnel::Cloudflare).await;
     let up = online(server).await;
     assert_eq!(up.tunnel.unwrap().address, scene.tunnel.origin);
-    assert!(up.tested_from_here);
+    assert!(!up.led_here.is_empty());
     let folder = server.dir.path().join("helpers");
     assert!(folder.join("cloudflared-LICENSE.txt").exists());
     assert_eq!(
@@ -372,7 +372,7 @@ async fn online_only_when_the_address_leads_back_to_this_server() {
     scene.stand_in.says(&elsewhere.origin);
     tunnel(&scene.server, Tunnel::Cloudflare).await;
     let failed = problem(&scene.server, "something else answers there").await;
-    assert!(!failed.tested_from_here);
+    assert!(failed.led_here.is_empty());
     // It is asked again, and counts once it answers.
     scene.stand_in.says(&scene.tunnel.origin);
     tunnel(&scene.server, Tunnel::Cloudflare).await;
@@ -400,7 +400,7 @@ async fn an_address_of_the_owners_own_counts_at_once() {
         std::slice::from_ref(&origin)
     );
     tokio::time::timeout(PATIENCE, async {
-        while !status(server).await.tested_from_here {
+        while status(server).await.led_here != [origin.clone()] {
             tokio::task::yield_now().await;
         }
     })
@@ -409,7 +409,11 @@ async fn an_address_of_the_owners_own_counts_at_once() {
     let link = server.org("home").await;
     Person::new("ann").join(link).await;
     let kept = Config::load(server.dir.path()).unwrap();
-    assert_eq!(kept.public_origins, [origin]);
+    assert_eq!(kept.public_origins, std::slice::from_ref(&origin));
+    // The one that passed says nothing of the next.
+    let other = "https://elsewhere.invalid";
+    choose(server, Choice::Origin(other.into())).await.unwrap();
+    assert!(!status(server).await.led_here.iter().any(|led| led == other));
 }
 
 #[tokio::test]

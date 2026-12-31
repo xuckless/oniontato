@@ -610,13 +610,13 @@ async fn once(app: &App, kind: &Kind, listening: SocketAddr, folder: &Path) -> (
                 Some(line) = output.recv() => match read(&line, kind, domain) {
                     Said::Address(found) if address.as_ref() != Some(&found) => {
                         log::info!("{} gave the address {found}", kind.name);
-                        reach::tunnel_address(app, &found).await;
+                        reach::tunnel_address(app, kind.tunnel, &found).await;
                         address = Some(found);
                         if kind.ready.is_none() {
                             ask_at = Instant::now();
                         }
                     }
-                    Said::Visit(page) => reach::tunnel_state(app, State::Visit(page)),
+                    Said::Visit(page) => reach::tunnel_state(app, kind.tunnel, State::Visit(page)),
                     Said::Ready => ask_at = Instant::now(),
                     Said::Hint(found) => hint = Some(found),
                     Said::Address(_) | Said::Nothing => {}
@@ -630,7 +630,7 @@ async fn once(app: &App, kind: &Kind, listening: SocketAddr, folder: &Path) -> (
                     let origin = address.as_deref().unwrap_or_default();
                     let pause = match reach::leads_here(&http, origin, &app.key.id()).await {
                         Ok(()) => {
-                            reach::tunnel_state(app, State::Online(Ack {}));
+                            reach::tunnel_state(app, kind.tunnel, State::Online(Ack {}));
                             (answered, failures) = (true, 0);
                             programs.pause * PATIENT
                         }
@@ -640,7 +640,7 @@ async fn once(app: &App, kind: &Kind, listening: SocketAddr, folder: &Path) -> (
                                 let problem = format!(
                                     "{origin} can't be reached from this computer: {why}. The server keeps trying."
                                 );
-                                reach::tunnel_state(app, State::Problem(problem));
+                                reach::tunnel_state(app, kind.tunnel, State::Problem(problem));
                             }
                             programs.pause * if failures >= PATIENT { PATIENT } else { 1 }
                         }
@@ -661,13 +661,13 @@ async fn kept(app: &App, chosen: Tunnel, listening: SocketAddr, folder: &Path) {
     };
     let mut pauses = 1;
     loop {
-        reach::tunnel_state(app, State::Starting(Ack {}));
+        reach::tunnel_state(app, chosen, State::Starting(Ack {}));
         let (answered, problem) = once(app, kind, listening, folder).await;
         if answered {
             pauses = 1;
         }
         log::warn!("{problem}");
-        reach::tunnel_ended(app, problem);
+        reach::tunnel_ended(app, chosen, problem);
         sleep(app.tunnels.programs().pause * pauses).await;
         pauses = (pauses * 2).min(PATIENT);
     }

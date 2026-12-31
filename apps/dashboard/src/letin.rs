@@ -28,7 +28,7 @@ use crate::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Who {
     Anywhere,
-    Home,
+    ThisComputer,
     Own,
     /// Anywhere, at an address that stays.
     OneAddress,
@@ -46,10 +46,10 @@ const WHO: [(Who, &str, &[&str]); 3] = [
         ],
     ),
     (
-        Who::Home,
-        "Only my home network",
+        Who::ThisComputer,
+        "Only this computer",
         &[
-            "Apps on other computers connect only over https with a certificate they trust, or over your tailnet. Without one of those, the invite works only on this computer.",
+            "The invite works only on this computer: apps elsewhere, at home too, need a certificate they trust. For your other computers, install Tailscale and pick another way here, or choose People anywhere.",
         ],
     ),
     (
@@ -80,7 +80,7 @@ impl Wanted {
         let way = match self.who {
             Who::Anywhere => tunnel(Tunnel::Cloudflare),
             Who::OneAddress => tunnel(Tunnel::Tailscale),
-            Who::Home => tunnel(Tunnel::None),
+            Who::ThisComputer => tunnel(Tunnel::None),
             Who::Own => Way::Origin(self.origin.clone()),
         };
         WayChoice { way: Some(way) }
@@ -91,8 +91,12 @@ impl Wanted {
         let online = |t: &TunnelStatus| matches!(t.state, Some(State::Online(_)));
         match self.who {
             Who::Anywhere | Who::OneAddress => status.tunnel.as_ref().is_some_and(online),
-            Who::Home => true,
-            Who::Own => status.tested_from_here,
+            Who::ThisComputer => true,
+            Who::Own => {
+                // As the server writes it.
+                let asked = self.origin.trim().trim_end_matches('/');
+                status.led_here.iter().any(|led| led == asked)
+            }
         }
     }
 }
@@ -513,7 +517,7 @@ impl Dashboard {
         let invite = |cx: &mut Context<Self>| {
             button("new-invite-here", "New invite", cx, |this, cx| {
                 // There is nothing to open: the way in is there.
-                let wanted = this.wanted(Who::Home);
+                let wanted = this.wanted(Who::ThisComputer);
                 this.shown = Shown::Nothing;
                 this.let_in(Step::Invite(wanted), cx);
             })
@@ -579,7 +583,7 @@ mod tests {
         }
     }
 
-    fn status(tunnel: Option<State>, tested: bool) -> Box<Status> {
+    fn status(tunnel: Option<State>, led_here: &[&str]) -> Box<Status> {
         Box::new(Status {
             version: String::new(),
             started_at: 0,
@@ -596,7 +600,7 @@ mod tests {
                 address: String::new(),
                 address_changed: false,
             }),
-            tested_from_here: tested,
+            led_here: led_here.iter().map(|led| (*led).to_owned()).collect(),
         })
     }
 
@@ -605,9 +609,9 @@ mod tests {
         use Setup::*;
         let w = || wanted(Who::Anywhere);
         let own = || wanted(Who::Own);
-        let home = || wanted(Who::Home);
-        let online = || status(Some(State::Online(Ack {})), false);
-        let opening = || status(Some(State::Starting(Ack {})), false);
+        let here = || wanted(Who::ThisComputer);
+        let online = || status(Some(State::Online(Ack {})), &[]);
+        let opening = || status(Some(State::Starting(Ack {})), &[]);
         let way = Effect::Choose(w().way());
         let lost = || Step::Lost("gone".into());
         let failed = |problem: &str| Failed(w(), problem.into());
@@ -636,17 +640,24 @@ mod tests {
             (Waiting(w()), Step::Seen(opening()), Waiting(w()), None),
             (Waiting(w()), Step::Seen(online()), Making(w()), make(w())),
             (Waiting(own()), Step::Seen(online()), Waiting(own()), None),
+            // Another address that passed says nothing of this one.
             (
                 Waiting(own()),
-                Step::Seen(status(None, true)),
+                Step::Seen(status(None, &["https://old.example.org"])),
+                Waiting(own()),
+                None,
+            ),
+            (
+                Waiting(own()),
+                Step::Seen(status(None, &["https://chat.example.org"])),
                 Making(own()),
                 make(own()),
             ),
             (
-                Waiting(home()),
-                Step::Seen(status(None, false)),
-                Making(home()),
-                make(home()),
+                Waiting(here()),
+                Step::Seen(status(None, &[])),
+                Making(here()),
+                make(here()),
             ),
             (Waiting(own()), Step::Anyway, Making(own()), make(own())),
             (Making(w()), Step::Seen(online()), Making(w()), None),
@@ -698,7 +709,7 @@ mod tests {
         for (who, way) in [
             (Who::Anywhere, Way::Tunnel(Tunnel::Cloudflare as i32)),
             (Who::OneAddress, Way::Tunnel(Tunnel::Tailscale as i32)),
-            (Who::Home, Way::Tunnel(Tunnel::None as i32)),
+            (Who::ThisComputer, Way::Tunnel(Tunnel::None as i32)),
             (Who::Own, Way::Origin("https://chat.example.org".into())),
         ] {
             assert_eq!(wanted(who).way().way, Some(way), "{who:?}");

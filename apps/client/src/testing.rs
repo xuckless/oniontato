@@ -131,7 +131,7 @@ impl Screen {
     }
 
     /// Where the first thing named `name` is: a control before the text inside it, else the drawn text.
-    fn at(&mut self, name: &str) -> Point<Pixels> {
+    pub fn at(&mut self, name: &str) -> Point<Pixels> {
         let nodes = self.nodes();
         let named = |node: &&Node| node.label().or(node.value()).map(str::trim) == Some(name);
         let found = nodes
@@ -182,6 +182,10 @@ impl Screen {
     /// Turns the wheel over the thing named `name`; a positive distance goes towards the start.
     pub fn wheel(&mut self, name: &str, by: f32) {
         let position = self.at(name);
+        self.wheel_at(position, by);
+    }
+
+    pub fn wheel_at(&mut self, position: Point<Pixels>, by: f32) {
         self.cx.simulate_event(ScrollEvent {
             position,
             delta: ScrollDelta::Pixels(point(px(0.), px(by))),

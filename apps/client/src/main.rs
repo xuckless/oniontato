@@ -11,6 +11,8 @@ mod shell;
 mod store;
 #[cfg(test)]
 mod testing;
+#[cfg(test)]
+mod timeline_tests;
 
 fn main() -> Result<(), parallax::Error> {
     let logger = env_logger::Builder::from_default_env().build();

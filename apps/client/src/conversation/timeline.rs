@@ -70,12 +70,25 @@ impl Feed {
             self.follow();
         } else if !following {
             self.unseen += arrived.len();
-            // At the very top the first row stays in view by itself; keep the message below it instead.
-            if top.item_ix < HEAD && start == 0 && new.len() > old.len() + arrived.len() {
-                self.list.scroll_to(ListOffset {
-                    item_ix: HEAD + new.len() - old.len() - arrived.len(),
-                    offset_in_item: px(0.),
-                });
+            // Hold the first message in view that is still there, wherever it now is: rows change above and below
+            // it in the same update.
+            let seen = top.item_ix.saturating_sub(HEAD).min(old.len());
+            let held = old[seen..].iter().enumerate().find_map(|(skipped, o)| {
+                let now = new.iter().position(|m| m.key == o.key)?;
+                Some((skipped, now))
+            });
+            if let Some((skipped, now)) = held {
+                // The row above the oldest message stays in view by itself, unless older ones came in under it.
+                if top.item_ix >= HEAD || now > 0 {
+                    let offset = match top.item_ix >= HEAD && skipped == 0 {
+                        true => top.offset_in_item,
+                        false => px(0.),
+                    };
+                    self.list.scroll_to(ListOffset {
+                        item_ix: HEAD + now,
+                        offset_in_item: offset,
+                    });
+                }
             }
         }
     }

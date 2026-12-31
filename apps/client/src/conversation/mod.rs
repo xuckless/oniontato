@@ -5,17 +5,19 @@ mod create;
 mod header;
 mod members;
 mod messages;
+mod settings;
+mod timeline;
 
 use std::path::PathBuf;
 
 use oniontato_client_core::{
     AccountId, Action, AppState, Id,
     action::OrgAction,
-    state::{Account, Body, Connection, Conversation, Message, OrgPage},
+    state::{Account, Body, Connection, Conversation, ConversationKind, Message, OrgPage, Role},
 };
 use oniontato_ui_kit::{empty_state, text::now_ms};
 use parallax::{
-    gpui::{ScrollHandle, Subscription},
+    gpui::Subscription,
     prelude::*,
     widgets::text_field::{Chord, Command, TextField, TextFieldEvent, Unit},
 };
@@ -42,6 +44,32 @@ enum Composing {
     },
 }
 
+/// What this person may change here. The server's table (`RIGHTS` in its conversations.rs), which decides again.
+struct Rights {
+    update: bool,
+    add: bool,
+    remove: bool,
+    delete: bool,
+}
+
+impl Rights {
+    fn of(conversation: &Conversation) -> Self {
+        // Who made it, or an admin of the org.
+        let manages = conversation.my_role >= Role::Admin;
+        let [update, add, remove, delete] = match conversation.kind {
+            ConversationKind::Direct => [true, false, false, true],
+            ConversationKind::Group => [true, true, manages, manages],
+            ConversationKind::Channel => [manages; 4],
+        };
+        Self {
+            update,
+            add,
+            remove,
+            delete,
+        }
+    }
+}
+
 pub struct ConversationPane {
     account: AccountId,
     conversation: Id,
@@ -52,9 +80,8 @@ pub struct ConversationPane {
     /// Why the last send was not done.
     problem: Option<SharedString>,
     members_open: bool,
-    scroll: ScrollHandle,
-    /// The newest message drawn: a new one scrolls to the end.
-    newest: Option<Id>,
+    drafts: settings::Drafts,
+    feed: timeline::Feed,
     _subscriptions: [Subscription; 3],
 }
 
@@ -107,6 +134,16 @@ impl ConversationPane {
             store::observe(window, cx, Self::changed),
             cx.observe_window_activation(window, Self::changed),
         ];
+        let feed = timeline::Feed::new();
+        let pane = cx.weak_entity();
+        // Reaching the end again marks as read what is there, and leaving it shows the way back.
+        feed.list.set_scroll_handler(move |_, window, cx| {
+            let pane = pane.clone();
+            window.defer(cx, move |window, cx| {
+                // The pane may be gone by then.
+                pane.update(cx, |pane, cx| pane.changed(window, cx)).ok();
+            });
+        });
         let mut pane = Self {
             account,
             conversation,
@@ -115,8 +152,8 @@ impl ConversationPane {
             files: Vec::new(),
             problem: None,
             members_open: false,
-            scroll: ScrollHandle::new(),
-            newest: None,
+            drafts: Default::default(),
+            feed,
             _subscriptions: subscriptions,
         };
         pane.changed(window, cx);
@@ -152,23 +189,19 @@ impl ConversationPane {
         }
     }
 
-    /// Follows the store: scrolls to what is new, marks it read and drops an edit whose message is gone.
+    /// Follows the store: takes new messages, marks read those in view and drops an edit whose message is gone.
     fn changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let state = store::state(cx);
         cx.notify();
         let Some(account) = account_in(&state, self.account) else {
             return;
         };
-        let messages = account
-            .timelines
-            .get(&self.conversation)
-            .map_or(&[][..], |t| &t.messages);
-        let newest = messages.last().map(|m| m.key);
-        if newest != self.newest {
-            self.newest = newest;
-            self.scroll.scroll_to_bottom();
-        }
+        let timeline = account.timelines.get(&self.conversation);
+        self.feed
+            .take(timeline.cloned().unwrap_or_default(), account.me);
+        let messages = timeline.map_or(&[][..], |t| &t.messages);
         if window.is_window_active()
+            && self.feed.list.is_following_tail()
             && found(account, self.conversation).is_some_and(|c| c.unread > 0)
         {
             send(self.account, OrgAction::MarkRead(self.conversation), cx);

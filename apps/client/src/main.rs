@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod action_tests;
 mod app;
 #[cfg(test)]
 mod app_tests;

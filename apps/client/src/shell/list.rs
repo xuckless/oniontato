@@ -247,7 +247,7 @@ impl Render for ListPane {
             .child(
                 div().px(Space::Related.px(window, cx)).child(
                     TextField::search("search", self.query.clone())
-                        .placeholder("Search")
+                        .label("Search")
                         .on_change(cx.listener(move |this, text: &SharedString, _, cx| {
                             this.query = text.clone();
                             store::send(Action::Org(id, OrgAction::Search(text.to_string())), cx);

@@ -24,10 +24,10 @@ use parallax_system::{Alert, AlertButton, alert};
 
 use crate::store;
 
-pub use app_settings::AppSettingsPage;
+pub use app_settings::{AppSettingsPage, device_name_field};
 pub use devices::DevicesPage;
 pub use invites::InvitesPage;
-pub use linking::LinkingPage;
+pub use linking::{LinkingPage, progress as link_progress};
 pub use org_settings::OrgSettingsPage;
 pub use people::PeoplePage;
 pub use profile::ProfilePage;
@@ -102,7 +102,7 @@ fn action_button(
 }
 
 /// The same, after the person said yes: for what can't be taken back.
-fn confirmed_button(
+pub fn confirmed_button(
     id: impl Into<ElementId>,
     label: &'static str,
     question: String,

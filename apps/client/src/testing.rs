@@ -7,7 +7,8 @@ use oniontato_client_core::{Action, AppState};
 use oniontato_ui_kit::theme;
 use parallax::{
     gpui::{
-        Modifiers, TestAppContext, VisualTestContext,
+        Modifiers, MouseButton, Pixels, Point, ScrollDelta, ScrollEvent, TestAppContext,
+        VisualTestContext,
         accesskit::{Node, Role as A11yRole},
         point,
     },
@@ -29,7 +30,18 @@ pub struct Screen {
 
 /// What an app does at start-up, without the core, the keychain or the system's services.
 pub fn open(cx: &mut TestAppContext, state: AppState, width: f32) -> Screen {
+    open_view(cx, state, width, Main::new)
+}
+
+/// A window of its own for `view`.
+pub fn open_view<V: Render + 'static>(
+    cx: &mut TestAppContext,
+    state: AppState,
+    width: f32,
+    view: impl FnOnce(&mut Window, &mut Context<V>) -> V + 'static,
+) -> Screen {
     cx.update(|cx| {
+        cx.set_app_identity("test.oniontato", "Oniontato");
         parallax::widgets::init(cx);
         parallax_command_palette::init(cx);
         theme::install(cx);
@@ -38,10 +50,11 @@ pub fn open(cx: &mut TestAppContext, state: AppState, width: f32) -> Screen {
         store::show(state, cx);
     });
     let (_, cx) = cx.add_window_view(|window, cx| {
-        let main = cx.new(|cx| Main::new(window, cx));
-        Root::new(main, window, cx)
+        let view = cx.new(|cx| view(window, cx));
+        Root::new(view, window, cx)
     });
     let mut screen = Screen { cx: cx.clone() };
+    screen.cx.update(|window, _| window.activate_window());
     screen.cx.simulate_resize(size(px(width), px(800.)));
     screen.cx.simulate_a11y_activation();
     screen.draw();
@@ -64,6 +77,11 @@ impl Screen {
                 window.render_frame(cx);
             });
         }
+    }
+
+    pub fn close(mut self) {
+        self.cx.update(|window, _| window.remove_window());
+        self.cx.run_until_parked();
     }
 
     pub fn show(&mut self, state: AppState) {
@@ -92,25 +110,87 @@ impl Screen {
         self.words().iter().any(|word| word.contains(part))
     }
 
-    /// Clicks the first thing named `name`, preferring a control over the text inside it.
-    pub fn click(&mut self, name: &str) {
+    /// Where the first thing named `name` is: a control before the text inside it, else the drawn text.
+    fn at(&mut self, name: &str) -> Point<Pixels> {
         let nodes = self.nodes();
-        let named = |node: &&Node| node.label().or(node.value()) == Some(name);
+        let named = |node: &&Node| node.label().or(node.value()).map(str::trim) == Some(name);
         let found = nodes
             .iter()
             .filter(named)
             .find(|node| !matches!(node.role(), A11yRole::Label | A11yRole::TextRun))
             .or_else(|| nodes.iter().find(named));
-        let Some(bounds) = found.and_then(Node::bounds) else {
-            panic!("nothing named {name:?} on screen: {:#?}", self.words());
-        };
+        if let Some(bounds) = found.and_then(Node::bounds) {
+            return self.centre(bounds.x0, bounds.y0, bounds.x1, bounds.y1);
+        }
+        let drawn = self.cx.update(|window, _| texts(window));
+        match drawn.iter().find(|text| text.text().trim() == name) {
+            Some(text) => text.bounds().center(),
+            None => panic!("nothing named {name:?} on screen: {:#?}", self.words()),
+        }
+    }
+
+    /// The middle of a node's box, which is in device pixels.
+    fn centre(&mut self, x0: f64, y0: f64, x1: f64, y1: f64) -> Point<Pixels> {
         let scale = self.cx.update(|window, _| window.scale_factor()) as f64;
-        let at = point(
-            px(((bounds.x0 + bounds.x1) / 2. / scale) as f32),
-            px(((bounds.y0 + bounds.y1) / 2. / scale) as f32),
-        );
+        point(
+            px(((x0 + x1) / 2. / scale) as f32),
+            px(((y0 + y1) / 2. / scale) as f32),
+        )
+    }
+
+    fn click_bounds(&mut self, x0: f64, y0: f64, x1: f64, y1: f64) {
+        let at = self.centre(x0, y0, x1, y1);
         self.cx.simulate_click(at, Modifiers::default());
         self.draw();
+    }
+
+    pub fn click(&mut self, name: &str) {
+        let at = self.at(name);
+        self.cx.simulate_click(at, Modifiers::default());
+        self.draw();
+    }
+
+    pub fn right_click(&mut self, name: &str) {
+        let at = self.at(name);
+        self.cx
+            .simulate_mouse_down(at, MouseButton::Right, Modifiers::default());
+        self.cx
+            .simulate_mouse_up(at, MouseButton::Right, Modifiers::default());
+        self.draw();
+    }
+
+    /// Turns the wheel over the thing named `name`; a positive distance goes towards the start.
+    pub fn wheel(&mut self, name: &str, by: f32) {
+        let position = self.at(name);
+        self.cx.simulate_event(ScrollEvent {
+            position,
+            delta: ScrollDelta::Pixels(point(px(0.), px(by))),
+            ..Default::default()
+        });
+        self.draw();
+    }
+
+    pub fn press(&mut self, keys: &str) {
+        self.cx.simulate_keystrokes(keys);
+        self.draw();
+    }
+
+    pub fn type_text(&mut self, text: &str) {
+        self.cx.simulate_input(text);
+        self.draw();
+    }
+
+    /// Clicks the last thing named `name`: what lies over the rest, such as a dialog and its buttons.
+    pub fn click_over(&mut self, name: &str) {
+        let asked = self
+            .nodes()
+            .iter()
+            .rfind(|node| node.label() == Some(name))
+            .and_then(Node::bounds);
+        let Some(bounds) = asked else {
+            panic!("nothing named {name:?} on top: {:#?}", self.words());
+        };
+        self.click_bounds(bounds.x0, bounds.y0, bounds.x1, bounds.y1);
     }
 
     pub fn taken(&mut self) -> Vec<Action> {

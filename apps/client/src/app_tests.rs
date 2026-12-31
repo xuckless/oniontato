@@ -4,8 +4,9 @@ use std::sync::Arc;
 
 use oniontato_client_core::{
     AccountId, Action, Id, fixtures,
-    state::{Account, AppState, Connection, Join, Link, OrgPage, Route},
+    state::{Account, AppState, Connection, Join, Link, OrgPage, Privacy, Route},
 };
+use oniontato_policy::{Value, keys};
 use oniontato_ui_kit::text::READABLE_WARNING;
 use parallax::gpui::{self, TestAppContext};
 
@@ -13,7 +14,7 @@ use crate::testing::{NARROW, WIDE, open};
 
 type Condition = fn(&mut Account);
 
-fn home() -> AccountId {
+pub fn home() -> AccountId {
     AccountId([1; 16])
 }
 
@@ -165,5 +166,49 @@ fn what_is_protected_is_said_where_it_matters(cx: &mut TestAppContext) {
         "other members, who then see your IP address",
     ] {
         assert!(screen.says(line), "{line}: {:#?}", screen.words());
+    }
+}
+
+#[gpui::test]
+fn notifications_say_no_more_than_allowed(cx: &mut TestAppContext) {
+    // The org's setting, the person's two switches, and what is posted.
+    let named = "announcements · Potato Farm";
+    let rows = [
+        ("full", true, Privacy::Standard, named, "@sam secret"),
+        ("full", false, Privacy::Standard, named, "New message"),
+        ("full", true, Privacy::Private, named, "New message"),
+        ("sender", true, Privacy::Standard, named, "New message"),
+        (
+            "hidden",
+            true,
+            Privacy::Standard,
+            "Oniontato",
+            "New message",
+        ),
+    ];
+    let state = |org: &str, show: bool, privacy, unread| {
+        let mut state = at(OrgPage::Home, |a| {
+            let mut policy = (*a.policy).clone();
+            let value = Value::Text(org.into());
+            assert!(policy.set(keys::SECURITY_NOTIFICATION_TEXT, value).is_ok());
+            a.policy = Arc::new(policy);
+            let conversation = a.conversations.iter_mut().find(|c| c.id == Id([11; 16]));
+            if let Some(c) = conversation {
+                c.unread = unread;
+                if let Some(last) = &mut c.last_message {
+                    last.text = "@sam secret".into();
+                }
+            }
+        });
+        state.settings.notifications_show_text = show;
+        state.settings.privacy = privacy;
+        state
+    };
+    let mut screen = open(cx, fixtures::demo(), WIDE);
+    for (unread, (org, show, privacy, title, body)) in (4..).zip(rows) {
+        screen.show(state(org, show, privacy, unread));
+        let posted = screen.cx.platform().shown_system_notifications();
+        let last = posted.last().map(|n| (n.title.as_ref(), n.body.as_ref()));
+        assert_eq!(last, Some((title, body)), "{org} {show} {privacy:?}");
     }
 }

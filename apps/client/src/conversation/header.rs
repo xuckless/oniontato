@@ -138,7 +138,7 @@ impl ConversationPane {
                     .children(calls)
                     .child(button("mute", mute, OrgAction::Mute { conversation: c, muted: !conversation.muted }))
                     .children(other.map(|other| button("profile", "Profile", OrgAction::Open(OrgPage::Profile(other)))))
-                    .child(Button::new("members", "Members").variant(Variant::Ghost).on_click(cx.listener(|this, _, _, cx| {
+                    .child(Button::new("members", "Details").variant(Variant::Ghost).on_click(cx.listener(|this, _, _, cx| {
                         this.members_open = !this.members_open;
                         cx.notify();
                     })))

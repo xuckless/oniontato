@@ -47,6 +47,8 @@ struct Instance(#[allow(dead_code, reason = "dropping it gives up the claim")] S
 impl Global for Instance {}
 
 pub fn launch(cx: &mut App) {
+    // Without an identity the system drops notifications; only `cargo parallax` builds are given one by themselves.
+    cx.set_app_identity(APP_ID, NAME);
     parallax::widgets::init(cx);
     parallax_command_palette::init(cx);
     theme::install(cx);
@@ -216,12 +218,13 @@ impl Main {
         subscriptions.extend(theme::follow(window, cx));
         let focus = cx.focus_handle();
         focus.focus(window, cx);
-        // What was already there when the window opened is said too.
-        let mut announcer = Announcer::default();
-        announcer.on_change(window, cx);
+        // What was already there when the window opened is said too, once the window has its `Root` for toasts.
+        cx.defer_in(window, |this, window, cx| {
+            this.announcer.on_change(window, cx)
+        });
         Self {
             focus,
-            announcer,
+            announcer: Announcer::default(),
             welcome: cx.new(|_| Welcome::default()),
             list: cx.new(|_| ListPane::new(AccountId::default())),
             settings: cx.new(|cx| AppSettingsPage::new(window, cx)),

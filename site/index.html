@@ -61,11 +61,11 @@ signed with the keys that copy holds, including a post-quantum signature.</p>
 curl -fsSLO $r/SHA256SUMS -O $r/SHA256SUMS.sig -O $r/install.sh
 echo 'oniontato @SSH_KEY@' &gt; signers
 ssh-keygen -Y verify -f signers -I oniontato -n oniontato-release -s SHA256SUMS.sig &lt; SHA256SUMS
-grep '  install.sh$' SHA256SUMS | shasum -a 256 -c
+grep '  install.sh$' SHA256SUMS | sha256sum -c    # on a Mac: shasum -a 256 -c
 less install.sh
 sh install.sh app</code></pre>
-<p class="quiet">The second line of output must say <code>install.sh: OK</code>, and the check before it
-<code>Good "oniontato-release" signature</code>.</p>
+<p class="quiet">The signature check must say <code>Good "oniontato-release" signature</code>, and the one after it
+<code>install.sh: OK</code>. Stop if either says anything else.</p>
 </main>
 </body>
 </html>

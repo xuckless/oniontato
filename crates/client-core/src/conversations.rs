@@ -32,9 +32,9 @@ const TURN_MS: u32 = 100;
 const TURNS_MS: u32 = 5000;
 /// How long a commit or a welcome that should be on its way may take.
 const PATIENCE: Duration = Duration::from_secs(30);
-/// As many as fit in one frame, with room to spare.
 /// Far more than a conversation has.
 const MOST_DEVICES: usize = 20_000;
+/// As many as fit in one frame, with room to spare.
 const KNOWN_KEYS: usize = 10_000;
 /// By wire value, from `ROLE_GUEST` = 1.
 const ROLES: [Role; 5] = [

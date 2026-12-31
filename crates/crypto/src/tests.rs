@@ -1,9 +1,9 @@
 use std::collections::BTreeMap;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use ed25519_dalek::{Signer as _, SigningKey};
 use oniontato_protocol::{
     Challenge, Content, DeviceCert, KnownKey, LinkOffered, LinkPayload, Text, content, context,
+    sign,
 };
 use openmls::prelude::{OpenMlsCrypto as _, OpenMlsProvider as _};
 use prost::Message as _;
@@ -11,13 +11,17 @@ use sha2::{Digest as _, Sha256};
 
 use crate::{
     CHUNK_OVERHEAD, Core, Error, FileKey, MemberDevice, PendingCommit, Received, Record,
-    RecordMutation, account::LINK_HPKE, group::pad, identity::signed_input, safety_number,
-    seal::Sealer, verify_device_cert, verify_server_hello,
+    RecordMutation, account::LINK_HPKE, group::pad, safety_number, seal::Sealer,
+    verify_server_hello,
 };
 
 const KEY: [u8; 32] = [7; 32];
 const ORG: [u8; 16] = [9; 16];
 const ROOM: [u8; 16] = [3; 16];
+/// Where the app dialled.
+const AT: &str = "https://chat.example.com";
+/// Where each of the two signatures starts.
+const HALVES: [(&str, usize); 2] = [("Ed25519", 0), ("ML-DSA", sign::CLASSICAL_SIGNATURE)];
 
 fn hex(text: &str) -> Vec<u8> {
     (0..text.len())
@@ -89,6 +93,7 @@ fn listed(core: &Core) -> MemberDevice {
         device: Some(DeviceCert {
             cert: core.device_cert_for(&me.device_id).unwrap().into(),
             device_id: me.device_id.into(),
+            key: me.device_key.into(),
         }),
     }
 }
@@ -140,16 +145,6 @@ fn reads(from: &mut Core, to: &mut Core, body: &str) {
 
 #[test]
 fn known_answers() {
-    // RFC 8032 section 7.1, TEST 1.
-    let secret = hex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60");
-    let public = hex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a");
-    let signature = hex(
-        "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
-    );
-    let key = crate::identity::signing_key(&secret).unwrap();
-    assert_eq!(key.verifying_key().to_bytes()[..], public);
-    assert_eq!(key.sign(b"").to_bytes()[..], signature);
-
     // draft-ietf-hpke-pq test vectors, MLKEM768-X25519 (X-Wing): DeriveKeyPair for the linking suite.
     let core = empty();
     let keys = core
@@ -168,38 +163,42 @@ fn known_answers() {
         Sha256::digest(&keys.public)[..],
         hex("ad42b3d8669605eb351273b945e2f4bfe62986517b411e606c225d96d4de9099")
     );
+}
 
-    // What a signature covers: the context, a zero, then the parts.
-    assert_eq!(
-        signed_input(context::DEVICE_CERT, &[&ORG, &[5; 32]]),
-        [&b"oniontato-device-cert-v2\0"[..], &ORG, &[5; 32]].concat()
-    );
+fn key(seed: u8) -> sign::Keys {
+    sign::Keys::from_seed(&[seed; sign::SEED]).unwrap()
+}
+
+fn flipped(bytes: &[u8], at: usize) -> Vec<u8> {
+    let mut changed = bytes.to_vec();
+    changed[at] ^= 1;
+    changed
 }
 
 /// A server's answer to `Hello`, signed as the protocol says.
-fn hello(server: &SigningKey, nonce: &[u8; 32], tls: &[u8]) -> Challenge {
+fn hello(server: &sign::Keys, nonce: &[u8; 32], tls: &[u8]) -> Challenge {
     let signed_tls = if tls.is_empty() { &[0; 32][..] } else { tls };
-    let input = signed_input(context::SERVER_HELLO, &[nonce, &[4; 32], &ORG, signed_tls]);
+    let parts: [&[u8]; 5] = [nonce, &[4; 32], &ORG, signed_tls, AT.as_bytes()];
     Challenge {
         server_nonce: vec![4; 32].into(),
-        server_key: server.verifying_key().to_bytes().to_vec().into(),
+        server_key: server.public().to_vec().into(),
         org_id: ORG.to_vec().into(),
         tls_cert_sha256: tls.to_vec().into(),
-        signature: server.sign(&input).to_bytes().to_vec().into(),
+        signature: server.sign(context::SERVER_HELLO, &parts).unwrap().into(),
         ..Default::default()
     }
 }
 
 #[test]
 fn a_server_hello_must_be_signed_by_the_pinned_key_for_this_very_hello() {
-    let [server, impostor] = [1, 2].map(|seed| SigningKey::from_bytes(&[seed; 32]));
-    let pinned = server.verifying_key().to_bytes();
+    let [server, impostor] = [1, 2].map(key);
+    let pinned = server.id();
     let nonce = [6; 32];
     for tls in [&[][..], &[8; 32]] {
-        verify_server_hello(&hello(&server, &nonce, tls), &nonce, &pinned).unwrap();
+        verify_server_hello(&hello(&server, &nonce, tls), &nonce, &pinned, AT).unwrap();
     }
     type Change = fn(&mut Challenge);
-    let bad: [(&str, Change); 9] = [
+    let bad: [(&str, Change); 12] = [
         ("server nonce", |c| c.server_nonce = vec![5; 32].into()),
         ("org", |c| c.org_id = vec![1; 16].into()),
         ("certificate", |c| c.tls_cert_sha256 = vec![1; 32].into()),
@@ -209,8 +208,21 @@ fn a_server_hello_must_be_signed_by_the_pinned_key_for_this_very_hello() {
         ("certificate length", |c| {
             c.tls_cert_sha256 = vec![8; 31].into()
         }),
-        ("signature", |c| c.signature = vec![0; 64].into()),
-        ("signature length", |c| c.signature = vec![0; 63].into()),
+        ("signature", |c| {
+            c.signature = vec![0; sign::SIGNATURE].into()
+        }),
+        ("signature length", |c| {
+            c.signature = vec![0; sign::SIGNATURE - 1].into()
+        }),
+        ("Ed25519 signature", |c| {
+            c.signature = flipped(&c.signature, 0).into()
+        }),
+        ("ML-DSA signature", |c| {
+            c.signature = flipped(&c.signature, sign::CLASSICAL_SIGNATURE).into()
+        }),
+        ("ML-DSA signature left out", |c| {
+            c.signature.truncate(sign::CLASSICAL_SIGNATURE)
+        }),
         ("server key", |c| c.server_key = vec![1; 32].into()),
         ("nonce length", |c| c.server_nonce = vec![4; 31].into()),
     ];
@@ -218,18 +230,22 @@ fn a_server_hello_must_be_signed_by_the_pinned_key_for_this_very_hello() {
         let mut challenge = hello(&server, &nonce, &[8; 32]);
         change(&mut challenge);
         assert!(
-            verify_server_hello(&challenge, &nonce, &pinned).is_err(),
+            verify_server_hello(&challenge, &nonce, &pinned, AT).is_err(),
             "{name}"
         );
     }
     let good = hello(&server, &nonce, &[]);
     assert!(
-        verify_server_hello(&good, &[0; 32], &pinned).is_err(),
+        verify_server_hello(&good, &[0; 32], &pinned, AT).is_err(),
         "an answer to another hello"
     );
     assert!(
-        verify_server_hello(&hello(&impostor, &nonce, &[]), &nonce, &pinned).is_err(),
+        verify_server_hello(&hello(&impostor, &nonce, &[]), &nonce, &pinned, AT).is_err(),
         "another server"
+    );
+    assert!(
+        verify_server_hello(&good, &nonce, &pinned, "https://chat.example.net").is_err(),
+        "passed off at another address"
     );
 }
 
@@ -237,19 +253,13 @@ fn a_server_hello_must_be_signed_by_the_pinned_key_for_this_very_hello() {
 fn the_device_signs_only_its_own_orgs_challenge() {
     let core = account("alice", 1);
     let nonce = [6; 32];
-    let challenge = hello(&SigningKey::from_bytes(&[1; 32]), &nonce, &[]);
+    let challenge = hello(&key(1), &nonce, &[]);
     let signature = core.sign_challenge(&challenge, &nonce).unwrap();
-    let input = signed_input(
-        context::AUTH,
-        &[&challenge.server_key, &ORG, &nonce, &[4; 32]],
-    );
-    crate::identity::verifying_key(&device_id(&core))
-        .unwrap()
-        .verify_strict(
-            &input,
-            &ed25519_dalek::Signature::from_slice(&signature).unwrap(),
-        )
-        .unwrap();
+    let public = core.device_keys().unwrap().public().to_vec();
+    let server = sign::id(&challenge.server_key);
+    let parts: [&[u8]; 4] = [&server, &ORG, &nonce, &[4; 32]];
+    assert!(sign::verify(&public, context::AUTH, &parts, &signature));
+    assert_eq!(sign::id(&public)[..], device_id(&core));
 
     let mut other = challenge.clone();
     other.org_id = vec![1; 16].into();
@@ -261,46 +271,6 @@ fn the_device_signs_only_its_own_orgs_challenge() {
         empty().sign_challenge(&challenge, &nonce),
         Err(Error::State(_))
     ));
-}
-
-#[test]
-fn device_certs_bind_the_account_the_org_and_the_device() {
-    let core = account("alice", 1);
-    let me = core.identity().unwrap().unwrap();
-    let cert = core.device_cert_for(&me.device_id).unwrap();
-    let stranger = account("bob", 2).identity().unwrap().unwrap();
-    let mut tampered = cert.clone();
-    tampered[10] ^= 1;
-    let (key, device) = (&me.account_key, &me.device_id[..]);
-    for (name, account, org, device, cert, valid) in [
-        ("good", key, ORG, device, &cert, true),
-        (
-            "another account",
-            &stranger.account_key,
-            ORG,
-            device,
-            &cert,
-            false,
-        ),
-        ("another org", key, [1; 16], device, &cert, false),
-        (
-            "another device",
-            key,
-            ORG,
-            &stranger.device_id,
-            &cert,
-            false,
-        ),
-        ("tampered", key, ORG, device, &tampered, false),
-        ("short device id", key, ORG, &device[..31], &cert, false),
-    ] {
-        assert_eq!(
-            verify_device_cert(account, &org, device, cert),
-            valid,
-            "{name}"
-        );
-    }
-    assert!(core.device_cert_for(&[1; 5]).is_err());
 }
 
 #[test]
@@ -450,7 +420,7 @@ fn linking_carries_the_account_and_the_known_keys() {
     assert!(start.code.len() <= 2000, "{}", start.code.len());
     let known = vec![KnownKey {
         user_id: vec![2; 16].into(),
-        account_key: vec![5; 32].into(),
+        account_id: vec![5; 32].into(),
         verified: true,
         blocked: false,
     }];
@@ -458,10 +428,11 @@ fn linking_carries_the_account_and_the_known_keys() {
     assert_eq!(offered.link_id[..], start.link_id);
     // X-Wing's encapsulation: an ML-KEM-768 ciphertext and an X25519 key.
     assert_eq!(offered.bundle.as_ref().unwrap().enc.len(), 1088 + 32);
-    assert!(verify_device_cert(
+    assert!(sign::device_cert_valid(
         &me.account_key,
         &ORG,
         &start.device_id,
+        &start.device_key,
         &device.cert
     ));
     let (linked, got) = new.link_finish(&offered, ORG).unwrap();
@@ -581,7 +552,7 @@ fn link_codes_are_checked_and_cancelled_links_forgotten() {
 #[test]
 fn safety_numbers_are_the_same_on_both_sides() {
     let [a, b, c] = [("alice", 1), ("bob", 2), ("carol", 3)].map(|(name, id)| account(name, id));
-    let key = |core: &Core| core.identity().unwrap().unwrap().account_key;
+    let key = |core: &Core| sign::id(&core.identity().unwrap().unwrap().account_key);
     let ab = a.safety_number(&key(&b)).unwrap();
     assert_eq!(ab, b.safety_number(&key(&a)).unwrap());
     assert_eq!(ab, safety_number(&key(&a), &key(&b)).unwrap());
@@ -699,7 +670,15 @@ fn only_certified_devices_with_their_own_key_packages_get_in() {
     (forged.user_id, forged.account_key) = (bob.user_id.clone(), bob.account_key.clone());
     let mut uncertified = bob;
     uncertified.device = None;
-    for (name, entry) in [("forged", forged), ("no cert", uncertified)] {
+    let broken = HALVES.map(|(name, at)| {
+        let mut entry = list[1].clone();
+        let device = entry.device.as_mut().unwrap();
+        device.cert = flipped(&device.cert, at).into();
+        entry.user_id = vec![8; 16].into();
+        (name, entry)
+    });
+    let rows = [("forged", forged), ("no cert", uncertified)];
+    for (name, entry) in rows.into_iter().chain(broken) {
         let wanted = [list.clone(), vec![entry]].concat();
         assert!(
             matches!(a.set_devices(ROOM, &wanted), Err(Error::Crypto(_))),
@@ -845,4 +824,63 @@ fn call_signals_are_bound_to_the_call_and_both_ends() {
         assert!(key.open(from, to, &sealed).is_err(), "{name}");
     }
     assert!(c.call_key(ROOM, [1; 16]).is_err(), "not in the group");
+}
+
+#[test]
+fn a_call_signal_needs_both_of_the_senders_signatures() {
+    let (mut a, mut b, c) = (account("alice", 1), account("bob", 2), account("carol", 3));
+    group(&mut [&mut a, &mut b]);
+    let ids = [&a, &b].map(device_id);
+    let outsider = device_id(&c);
+    // In both directions.
+    for (sender, receiver, from, to) in [(&a, &b, &ids[0], &ids[1]), (&b, &a, &ids[1], &ids[0])] {
+        let route = crate::CallRoute {
+            conversation: ROOM,
+            call: [1; 16],
+            epoch: 1,
+            from,
+            to,
+        };
+        let good = sender.sign_call_signal(&route, b"offer").unwrap();
+        receiver.verify_call_signal(&route, &good).unwrap();
+        let mut bad: Vec<_> = HALVES
+            .map(|(name, at)| {
+                let mut signal = good.clone();
+                signal.signature = flipped(&signal.signature, at).into();
+                (name, signal)
+            })
+            .into();
+        let mut cut = good.clone();
+        cut.signature.truncate(sign::CLASSICAL_SIGNATURE);
+        let mut content = good.clone();
+        content.content = b"other".to_vec().into();
+        let mut unkeyed = good.clone();
+        unkeyed.device_key.clear();
+        // The sender's Ed25519 half, as the group has it, beside another ML-DSA key and that key's signature.
+        let mut mixed = good.clone();
+        mixed.device_key = [
+            &good.device_key[..sign::CLASSICAL_PUBLIC],
+            &key(7).public()[sign::CLASSICAL_PUBLIC..],
+        ]
+        .concat()
+        .into();
+        bad.extend([
+            ("ML-DSA left out", cut),
+            ("other content", content),
+            ("no key", unkeyed),
+            ("another ML-DSA key", mixed),
+        ]);
+        for (name, signal) in bad {
+            assert!(
+                receiver.verify_call_signal(&route, &signal).is_err(),
+                "{name}"
+            );
+        }
+        let stranger = crate::CallRoute {
+            from: &outsider,
+            ..route
+        };
+        let theirs = c.sign_call_signal(&stranger, b"offer").unwrap();
+        assert!(receiver.verify_call_signal(&stranger, &theirs).is_err());
+    }
 }

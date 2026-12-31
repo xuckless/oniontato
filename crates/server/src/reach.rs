@@ -156,6 +156,17 @@ pub fn addresses(app: &App) -> Vec<String> {
     addresses
 }
 
+/// Whether an app that dialled `origin` is somewhere this server answers: it signs no other address, so nobody can
+/// pass it off at one of their own. This computer and a tailnet need no listing.
+pub(crate) fn answers_at(app: &App, origin: &str) -> bool {
+    address::span(origin).is_ok_and(|span| {
+        span < Span::Anywhere
+            || known(app)
+                .iter()
+                .any(|own| own.eq_ignore_ascii_case(origin))
+    })
+}
+
 /// What signed-in apps are told to keep: never an address that only means something on this computer.
 pub(crate) fn shareable(app: &App) -> Vec<String> {
     let mut shareable = known(app);
@@ -499,7 +510,7 @@ async fn tunnel(app: Arc<App>, relay: String, options: Options, slots: Arc<Semap
         set(&app, Way::Relay, Reach::Connecting(Ack {}));
         let config = TunnelConfig {
             relay: relay.clone(),
-            server_key: app.key.signing_key().clone(),
+            server_key: app.key.clone(),
             name: name.clone(),
         };
         let client = Client::connect_with(config, options.clone());

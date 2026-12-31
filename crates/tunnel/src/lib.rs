@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-pub use ed25519_dalek::SigningKey;
+pub use oniontato_protocol::sign::Keys;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -34,7 +34,7 @@ pub struct TunnelConfig {
     /// The relay's origin: `https://relay.example.org`, with `:port` when it isn't 443.
     pub relay: String,
     /// The server's identity key. The name stays bound to it.
-    pub server_key: SigningKey,
+    pub server_key: Keys,
     /// The wanted label: `<name>.<relay domain>`.
     pub name: String,
 }
@@ -370,11 +370,9 @@ async fn register(
             .get_ref()
             .1
             .export_keying_material([0u8; 32], wire::EXPORTER_LABEL, None)?;
-    wire::write_message(
-        &mut stream,
-        &wire::register(&config.server_key, &config.name, &exported),
-    )
-    .await?;
+    let register = wire::register(&config.server_key, &config.name, &exported)
+        .ok_or(Error::Config("the server key could not sign"))?;
+    wire::write_message(&mut stream, &register).await?;
     match wire::read_message::<wire::TunnelAnswer>(&mut stream)
         .await?
         .result
@@ -427,7 +425,7 @@ mod tests {
     async fn a_bad_address_is_reported() {
         let client = Client::connect(TunnelConfig {
             relay: "https://not a host".into(),
-            server_key: SigningKey::from_bytes(&[1; 32]),
+            server_key: Keys::from_seed(&[1; 64]).unwrap(),
             name: "potato".into(),
         });
         assert!(matches!(client.accept().await, Err(Error::Closed)));

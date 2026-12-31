@@ -22,8 +22,8 @@ pub(crate) fn insert(
     check_room(c, org, user, &who.device)?;
     // Signing in records when it was last seen, if the org keeps that.
     c.execute(
-        "INSERT INTO devices (id, user_id, org_id, cert, name, platform, created_at, last_seen_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)",
+        "INSERT INTO devices (id, user_id, org_id, cert, name, platform, created_at, last_seen_at, key)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8)",
         params![
             who.device,
             user,
@@ -31,7 +31,8 @@ pub(crate) fn insert(
             who.cert,
             who.device_name,
             who.platform,
-            now
+            now,
+            who.device_key
         ],
     )?;
     Ok(())

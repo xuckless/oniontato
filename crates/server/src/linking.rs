@@ -5,14 +5,14 @@ use std::net::IpAddr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use oniontato_policy::keys;
-use oniontato_protocol::{self as protocol, server_frame};
+use oniontato_protocol::{self as protocol, server_frame, sign};
 use rusqlite::params;
 use tokio::sync::mpsc;
 
 use crate::app::{App, Outbound};
 use crate::limits::subject;
 use crate::members::Newcomer;
-use crate::session::{Session, cert_valid};
+use crate::session::Session;
 use crate::{Error, Reply, approvals, audit, conversations, devices, members, policy};
 
 pub(crate) const TTL_MS: i64 = 10 * 60_000;
@@ -21,6 +21,7 @@ pub(crate) const TTL_MS: i64 = 10 * 60_000;
 struct Link {
     org: [u8; 16],
     device: [u8; 32],
+    device_key: Vec<u8>,
     name: String,
     platform: i32,
     tx: mpsc::Sender<Outbound>,
@@ -58,6 +59,9 @@ pub(crate) fn link_open(
         .as_ref()
         .try_into()
         .map_err(|_| Error::bad_request("The device id must be 32 bytes."))?;
+    if req.device_key.len() != sign::PUBLIC || device != sign::id(&req.device_key) {
+        return Err(Error::bad_request("The device id is not its key's."));
+    }
     let name = members::valid_name(&req.device_name)?;
     let now = app.now();
     let expires_at = now + TTL_MS;
@@ -71,6 +75,7 @@ pub(crate) fn link_open(
         Link {
             org,
             device,
+            device_key: req.device_key.to_vec(),
             name,
             platform: req.platform,
             tx,
@@ -112,7 +117,13 @@ pub async fn link_offer(app: &Arc<App>, s: &Session, req: protocol::LinkOffer) -
                 params![user],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
-            if !cert_valid(&account_key, org, &link.device, &cert.cert) {
+            if !sign::device_cert_valid(
+                &account_key,
+                &org,
+                &link.device,
+                &link.device_key,
+                &cert.cert,
+            ) {
                 return Err(Error::bad_signature("The signature does not match."));
             }
             let who = Newcomer {
@@ -120,6 +131,7 @@ pub async fn link_offer(app: &Arc<App>, s: &Session, req: protocol::LinkOffer) -
                 display_name,
                 account_key,
                 device: link.device,
+                device_key: link.device_key,
                 cert: cert.cert.to_vec(),
                 device_name: link.name,
                 platform: link.platform,

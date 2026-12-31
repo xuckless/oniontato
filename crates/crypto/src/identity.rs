@@ -1,72 +1,39 @@
-//! Signature inputs, device certs and safety numbers.
+//! Keys, device certs, the server's greeting and safety numbers. The signatures themselves are
+//! [`oniontato_protocol::sign`].
 
-use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
-use oniontato_protocol::{Challenge, context};
+use oniontato_protocol::{Challenge, context, sign};
 use sha2::{Digest, Sha512};
 use zeroize::Zeroizing;
 
 use crate::{Error, Result, random};
 
-/// `context || 0x00 || parts`; callers pass parts of fixed length.
-pub(crate) fn signed_input(context: &[u8], parts: &[&[u8]]) -> Vec<u8> {
-    let mut input = [context, &[0]].concat();
-    parts.iter().for_each(|part| input.extend_from_slice(part));
-    input
-}
-
 pub(crate) fn new_seed() -> Result<Zeroizing<[u8; 32]>> {
     random().map(Zeroizing::new)
 }
 
-pub(crate) fn signing_key(seed: &[u8]) -> Result<SigningKey> {
-    let seed = Zeroizing::new(
-        <[u8; 32]>::try_from(seed).map_err(|_| Error::InvalidInput("key seed length"))?,
-    );
-    Ok(SigningKey::from_bytes(&seed))
+/// The seeds of one signing key pair.
+pub(crate) fn new_key_seed() -> Result<Zeroizing<[u8; sign::SEED]>> {
+    random().map(Zeroizing::new)
 }
 
-pub(crate) fn verifying_key(bytes: &[u8]) -> Result<VerifyingKey> {
-    bytes
-        .try_into()
-        .ok()
-        .and_then(|key| VerifyingKey::from_bytes(key).ok())
-        .ok_or(Error::InvalidInput("not an Ed25519 key"))
+pub(crate) fn keys(seed: &[u8]) -> Result<sign::Keys> {
+    sign::Keys::from_seed(seed).ok_or(Error::InvalidInput("key seed length"))
 }
 
-/// Strict verification: no small-order keys, no malleable signatures.
-pub(crate) fn verify(key: &[u8], input: &[u8], signature: &[u8]) -> Result<()> {
-    let signature =
-        Signature::from_slice(signature).map_err(|_| Error::Crypto("signature length"))?;
-    verifying_key(key)?
-        .verify_strict(input, &signature)
-        .map_err(|_| Error::Crypto("bad signature"))
+pub(crate) fn signed(keys: &sign::Keys, context: &[u8], parts: &[&[u8]]) -> Result<Vec<u8>> {
+    keys.sign(context, parts)
+        .ok_or(Error::Crypto("signing failed"))
 }
 
 pub(crate) fn sign_device_cert(
-    account: &SigningKey,
+    account: &sign::Keys,
     org_id: &[u8],
     device_id: &[u8],
 ) -> Result<Vec<u8>> {
-    verifying_key(device_id)?;
-    Ok(account
-        .sign(&signed_input(context::DEVICE_CERT, &[org_id, device_id]))
-        .to_bytes()
-        .to_vec())
-}
-
-pub fn verify_device_cert(
-    account_key: &[u8],
-    org_id: &[u8; 16],
-    device_id: &[u8],
-    cert: &[u8],
-) -> bool {
-    device_id.len() == 32
-        && verify(
-            account_key,
-            &signed_input(context::DEVICE_CERT, &[org_id, device_id]),
-            cert,
-        )
-        .is_ok()
+    if device_id.len() != 32 {
+        return Err(Error::InvalidInput("device id length"));
+    }
+    signed(account, context::DEVICE_CERT, &[org_id, device_id])
 }
 
 /// The fixed-length parts of a challenge: server key, org, server nonce.
@@ -76,20 +43,22 @@ pub(crate) fn challenge_parts(challenge: &Challenge) -> Result<(&[u8], &[u8], &[
         &challenge.org_id[..],
         &challenge.server_nonce[..],
     );
-    if (parts.0.len(), parts.1.len(), parts.2.len()) != (32, 16, 32) {
+    if (parts.0.len(), parts.1.len(), parts.2.len()) != (sign::PUBLIC, 16, 32) {
         return Err(Error::InvalidInput("challenge field lengths"));
     }
     Ok(parts)
 }
 
-/// The server holds the key pinned from the invite and answered this very `Hello`.
+/// The server holds the key whose id the invite pinned, answered this very `Hello`, and says `address`, where it was
+/// dialled, is its own.
 pub fn verify_server_hello(
     challenge: &Challenge,
     client_nonce: &[u8; 32],
-    pinned_server_key: &[u8],
+    pinned_server_id: &[u8],
+    address: &str,
 ) -> Result<()> {
     let (server_key, org_id, server_nonce) = challenge_parts(challenge)?;
-    if server_key != pinned_server_key {
+    if sign::id(server_key) != pinned_server_id {
         return Err(Error::Crypto("the server's key changed"));
     }
     let tls: &[u8] = match challenge.tls_cert_sha256.len() {
@@ -97,24 +66,30 @@ pub fn verify_server_hello(
         32 => &challenge.tls_cert_sha256,
         _ => return Err(Error::InvalidInput("certificate hash length")),
     };
-    let input = signed_input(
+    let parts: [&[u8]; 5] = [client_nonce, server_nonce, org_id, tls, address.as_bytes()];
+    sign::verify(
+        server_key,
         context::SERVER_HELLO,
-        &[client_nonce, server_nonce, org_id, tls],
-    );
-    verify(server_key, &input, &challenge.signature)
+        &parts,
+        &challenge.signature,
+    )
+    .then_some(())
+    .ok_or(Error::Crypto("bad signature"))
 }
 
-/// 60 digits, the same on both sides (a display aid, after Signal's numeric fingerprint): for each account key K,
-/// `h = SHA-512(0x0000 || K || "oniontato-safety-v1")`, then 5200 times `h = SHA-512(h || K)`; the first 30 bytes give
+/// 60 digits, the same on both sides (a display aid, after Signal's numeric fingerprint): for the id K of each account
+/// key, which covers both of its halves,
+/// `h = SHA-512(0x0000 || K || "oniontato-safety-v2")`, then 5200 times `h = SHA-512(h || K)`; the first 30 bytes give
 /// six 5-byte big-endian numbers mod 100000. The two 30-digit strings are sorted and joined.
 pub fn safety_number(a: &[u8], b: &[u8]) -> Result<String> {
-    verifying_key(a)?;
-    verifying_key(b)?;
+    if a.len() != 32 || b.len() != 32 {
+        return Err(Error::InvalidInput("not an account id"));
+    }
     let mut parts = [a, b].map(|key| {
         let mut hash = Sha512::new()
             .chain_update([0, 0])
             .chain_update(key)
-            .chain_update(b"oniontato-safety-v1")
+            .chain_update(b"oniontato-safety-v2")
             .finalize();
         for _ in 0..5200 {
             hash = Sha512::new()

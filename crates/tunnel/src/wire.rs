@@ -13,23 +13,21 @@
 use std::io;
 use std::net::SocketAddr;
 
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use oniontato_protocol::prost::Message;
 pub use oniontato_protocol::{
     TunnelAnswer, TunnelRefusal as Refusal, TunnelRegister, tunnel_answer::Result as Answered,
 };
+use oniontato_protocol::{context, sign};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// ALPN protocol of a tunnel connection.
 pub const ALPN: &[u8] = b"oniontato-tunnel/1";
 /// Sent in [`TunnelRegister`].
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 /// TLS exporter label (RFC 5705) for the value the server key signs.
 pub const EXPORTER_LABEL: &[u8] = b"EXPORTER-oniontato-tunnel";
-/// Signature context.
-pub const SIGNATURE_CONTEXT: &[u8] = b"oniontato-tunnel-v1";
 /// The largest registration message.
-const MAX_MESSAGE: usize = 4096;
+const MAX_MESSAGE: usize = 8192;
 
 /// Control stream: home to relay.
 pub const PING: u8 = 1;
@@ -38,30 +36,22 @@ pub const PONG: u8 = 2;
 /// Control stream: relay to home, the name has been revoked.
 pub const REVOKED: u8 = 3;
 
-/// The home server's request for a name, signed for one TLS session.
-pub fn register(key: &SigningKey, name: &str, exported: &[u8; 32]) -> TunnelRegister {
-    let public = key.verifying_key().to_bytes();
-    let signature = key.sign(&signed_bytes(exported, &public, name)).to_bytes();
-    TunnelRegister {
+/// The home server's request for a name, signed for one TLS session. None: the key could not sign.
+pub fn register(key: &sign::Keys, name: &str, exported: &[u8; 32]) -> Option<TunnelRegister> {
+    let signature = key.sign(context::TUNNEL, &[exported, name.as_bytes()])?;
+    Some(TunnelRegister {
         version: VERSION,
         name: name.to_owned(),
-        key: public.to_vec().into(),
-        signature: signature.to_vec().into(),
-    }
+        key: key.public().to_vec().into(),
+        signature: signature.into(),
+    })
 }
 
-/// The key that made this registration, if its holder signed it for the TLS session `exported` came from.
+/// The id of the key that made this registration, if its holder signed it for the TLS session `exported` came from.
 pub fn verify(register: &TunnelRegister, exported: &[u8; 32]) -> Option<[u8; 32]> {
-    let public: [u8; 32] = register.key.as_ref().try_into().ok()?;
-    let key = VerifyingKey::from_bytes(&public).ok()?;
-    let signature = Signature::from_slice(&register.signature).ok()?;
-    let signed = signed_bytes(exported, &public, &register.name);
-    key.verify_strict(&signed, &signature).ok()?;
-    Some(public)
-}
-
-fn signed_bytes(exported: &[u8; 32], key: &[u8; 32], name: &str) -> Vec<u8> {
-    [SIGNATURE_CONTEXT, &[0], exported, key, name.as_bytes()].concat()
+    let parts: [&[u8]; 2] = [exported, register.name.as_bytes()];
+    sign::verify(&register.key, context::TUNNEL, &parts, &register.signature)
+        .then(|| sign::id(&register.key))
 }
 
 /// Why a relay refused, in plain words with a next step.
@@ -139,44 +129,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn signature_is_bound_to_session_key_and_name() {
-        let key = SigningKey::from_bytes(&[7; 32]);
-        let good = register(&key, "potato", &[1; 32]);
-        let public = key.verifying_key().to_bytes();
-        let other = SigningKey::from_bytes(&[8; 32]).verifying_key().to_bytes();
-        for (case, message, exported, expected) in [
-            ("as sent", good.clone(), [1; 32], Some(public)),
-            ("another session", good.clone(), [2; 32], None),
-            (
-                "another name",
-                TunnelRegister {
-                    name: "onion".into(),
-                    ..good.clone()
-                },
-                [1; 32],
-                None,
-            ),
-            (
-                "another key",
-                TunnelRegister {
-                    key: other.to_vec().into(),
-                    ..good.clone()
-                },
-                [1; 32],
-                None,
-            ),
-            (
-                "a short key",
-                TunnelRegister {
-                    key: vec![1; 31].into(),
-                    ..good
-                },
-                [1; 32],
-                None,
-            ),
-        ] {
-            assert_eq!(verify(&message, &exported), expected, "{case}");
+    fn a_registration_needs_both_signatures_for_its_session_key_and_name() {
+        let [keys, other] = [7, 8].map(|seed| sign::Keys::from_seed(&[seed; sign::SEED]).unwrap());
+        let exported = [1; 32];
+        let good = register(&keys, "potato", &exported).unwrap();
+        type Spoil = fn(&mut TunnelRegister);
+        let rows: [(&str, Spoil); 6] = [
+            ("another name", |r| r.name = "onion".into()),
+            ("a short key", |r| r.key.truncate(31)),
+            ("Ed25519 broken", |r| flip(&mut r.signature, 0)),
+            ("ML-DSA broken", |r| {
+                flip(&mut r.signature, sign::CLASSICAL_SIGNATURE)
+            }),
+            ("ML-DSA missing", |r| {
+                r.signature.truncate(sign::CLASSICAL_SIGNATURE)
+            }),
+            ("no signature", |r| r.signature.clear()),
+        ];
+        for (case, spoil) in rows {
+            let mut message = good.clone();
+            spoil(&mut message);
+            assert_eq!(verify(&message, &exported), None, "{case}");
         }
+        assert_eq!(verify(&good, &exported), Some(keys.id()));
+        assert_eq!(verify(&good, &[2; 32]), None, "another session");
+        let mut posing = good;
+        posing.key = other.public().to_vec().into();
+        assert_eq!(verify(&posing, &exported), None, "another key");
+    }
+
+    fn flip(bytes: &mut oniontato_protocol::prost::bytes::Bytes, at: usize) {
+        let mut changed = bytes.to_vec();
+        changed[at] ^= 1;
+        *bytes = changed.into();
     }
 
     #[tokio::test]

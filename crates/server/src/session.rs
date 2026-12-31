@@ -7,9 +7,8 @@ use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use ed25519_dalek::{Signature, VerifyingKey};
 use oniontato_policy::{HOUR_MS, Policy, keys, version};
-use oniontato_protocol::{self as protocol, ErrorCode, PROTOCOL_VERSION, Role, context};
+use oniontato_protocol::{self as protocol, ErrorCode, PROTOCOL_VERSION, Role, context, sign};
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
@@ -76,55 +75,14 @@ pub(crate) fn new_secret<const N: usize>() -> Result<String, Error> {
     Ok(URL_SAFE_NO_PAD.encode(random::<N>()?))
 }
 
-/// The signature input `context || 0x00 || parts`.
-fn signed_input(context: &[u8], parts: &[&[u8]]) -> Vec<u8> {
-    let mut input = context.to_vec();
-    input.push(0);
-    for part in parts {
-        input.extend_from_slice(part);
-    }
-    input
-}
-
-fn verify(public: &[u8], input: &[u8], signature: &[u8]) -> bool {
-    let Ok(public) = <[u8; 32]>::try_from(public) else {
-        return false;
-    };
-    let Ok(key) = VerifyingKey::from_bytes(&public) else {
-        return false;
-    };
-    let Ok(signature) = Signature::from_slice(signature) else {
-        return false;
-    };
-    key.verify_strict(input, &signature).is_ok()
-}
-
-/// Whether the account key certified the device for this org.
-pub(crate) fn cert_valid(
-    account_key: &[u8],
-    org: [u8; 16],
-    device: &[u8; 32],
-    cert: &[u8],
-) -> bool {
-    verify(
-        account_key,
-        &signed_input(context::DEVICE_CERT, &[&org, device]),
-        cert,
-    )
-}
-
-fn auth_valid(app: &App, greeting: &Greeting, device: &[u8; 32], signature: &[u8]) -> bool {
-    let key = app.key.public();
-    let input = signed_input(
-        context::AUTH,
-        &[
-            &key,
-            &greeting.org,
-            &greeting.client_nonce,
-            &greeting.server_nonce,
-        ],
-    );
-    verify(device, &input, signature)
+fn auth_valid(app: &App, greeting: &Greeting, device_key: &[u8], signature: &[u8]) -> bool {
+    let parts: [&[u8]; 4] = [
+        &app.key.id(),
+        &greeting.org,
+        &greeting.client_nonce,
+        &greeting.server_nonce,
+    ];
+    sign::verify(device_key, context::AUTH, &parts, signature)
 }
 
 /// Answers `Hello`. `web` says the client is a browser.
@@ -147,6 +105,11 @@ pub(crate) async fn hello(
         .as_ref()
         .try_into()
         .map_err(|_| Error::bad_request("The client nonce must be 32 bytes."))?;
+    if !crate::reach::answers_at(app, &req.address) {
+        return Err(Error::forbidden(
+            "This server doesn't know that address. Its owner can add it to the server's public addresses.",
+        ));
+    }
     let org = orgs::by_slug(app, &req.org)
         .await?
         .ok_or_else(|| Error::not_found("There is no org with that name here."))?;
@@ -160,15 +123,17 @@ pub(crate) async fn hello(
         client_nonce,
         server_nonce: random()?,
     };
-    let input = signed_input(
-        context::SERVER_HELLO,
-        &[
-            &greeting.client_nonce,
-            &greeting.server_nonce,
-            &greeting.org,
-            &tls,
-        ],
-    );
+    let signed: [&[u8]; 5] = [
+        &greeting.client_nonce,
+        &greeting.server_nonce,
+        &greeting.org,
+        &tls,
+        req.address.as_bytes(),
+    ];
+    let signature = app
+        .key
+        .sign(context::SERVER_HELLO, &signed)
+        .ok_or_else(|| Error::internal("the server key could not sign"))?;
     let challenge = protocol::Challenge {
         server_nonce: greeting.server_nonce.to_vec().into(),
         server_key: app.key.public().to_vec().into(),
@@ -178,7 +143,7 @@ pub(crate) async fn hello(
         } else {
             tls.to_vec().into()
         },
-        signature: app.key.sign(&input).to_vec().into(),
+        signature: signature.into(),
         server_time: app.now(),
         org: Some(org.info(&policy)),
         min_client_version: policy.text(keys::SECURITY_MIN_CLIENT_VERSION),
@@ -303,11 +268,28 @@ pub(crate) async fn authenticate(
     guarded(app, org, address, async {
         let device: [u8; 32] =
             req.device_id.as_ref().try_into().map_err(|_| Error::bad_request("The device id must be 32 bytes."))?;
-        if !auth_valid(app, greeting, &device, &req.signature) {
-            return Err(Error::bad_signature("The signature does not match."));
-        }
         let token = new_secret::<32>()?;
         let now = app.now();
+        let key: Option<Vec<u8>> = app
+            .db
+            .read(move |c| {
+                let key = c
+                    .query_row(
+                        "SELECT key FROM devices WHERE id = ?1
+                         UNION ALL SELECT device_key FROM approvals WHERE device_id = ?1",
+                        [device],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                Ok(key)
+            })
+            .await?;
+        let Some(key) = key else {
+            return Err(Error::unauthenticated("This device is not signed up."));
+        };
+        if !auth_valid(app, greeting, &key, &req.signature) {
+            return Err(Error::bad_signature("The signature does not match."));
+        }
         let issued = app
             .db
             .write(move |c| {
@@ -323,7 +305,8 @@ pub(crate) async fn authenticate(
                 match found {
                     None if approvals::waits(c, &device)? => Ok(None),
                     Some((cert, device_org, account_key))
-                        if device_org == org && cert_valid(&account_key, org, &device, &cert) =>
+                        if device_org == org
+                            && sign::device_cert_valid(&account_key, &org, &device, &key, &cert) =>
                     {
                         Ok(Some(issue(c, org, device, address, now, token)?))
                     }
@@ -515,11 +498,7 @@ pub(crate) async fn register(
         }
         let display_name = members::valid_name(&req.display_name)?;
         let device_name = members::valid_name(&req.device_name)?;
-        let account_key: [u8; 32] = req
-            .account_key
-            .as_ref()
-            .try_into()
-            .map_err(|_| Error::bad_request("The account key must be 32 bytes."))?;
+        let account_key = req.account_key;
         let cert = req
             .device
             .ok_or_else(|| Error::bad_request("The device certificate is missing."))?;
@@ -528,8 +507,8 @@ pub(crate) async fn register(
             .as_ref()
             .try_into()
             .map_err(|_| Error::bad_request("The device id must be 32 bytes."))?;
-        if !auth_valid(app, greeting, &device, &req.signature)
-            || !cert_valid(&account_key, org, &device, &cert.cert)
+        if !auth_valid(app, greeting, &cert.key, &req.signature)
+            || !sign::device_cert_valid(&account_key, &org, &device, &cert.key, &cert.cert)
         {
             return Err(Error::bad_signature("The signature does not match."));
         }
@@ -538,6 +517,7 @@ pub(crate) async fn register(
             display_name,
             account_key: account_key.to_vec(),
             device,
+            device_key: cert.key.to_vec(),
             cert: cert.cert.to_vec(),
             device_name,
             platform: req.platform,

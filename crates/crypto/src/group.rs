@@ -1,10 +1,9 @@
 //! MLS groups. The group id is the conversation id, every leaf is a device and its credential is the device id.
 //! A group's own lifecycle (operational, commit pending, removed) is OpenMLS's, kept in its storage.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
-use ed25519_dalek::Signer as _;
-use oniontato_protocol::{Content, context};
+use oniontato_protocol::{Content, SignedCallSignal, context, sign};
 use openmls::prelude::{
     tls_codec::{Deserialize as _, Serialize as _},
     *,
@@ -13,10 +12,7 @@ use openmls_basic_credential::SignatureKeyPair;
 use prost::{Message, encoding::encoded_len_varint};
 use zeroize::Zeroizing;
 
-use crate::{
-    CallKey, Core, Error, MemberDevice, Result,
-    identity::{signed_input, verify, verify_device_cert},
-};
+use crate::{CallKey, Core, Error, MemberDevice, Result, identity::signed};
 
 /// 0x004D: X-Wing hybrid post-quantum KEM, ChaCha20-Poly1305, SHA-256, Ed25519.
 const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519;
@@ -27,6 +23,9 @@ const FORWARD_DISTANCE: u32 = 1000;
 const MAX_KEY_PACKAGES: u32 = 100;
 /// Encoded content sizes; beyond the last, multiples of it.
 const PAD_STEPS: [usize; 4] = [256, 1024, 4096, 16384];
+
+/// A device as a leaf has it: its id, then the half of its key that MLS signs with.
+const LEAF: usize = 32 + sign::CLASSICAL_PUBLIC;
 
 /// For `SendCommit`; then [`Core::commit_accepted`] or [`Core::commit_refused`].
 #[derive(Clone, Debug)]
@@ -50,21 +49,19 @@ pub struct CallRoute<'a> {
 }
 
 impl CallRoute<'_> {
-    fn input(&self, content: &[u8]) -> Result<Vec<u8>> {
+    fn bytes(&self, content: &[u8]) -> Result<Vec<u8>> {
         let device = |id: &[u8]| {
             <[u8; 32]>::try_from(id).map_err(|_| Error::InvalidInput("device id length"))
         };
-        Ok(signed_input(
-            context::CALL_SIGNAL,
-            &[
-                &self.call,
-                &self.conversation,
-                &self.epoch.to_be_bytes(),
-                &device(self.from)?,
-                &device(self.to)?,
-                content,
-            ],
-        ))
+        Ok([
+            &self.call[..],
+            &self.conversation,
+            &self.epoch.to_be_bytes(),
+            &device(self.from)?,
+            &device(self.to)?,
+            content,
+        ]
+        .concat())
     }
 }
 
@@ -113,22 +110,29 @@ fn parse(bytes: &[u8]) -> Result<MlsMessageIn> {
         .map_err(|_| Error::InvalidInput("not an MLS message"))
 }
 
-fn leaves(group: &MlsGroup) -> BTreeSet<Vec<u8>> {
-    group.members().map(|member| member.signature_key).collect()
+/// The key each device of the group signs with, by its id.
+fn leaves(group: &MlsGroup) -> BTreeMap<Vec<u8>, Vec<u8>> {
+    group
+        .members()
+        .map(|member| {
+            let device = member.credential.serialized_content().to_vec();
+            (device, member.signature_key)
+        })
+        .collect()
 }
 
 impl Core {
     fn signer(&self) -> Result<(SignatureKeyPair, CredentialWithKey)> {
-        let key = self.device_key()?;
-        let public = key.verifying_key().to_bytes().to_vec();
+        let keys = self.device_keys()?;
+        let public = keys.public()[..sign::CLASSICAL_PUBLIC].to_vec();
         let credential = CredentialWithKey {
-            credential: BasicCredential::new(public.clone()).into(),
+            credential: BasicCredential::new(keys.id().to_vec()).into(),
             signature_key: public.clone().into(),
         };
         Ok((
             SignatureKeyPair::from_raw(
                 CIPHERSUITE.signature_algorithm(),
-                key.to_bytes().to_vec(),
+                keys.classical_seed().to_vec(),
                 public,
             ),
             credential,
@@ -178,42 +182,47 @@ impl Core {
             .as_slice()
             .try_into()
             .map_err(|_| Error::Storage("org id"))?;
-        let mut list = Vec::with_capacity(wanted.len() * 32);
+        let mut list = Vec::with_capacity(wanted.len() * LEAF);
         for member in wanted {
             let device = member
                 .device
                 .as_ref()
                 .filter(|device| {
-                    verify_device_cert(
+                    sign::device_cert_valid(
                         &member.account_key,
                         &org_id,
                         &device.device_id,
+                        &device.key,
                         &device.cert,
                     )
                 })
                 .ok_or(Error::Crypto("device cert does not verify"))?;
             list.extend_from_slice(&device.device_id);
+            list.extend_from_slice(&device.key[..sign::CLASSICAL_PUBLIC]);
         }
         self.devices.insert(conversation, list);
         Ok(())
     }
 
-    /// Every leaf signs as the device it names, and each one not in `before` is listed.
+    /// Every leaf names a device and signs with that device's key, and each one not in `before` is listed.
     fn admit(
         &self,
         conversation: [u8; 16],
         group: &MlsGroup,
-        before: &BTreeSet<Vec<u8>>,
+        before: &BTreeMap<Vec<u8>, Vec<u8>>,
     ) -> Result<()> {
-        let own = self.device_key()?.verifying_key().to_bytes();
+        let keys = self.device_keys()?;
+        let own = [&keys.id()[..], &keys.public()[..sign::CLASSICAL_PUBLIC]].concat();
         let list = self
             .devices
             .get(&conversation)
             .map_or(&[][..], Vec::as_slice);
         let admitted = group.members().all(|member| {
-            let key = member.signature_key.as_slice();
-            member.credential.serialized_content() == key
-                && (key == own || before.contains(key) || list.chunks(32).any(|id| id == key))
+            let device = member.credential.serialized_content();
+            let leaf = [device, &member.signature_key].concat();
+            leaf == own
+                || before.get(device) == Some(&member.signature_key)
+                || list.chunks(LEAF).any(|listed| listed == leaf)
         });
         admitted.then_some(()).ok_or(Error::Unlisted)
     }
@@ -270,7 +279,7 @@ impl Core {
             .iter()
             .filter_map(|member| member.device.as_ref())
             .map(|device| device.device_id.to_vec())
-            .filter(|id| !present.contains(id))
+            .filter(|id| !present.contains_key(id))
             .collect())
     }
 
@@ -294,7 +303,8 @@ impl Core {
         let removals: Vec<_> = group
             .members()
             .filter(|member| {
-                member.index != own && !list.chunks(32).any(|id| id == member.signature_key)
+                let device = member.credential.serialized_content();
+                member.index != own && !list.chunks(LEAF).any(|listed| &listed[..32] == device)
             })
             .map(|member| member.index)
             .collect();
@@ -309,9 +319,12 @@ impl Core {
                         .ok()
                 })
                 .filter(|package| {
+                    let leaf = package.leaf_node();
+                    let device = leaf.credential().serialized_content();
+                    let as_listed = [device, leaf.signature_key().as_slice()].concat();
                     package.ciphersuite() == CIPHERSUITE
-                        && package.leaf_node().signature_key().as_slice() == device_id
-                        && package.leaf_node().credential().serialized_content() == device_id
+                        && device == device_id
+                        && list.chunks(LEAF).any(|listed| listed == as_listed)
                 })
                 .ok_or(Error::Crypto("key package does not verify"))?;
             added.push(device_id.clone());
@@ -403,7 +416,7 @@ impl Core {
             let group = staged
                 .into_group(&core.provider)
                 .map_err(|_| Error::Crypto("welcome"))?;
-            core.admit(conversation, &group, &BTreeSet::new())
+            core.admit(conversation, &group, &BTreeMap::new())
         })
     }
 
@@ -467,25 +480,34 @@ impl Core {
             .map(|group| group.epoch().as_u64())
     }
 
-    /// This device's signature over one signal of a call.
-    pub fn sign_call_signal(&self, route: &CallRoute, content: &[u8]) -> Result<Vec<u8>> {
-        let signature = self.device_key()?.sign(&route.input(content)?);
-        Ok(signature.to_bytes().to_vec())
+    /// One signal of a call, signed by this device for where it goes.
+    pub fn sign_call_signal(&self, route: &CallRoute, content: &[u8]) -> Result<SignedCallSignal> {
+        let keys = self.device_keys()?;
+        let signature = signed(&keys, context::CALL_SIGNAL, &[&route.bytes(content)?])?;
+        Ok(SignedCallSignal {
+            content: content.to_vec().into(),
+            signature: signature.into(),
+            device_key: keys.public().to_vec().into(),
+        })
     }
 
-    /// Checks that `route.from` signed this, with the key its leaf of the conversation's group has now. A device that
-    /// isn't in the group signs nothing here, whatever anyone says about it.
-    pub fn verify_call_signal(
-        &self,
-        route: &CallRoute,
-        content: &[u8],
-        signature: &[u8],
-    ) -> Result<()> {
+    /// Checks that `route.from` signed this for there, with the whole of its key, and that it is a device of the
+    /// conversation's group. A device that isn't signs nothing here, whatever anyone says about it.
+    pub fn verify_call_signal(&self, route: &CallRoute, signal: &SignedCallSignal) -> Result<()> {
         let group = self.group(route.conversation)?;
-        let key = leaves(&group)
-            .take(route.from)
-            .ok_or(Error::Crypto("not a device of the group"))?;
-        verify(&key, &route.input(content)?, signature)
+        let key = &signal.device_key;
+        let in_group = key.len() == sign::PUBLIC
+            && sign::id(key) == route.from
+            && leaves(&group)
+                .get(route.from)
+                .is_some_and(|leaf| leaf[..] == key[..sign::CLASSICAL_PUBLIC]);
+        if !in_group {
+            return Err(Error::Crypto("not a device of the group"));
+        }
+        let signed = route.bytes(&signal.content)?;
+        sign::verify(key, context::CALL_SIGNAL, &[&signed], &signal.signature)
+            .then_some(())
+            .ok_or(Error::Crypto("bad signature"))
     }
 
     /// From the current epoch: both ends of a signal must be in the same one.

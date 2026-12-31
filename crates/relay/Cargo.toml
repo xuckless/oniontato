@@ -15,7 +15,6 @@ workspace = true
 oniontato-tunnel.workspace = true
 anyhow.workspace = true
 clap.workspace = true
-ed25519-dalek.workspace = true
 env_logger.workspace = true
 log.workspace = true
 rusqlite.workspace = true

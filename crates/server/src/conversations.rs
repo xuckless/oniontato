@@ -773,38 +773,60 @@ pub async fn pin_message(app: &Arc<App>, s: &Session, req: protocol::PinMessage)
     Ok(server_frame::Body::Conversation(conversation))
 }
 
-/// The devices of the current members, and those no longer listed that an accepted commit was made for.
-const DEVICES: [&str; 2] = [
-    "SELECT u.id, u.account_key, d.id, d.cert FROM conversation_members m
-     JOIN users u ON u.id = m.user_id JOIN devices d ON d.user_id = u.id
-     WHERE m.conversation_id = ?1 AND d.revoked_at IS NULL AND NOT EXISTS
-         (SELECT 1 FROM lost_devices l WHERE l.conversation_id = ?1 AND l.device_id = d.id)
-     ORDER BY u.id, d.id",
-    "SELECT u.id, u.account_key, d.id, d.cert FROM group_devices g
-     JOIN devices d ON d.id = g.device_id JOIN users u ON u.id = d.user_id
-     WHERE g.conversation_id = ?1 AND (d.revoked_at IS NOT NULL OR NOT EXISTS
-         (SELECT 1 FROM conversation_members m WHERE m.conversation_id = ?1 AND m.user_id = u.id)
-         OR EXISTS (SELECT 1 FROM lost_devices l WHERE l.conversation_id = ?1 AND l.device_id = d.id))
-     ORDER BY u.id, d.id",
-];
+/// Devices in one reply: each takes about 7 KB with its account's key, its own and the cert.
+const DEVICES_PAGE: usize = 100;
+
+/// The devices of the current members (0), and those no longer listed that an accepted commit was made for (1), in
+/// device id order from after `?2`.
+const DEVICES: &str = "SELECT * FROM (
+    SELECT u.id, u.account_key, d.id AS device, d.cert, d.key, 0 FROM conversation_members m
+    JOIN users u ON u.id = m.user_id JOIN devices d ON d.user_id = u.id
+    WHERE m.conversation_id = ?1 AND d.revoked_at IS NULL AND NOT EXISTS
+        (SELECT 1 FROM lost_devices l WHERE l.conversation_id = ?1 AND l.device_id = d.id)
+    UNION ALL
+    SELECT u.id, u.account_key, d.id, d.cert, d.key, 1 FROM group_devices g
+    JOIN devices d ON d.id = g.device_id JOIN users u ON u.id = d.user_id
+    WHERE g.conversation_id = ?1 AND (d.revoked_at IS NOT NULL OR NOT EXISTS
+        (SELECT 1 FROM conversation_members m WHERE m.conversation_id = ?1 AND m.user_id = u.id)
+        OR EXISTS (SELECT 1 FROM lost_devices l WHERE l.conversation_id = ?1 AND l.device_id = d.id))
+) WHERE device > ?2 ORDER BY device LIMIT ?3";
+
+/// One page: the listed, the former, and whether there are more.
+type DevicePage = (
+    Vec<conversation_devices::One>,
+    Vec<conversation_devices::One>,
+    bool,
+);
 
 fn devices_listed(
     c: &Connection,
-    sql: &str,
     conversation: [u8; 16],
-) -> Result<Vec<conversation_devices::One>, Error> {
-    let mut statement = c.prepare_cached(sql)?;
-    let rows = statement.query_map([conversation], |row| {
-        Ok(conversation_devices::One {
+    after: &[u8],
+) -> Result<DevicePage, Error> {
+    let mut statement = c.prepare_cached(DEVICES)?;
+    let asked = i64::try_from(DEVICES_PAGE + 1).unwrap_or(i64::MAX);
+    let mut rows = statement.query(params![conversation, after, asked])?;
+    let (mut listed, mut former, mut taken) = (Vec::new(), Vec::new(), 0);
+    while let Some(row) = rows.next()? {
+        if taken == DEVICES_PAGE {
+            return Ok((listed, former, true));
+        }
+        taken += 1;
+        let one = conversation_devices::One {
             user_id: row.get::<_, Vec<u8>>(0)?.into(),
             account_key: row.get::<_, Vec<u8>>(1)?.into(),
             device: Some(protocol::DeviceCert {
                 device_id: row.get::<_, Vec<u8>>(2)?.into(),
                 cert: row.get::<_, Vec<u8>>(3)?.into(),
+                key: row.get::<_, Vec<u8>>(4)?.into(),
             }),
-        })
-    })?;
-    Ok(rows.collect::<Result<_, _>>()?)
+        };
+        match row.get(5)? {
+            false => listed.push(one),
+            true => former.push(one),
+        }
+    }
+    Ok((listed, former, false))
 }
 
 pub async fn get_conversation_devices(
@@ -814,12 +836,12 @@ pub async fn get_conversation_devices(
 ) -> Reply {
     let conversation = id16(&req.conversation_id)?;
     let user = s.user;
-    let (epoch, devices, former) = app
+    let after = req.after;
+    let (epoch, (devices, former, more)) = app
         .db
         .read(move |c| {
             let epoch = joined(c, conversation, user)?.epoch;
-            let [current, former] = DEVICES.map(|sql| devices_listed(c, sql, conversation));
-            Ok((epoch, current?, former?))
+            Ok((epoch, devices_listed(c, conversation, &after)?))
         })
         .await?;
     Ok(server_frame::Body::ConversationDevices(
@@ -828,6 +850,7 @@ pub async fn get_conversation_devices(
             devices,
             epoch: epoch.cast_unsigned(),
             former,
+            more,
         },
     ))
 }

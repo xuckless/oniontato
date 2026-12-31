@@ -14,7 +14,7 @@ mod tests;
 
 pub use account::{Identity, LinkStart, NewAccount};
 pub use group::{CallRoute, PendingCommit, Received};
-pub use identity::{safety_number, verify_device_cert, verify_server_hello};
+pub use identity::{safety_number, verify_server_hello};
 pub use seal::{CHUNK_OVERHEAD, CallKey, FileKey};
 pub use store::{Core, Record, RecordMutation};
 

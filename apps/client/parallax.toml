@@ -1,3 +1,4 @@
 [app]
 name = "Oniontato"
 id = "com.oniontato.oniontato"
+icon = "../../assets/brand/oniontato-icon.svg"

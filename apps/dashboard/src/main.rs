@@ -1,5 +1,8 @@
 //! The server's dashboard: one window and a tray icon over one [`Dashboard`].
 
+// No console window beside the app on Windows.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod api;
 mod backups;
 mod computer;

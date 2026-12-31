@@ -361,6 +361,9 @@ pub enum Membership {
     NotJoined,
     /// E2EE, but nobody has added this device to the group yet: sending waits.
     WaitingForKeys,
+    /// The server doesn't know it any more, say after going back to a backup: it can be read here, nothing can be
+    /// sent, and leaving or deleting it removes only this copy.
+    Gone,
     #[default]
     Joined,
 }

@@ -16,6 +16,7 @@ argon2.workspace = true
 oniontato-protocol.workspace = true
 oniontato-crypto.workspace = true
 oniontato-policy.workspace = true
+oniontato-schema.workspace = true
 oniontato-media.workspace = true
 base64.workspace = true
 chacha20poly1305.workspace = true

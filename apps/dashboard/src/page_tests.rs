@@ -3,7 +3,6 @@
 use std::{
     cell::RefCell,
     path::Path,
-    process::Command,
     rc::Rc,
     sync::atomic::{AtomicUsize, Ordering},
 };
@@ -15,6 +14,7 @@ use parallax::gpui::{Entity, TestAppContext, px, size};
 use tempfile::TempDir;
 
 use crate::{
+    backups::Restore,
     computer::{Awake, Computer},
     dashboard::{Dashboard, Data, Load, Shown},
     leave::{Choice, Ending, Leave},
@@ -270,7 +270,7 @@ pub fn walk(program: &Path, cx: &mut TestAppContext) {
     app.loaded("the newest");
 
     app.page("Backups");
-    app.says("somewhere other than this computer");
+    app.says("keep it somewhere else");
     app.screen.click("Back up now");
     app.wait(
         "the backup",
@@ -430,24 +430,82 @@ pub fn first_start(program: &Path, cx: &mut TestAppContext) {
     app.screen.close();
 }
 
-/// Runs the command the backups page shows, as it is shown but for where it restores to.
+/// The kit is saved, the server stopped, and it comes back from the backup by the first screen's button, with what was
+/// there put aside.
 fn restores(app: &mut Window, here: &Here, key: &str) {
-    let shown = app
-        .screen
-        .words()
-        .into_iter()
-        .find(|words| words.contains(" restore \""))
-        .expect("the command");
     let folder = TempDir::new().expect("a folder");
-    std::fs::write(folder.path().join("backup.key"), key).expect("written");
-    let data = format!("--data-dir \"{}\"", here.data.display());
-    assert!(shown.ends_with(&data), "{shown}");
-    let run = shown.replace(&data, "--data-dir restored-data");
-    let status = Command::new("sh")
-        .args(["-c", &run])
-        .current_dir(folder.path())
-        .status()
-        .expect("runs");
-    assert!(status.success(), "{run}");
-    assert!(folder.path().join("restored-data/oniontato.db").exists());
+    let kit = folder.path().join("kit.txt");
+    app.says("same disk");
+    app.screen.click("Save the emergency kit");
+    app.screen.cx.cx.platform().simulate_new_path_selection({
+        let kit = kit.clone();
+        |_| Some(kit)
+    });
+    app.wait("the kit remembered", |d| {
+        matches!(&d.link, Link::Up { seen, .. } if seen.status.backups.as_ref().is_some_and(|b| b.kit_saved))
+    });
+    let saved = std::fs::read_to_string(&kit).expect("saved");
+    assert!(saved.contains(key));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&kit).expect("there").permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    app.loaded("the backups");
+
+    let made = app.read(|d| match &d.load {
+        Load::Ready(Data::Backups(rows, _)) => rows[0].file.clone(),
+        _ => String::new(),
+    });
+    let backup = folder.path().join(&made);
+    std::fs::copy(here.data.join("backups").join(&made), &backup).expect("copied");
+    app.page("Overview");
+    app.screen.click("Stop the server");
+    app.wait("stopped", |d| matches!(d.link, Link::Off { .. }));
+
+    app.screen.click("Restore from a backup");
+    app.fill("Backup file", backup.to_str().expect("a path"));
+    app.screen.click("Check the backup");
+    // Without a key it is refused, with the server's words.
+    app.wait("the refusal", |d| d.notice.is_some());
+    app.says("encrypted");
+    app.fill(
+        "Emergency kit or key file (none for a backup that isn't encrypted)",
+        kit.to_str().expect("a path"),
+    );
+    app.screen.click("Check the backup");
+    app.wait("what it holds", |d| matches!(d.restore, Restore::Looked(_)));
+    app.says("What changed since");
+    app.says("is let in again");
+    app.says("It isn't deleted");
+    app.screen.click("Restore");
+    app.wait("the server back", |d| matches!(d.link, Link::Up { .. }));
+    app.says("kept in");
+    let beside = here.data.parent().expect("a parent");
+    let aside = std::fs::read_dir(beside)
+        .expect("listed")
+        .flatten()
+        .any(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .contains("-before-restore-")
+        });
+    assert!(aside);
+    app.loaded("the overview");
+    app.page("Backups");
+
+    // Another folder for the backups, by its path.
+    let chosen = folder.path().join("elsewhere");
+    app.fill(
+        "Another folder (its whole path)",
+        chosen.to_str().expect("a path"),
+    );
+    app.screen.click("Keep backups there");
+    app.wait("the folder in use", |d| {
+        matches!(&d.link, Link::Up { seen, .. } if seen.status.backups.as_ref().is_some_and(|b| Path::new(&b.folder) == chosen))
+    });
+    assert!(chosen.is_dir());
+    app.loaded("the backups");
 }

@@ -2,6 +2,7 @@
 //! nothing else. The `test-roots` feature, which only the end-to-end tests turn on, can add a test authority; no
 //! setting, file or environment variable can.
 
+use oniontato_protocol::Versions;
 use tokio_tungstenite::Connector;
 
 #[cfg(feature = "test-roots")]
@@ -21,6 +22,29 @@ pub fn set_test_clock(data_dir: &std::path::Path, ahead_ms: i64) {
         .push((data_dir.to_owned(), ahead_ms));
 }
 
+#[cfg(feature = "test-roots")]
+static SPOKEN: std::sync::Mutex<Vec<(std::path::PathBuf, Versions)>> =
+    std::sync::Mutex::new(Vec::new());
+#[cfg(feature = "test-roots")]
+thread_local!(static SPEAKS: std::cell::Cell<Versions> = const { std::cell::Cell::new(oniontato_protocol::VERSIONS) });
+
+/// Clients opened on this data folder from now on speak these protocol versions, as a later or older app would.
+#[cfg(feature = "test-roots")]
+pub fn set_test_versions(data_dir: &std::path::Path, versions: Versions) {
+    SPOKEN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((data_dir.to_owned(), versions));
+}
+
+/// The protocol versions this app speaks.
+pub(crate) fn speaks() -> Versions {
+    #[cfg(feature = "test-roots")]
+    return SPEAKS.get();
+    #[cfg(not(feature = "test-roots"))]
+    oniontato_protocol::VERSIONS
+}
+
 /// Takes up the clock set for this folder; each engine has a thread of its own.
 #[cfg(feature = "test-roots")]
 pub(crate) fn use_test_clock(data_dir: &std::path::Path) {
@@ -29,6 +53,11 @@ pub(crate) fn use_test_clock(data_dir: &std::path::Path) {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let ahead = clocks.iter().rev().find(|(dir, _)| dir == data_dir);
     CLOCK_ERROR.set(ahead.map_or(0, |(_, ahead)| *ahead));
+    let spoken = SPOKEN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let speaks = spoken.iter().rev().find(|(dir, _)| dir == data_dir);
+    SPEAKS.set(speaks.map_or(oniontato_protocol::VERSIONS, |(_, speaks)| *speaks));
 }
 
 #[cfg(feature = "test-roots")]

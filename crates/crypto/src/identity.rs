@@ -1,7 +1,7 @@
 //! Keys, device certs, the server's greeting and safety numbers. The signatures themselves are
 //! [`oniontato_protocol::sign`].
 
-use oniontato_protocol::{Challenge, context, sign};
+use oniontato_protocol::{Challenge, Versions, context, sign};
 use sha2::{Digest, Sha512};
 use zeroize::Zeroizing;
 
@@ -50,13 +50,14 @@ pub(crate) fn challenge_parts(challenge: &Challenge) -> Result<(&[u8], &[u8], &[
 }
 
 /// The server holds the key whose id the invite pinned, answered this very `Hello`, and says `address`, where it was
-/// dialled, is its own.
+/// dialled, is its own. `offered` is what the `Hello` said the app speaks; returns the version both now use.
 pub fn verify_server_hello(
     challenge: &Challenge,
     client_nonce: &[u8; 32],
     pinned_server_id: &[u8],
     address: &str,
-) -> Result<()> {
+    offered: Versions,
+) -> Result<u32> {
     let (server_key, org_id, server_nonce) = challenge_parts(challenge)?;
     if sign::id(server_key) != pinned_server_id {
         return Err(Error::Crypto("the server's key changed"));
@@ -66,15 +67,25 @@ pub fn verify_server_hello(
         32 => &challenge.tls_cert_sha256,
         _ => return Err(Error::InvalidInput("certificate hash length")),
     };
-    let parts: [&[u8]; 5] = [client_nonce, server_nonce, org_id, tls, address.as_bytes()];
-    sign::verify(
+    let served = Versions::said(challenge.min_protocol_version, challenge.protocol_version);
+    let versions = Versions::signed(offered, served);
+    let parts: [&[u8]; 6] = [
+        client_nonce,
+        server_nonce,
+        org_id,
+        tls,
+        &versions,
+        address.as_bytes(),
+    ];
+    if !sign::verify(
         server_key,
         context::SERVER_HELLO,
         &parts,
         &challenge.signature,
-    )
-    .then_some(())
-    .ok_or(Error::Crypto("bad signature"))
+    ) {
+        return Err(Error::Crypto("bad signature"));
+    }
+    Versions::agree(offered, served).map_err(|older| Error::InvalidInput(older.advice()))
 }
 
 /// 60 digits, the same on both sides (a display aid, after Signal's numeric fingerprint): for the id K of each account

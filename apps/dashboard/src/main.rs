@@ -1,6 +1,7 @@
 //! The server's dashboard: one window and a tray icon over one [`Dashboard`].
 
 mod api;
+mod backups;
 mod computer;
 mod dashboard;
 mod health;

@@ -2,7 +2,7 @@
 
 use oniontato_client_core::{
     action::OrgAction,
-    state::{Account, Conversation, Member, OrgPage, Role, Trust},
+    state::{Account, Conversation, Member, Membership, OrgPage, Role, Trust},
 };
 use oniontato_ui_kit::{avatar, row, section_label};
 use parallax::{
@@ -120,7 +120,8 @@ impl ConversationPane {
                 person(member, Some(("Add", add)))
             })
             .collect();
-        let delete = rights.delete.then(|| {
+        // A copy the server no longer has is deleted beside the writing field, and only here.
+        let delete = (rights.delete && conversation.membership != Membership::Gone).then(|| {
             confirmed_button(
                 "delete-conversation",
                 "Delete conversation",

@@ -11,6 +11,7 @@ publish = false
 
 [workspace.dependencies]
 oniontato-protocol = { path = "crates/protocol" }
+oniontato-schema = { path = "crates/schema" }
 oniontato-crypto = { path = "crates/crypto" }
 oniontato-policy = { path = "crates/policy" }
 oniontato-admin-api = { path = "crates/admin-api" }

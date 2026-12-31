@@ -289,9 +289,9 @@ pub(crate) fn sweep(dir: &Path, key: &[u8; 32], listed: &[AccountId]) -> Result<
             .map(|id| AccountId(id.to_be_bytes()))
             .filter(|account| !listed.contains(account));
         if let Some(account) = account
-            && Db::open(&database(dir, account), key)?
-                .read(Table::Meta, b"account")?
-                .is_none()
+            // One that can't be opened, say from a newer app, is left alone.
+            && let Ok(db) = Db::open(&database(dir, account), key)
+            && db.read(Table::Meta, b"account")?.is_none()
         {
             remove(dir, account);
         }
@@ -374,9 +374,10 @@ fn introduce(
 /// Deletes an account's database and its journal.
 pub(crate) fn remove(dir: &Path, account: AccountId) {
     let path = database(dir, account);
-    // Its downloads go with it; there may be none.
+    // Its downloads and the copies made before updates go with it; there may be none.
     let _ = std::fs::remove_dir_all(crate::features::files::folder(dir, account));
-    for suffix in ["", "-wal", "-shm"] {
+    let _ = std::fs::remove_dir_all(oniontato_schema::folder(&path));
+    for suffix in ["", "-wal", "-shm", ".lock"] {
         let mut file = path.clone().into_os_string();
         file.push(suffix);
         if let Err(error) = std::fs::remove_file(file)
@@ -472,13 +473,18 @@ pub(crate) async fn set_policy(ctx: &Ctx, settings: Vec<protocol::Setting>) -> R
     Ok(())
 }
 
-pub(crate) async fn key_packages(ctx: &Ctx, left: u32) -> Result<(), Error> {
-    if left >= FEW {
+/// Which restore floor the server's stock of this device's key packages was made under.
+const PACKAGES_UNDER: &[u8] = b"packages_under";
+
+/// Fills the server's stock when few are left; `replace` drops what it holds of this device's first.
+pub(crate) async fn key_packages(ctx: &Ctx, left: u32, replace: bool) -> Result<(), Error> {
+    if left >= FEW && !replace {
         return Ok(());
     }
     let packages = ctx.crypto(|core| core.generate_key_packages(KEY_PACKAGES))?;
     let upload = protocol::UploadKeyPackages {
         key_packages: packages.into_iter().map(Into::into).collect(),
+        replace,
     };
     ctx.conn
         .request(client_frame::Body::UploadKeyPackages(upload))
@@ -504,6 +510,20 @@ pub(crate) async fn connected(
     }
     facts.save(&ctx.db)?;
     ctx.emit.change(ctx.account, Change::Keeps(facts.keeps()));
+    // Before anything is sent, and before the mail that waits is read.
+    ctx.db.write(
+        Table::Meta,
+        conversations::RESTORE_FLOOR,
+        0,
+        &session.restore_floor.to_be_bytes(),
+    )?;
+    // What the server held of this device's key packages before it went back is partly used up.
+    let floor = session.restore_floor.to_be_bytes();
+    let under = ctx.db.read(Table::Meta, PACKAGES_UNDER)?;
+    if under.unwrap_or_else(|| 0u64.to_be_bytes().to_vec()) != floor {
+        key_packages(ctx, 0, true).await?;
+        ctx.db.write(Table::Meta, PACKAGES_UNDER, 0, &floor)?;
+    }
     set_policy(ctx, session.policy).await?;
     ctx.heard_clock(challenge.server_time)?;
     features::signed_in(ctx, conversations::role(me.role)).await?;
@@ -511,6 +531,10 @@ pub(crate) async fn connected(
     conversations::fetch_members(ctx).await?;
     conversations::sync(ctx).await?;
     conversations::catch_up(ctx).await?;
+    // The updated database works. A copy from before it would keep what was deleted or disappeared since.
+    let database = database(&ctx.dir, ctx.account);
+    oniontato_schema::expire(&database, 0, 0, crate::ctx::now())
+        .map_err(|e| Error::Storage(e.to_string()))?;
     messages::flush(ctx).await
 }
 

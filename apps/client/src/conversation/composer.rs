@@ -16,7 +16,7 @@ use parallax::{
 };
 
 use super::{Composing, ConversationPane, blocked_direct, header::key_changed, name_of, send};
-use crate::store;
+use crate::{shell::pages::confirmed_button, store};
 
 /// Why this person can't write here, if they can't.
 pub(super) fn blocked(account: &Account, conversation: &Conversation) -> Option<&'static str> {
@@ -166,6 +166,19 @@ impl ConversationPane {
                     .variant(Variant::Primary)
                     .on_click(move |_, _, cx| send(id, OrgAction::JoinChannel(c), cx)),
             );
+        }
+        if conversation.membership == Membership::Gone {
+            return frame
+                .child(note(
+                    "The server no longer has this conversation. You can still read it here.",
+                ))
+                .child(confirmed_button(
+                    "delete-copy",
+                    "Delete from this device",
+                    format!("Delete {} from this device?", conversation.title),
+                    id,
+                    OrgAction::DeleteConversation(c),
+                ));
         }
         if let Some(why) = blocked(account, conversation) {
             return frame.child(note(why));

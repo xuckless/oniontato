@@ -68,6 +68,12 @@ pub async fn upload_key_packages(
         .db
         .write(move |c| {
             let had = count(c, device)?;
+            if req.replace {
+                c.execute(
+                    "DELETE FROM key_packages WHERE device_id = ?1 AND claimed_conversation IS NULL",
+                    [device],
+                )?;
+            }
             for package in &req.key_packages {
                 c.execute(
                     "INSERT INTO key_packages (device_id, data, created_at) VALUES (?1, ?2, ?3)",

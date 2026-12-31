@@ -22,7 +22,7 @@ use oniontato_protocol::prost::Message as _;
 use oniontato_protocol::{
     self as protocol, FILE_CHUNK, FILES_PATH, TransferDirection, server_frame,
 };
-use oniontato_server::{Session, backup, files, jobs, session, tickets};
+use oniontato_server::{Session, backup, backup::Occupied, files, jobs, session, tickets};
 use oniontato_tunnel::Options;
 use reqwest::{Method, StatusCode, header};
 
@@ -1412,7 +1412,7 @@ async fn a_backup_taken_while_running_restores_into_a_new_folder_and_clients_car
         ("changed", &touched, Some(key)),
     ] {
         assert!(
-            backup::restore(from, key, restored.path()).is_err(),
+            backup::restore(from, key, restored.path(), Occupied::Refuse).is_err(),
             "{name}"
         );
         assert_eq!(all_bytes(restored.path()), [0u8; 0], "{name}");
@@ -1421,14 +1421,15 @@ async fn a_backup_taken_while_running_restores_into_a_new_folder_and_clients_car
     plain[5] = 0;
     let swapped = folder.path().join("swapped");
     std::fs::write(&swapped, plain).unwrap();
-    let refused = backup::restore(&swapped, Some(key), restored.path()).unwrap_err();
+    let refused =
+        backup::restore(&swapped, Some(key), restored.path(), Occupied::Refuse).unwrap_err();
     assert!(refused.to_string().contains("not encrypted"), "{refused}");
 
     // The computer is replaced: same address, a new folder.
     let listen = pair.server.app.cfg.listen.clone();
     let port = listen.rsplit(':').next().unwrap().parse().unwrap();
     end(&mut pair.server).await;
-    backup::restore(&backup_file, Some(key), restored.path()).unwrap();
+    backup::restore(&backup_file, Some(key), restored.path(), Occupied::Refuse).unwrap();
     pair.server = Server::start_in(restored, port, |_, _| {}, Options::default()).await;
     server_counts(&pair.server, "SELECT count(*) > 0 FROM sessions", 1).await;
     for (who, account) in [(&pair.ann, pair.a), (&pair.ben, pair.b)] {

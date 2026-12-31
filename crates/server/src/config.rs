@@ -10,7 +10,7 @@ use oniontato_protocol::address;
 
 use crate::Error;
 
-const FILE: &str = "server.json";
+pub(crate) const FILE: &str = "server.json";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config(pub ServerConfig);
@@ -94,6 +94,15 @@ const RULES: &[Rule] = &[
         "A server holds at least one org.",
     ),
     (
+        "backup_folder",
+        |c| {
+            c.backup_folder
+                .as_deref()
+                .is_none_or(|folder| Path::new(folder).is_absolute())
+        },
+        "Write the whole path of the folder.",
+    ),
+    (
         "log_level",
         |c| ["off", "error", "warn", "info", "debug"].contains(&c.log_level.as_str()),
         "The log level is off, error, warn, info or debug.",
@@ -137,7 +146,7 @@ impl Config {
 
     pub fn load(data_dir: &Path) -> Result<Self, Error> {
         let mut config = match std::fs::read(data_dir.join(FILE)) {
-            Ok(json) => Self(serde_json::from_slice(&json).map_err(Error::internal)?),
+            Ok(json) => Self::read(&json)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
             Err(e) => return Err(e.into()),
         };
@@ -151,6 +160,19 @@ impl Config {
         }
     }
 
+    /// The file over the defaults: a setting added by a later version is not in it, and that must stop no update.
+    fn read(json: &[u8]) -> Result<Self, Error> {
+        let said: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_slice(json).map_err(Error::internal)?;
+        let mut all = serde_json::to_value(Self::default().0).map_err(Error::internal)?;
+        if let Some(all) = all.as_object_mut() {
+            all.extend(said);
+        }
+        serde_json::from_value(all)
+            .map(Self)
+            .map_err(Error::internal)
+    }
+
     /// Takes effect at the next start.
     pub fn save(&self) -> Result<(), Error> {
         let dir = Path::new(&self.data_dir);
@@ -161,5 +183,21 @@ impl Config {
         )?;
         std::fs::rename(partial, dir.join(FILE))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_the_file_leaves_out_is_the_default() {
+        let read = Config::read(br#"{"max_orgs": 3}"#).expect("read");
+        let mut wanted = Config::default();
+        wanted.0.max_orgs = 3;
+        assert_eq!(read, wanted);
+        for broken in ["[]", r#"{"max_orgs": "three"}"#, "{"] {
+            assert!(Config::read(broken.as_bytes()).is_err(), "{broken}");
+        }
     }
 }

@@ -59,6 +59,28 @@ message Status {
   uint32 people_in_calls = 15;
   uint32 files_moving = 16;
   Check worst = 17;  // the worst of `GET health`
+  BackupHealth backups = 18;
+}
+
+// Where the backups are kept, in terms of the disk the data is on.
+enum BackupPlace {
+  BACKUP_PLACE_SAME_DISK = 0;
+  BACKUP_PLACE_OTHER_DISK = 1;
+  BACKUP_PLACE_MISSING = 2;  // the folder chosen is not there, say because its disk is unplugged
+}
+message BackupHealth {
+  BackupPlace place = 1;
+  string folder = 2;
+  bool kit_saved = 3;        // or encryption is off, and there is no key to save
+}
+// What opens the backups and how to use it, as text for a file. A secret.
+message BackupKit { string text = 1; }
+// What a backup says about itself, as `oniontato-server inspect` prints it.
+message BackupInfo {
+  int64 at = 1;
+  uint32 schema = 2;
+  string version = 3;
+  repeated string orgs = 4;
 }
 
 enum CheckState {

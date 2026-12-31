@@ -8,7 +8,10 @@ use serde_json::json;
 /// Every message and enum of the admin API, with its numbers. A number is never changed or used again.
 const PINNED: &str = "\
 ApiError message=1 field=2
-Status version=1 started_at=2 server_key=3 addresses=4 local_only=5 connecting=6 online=7 problem=8 online_devices=9 active_calls=10 storage_used=11 disk_free=12 tunnel=13 led_here=14 people_in_calls=15 files_moving=16 worst=17
+Status version=1 started_at=2 server_key=3 addresses=4 local_only=5 connecting=6 online=7 problem=8 online_devices=9 active_calls=10 storage_used=11 disk_free=12 tunnel=13 led_here=14 people_in_calls=15 files_moving=16 worst=17 backups=18
+BackupHealth place=1 folder=2 kit_saved=3
+BackupKit text=1
+BackupInfo at=1 schema=2 version=3 orgs=4
 Check title=1 state=2 means=3 next=4 at=5
 Health checks=1
 LogLine n=1 at=2 level=3 target=4 text=5
@@ -45,6 +48,7 @@ AuditLog entries=1
 BackupRow file=1 at=2 size=3
 Backups backups=1
 BackupKey key=1
+BackupPlace BACKUP_PLACE_SAME_DISK=0 BACKUP_PLACE_OTHER_DISK=1 BACKUP_PLACE_MISSING=2
 CheckState CHECK_STATE_FINE=0 CHECK_STATE_LOOK=1 CHECK_STATE_BROKEN=2
 Traffic TRAFFIC_MESSAGES=0 TRAFFIC_FILES=1 TRAFFIC_CALLS=2 TRAFFIC_OTHER=3 TRAFFIC_DIRECT=4 TRAFFIC_RELAY=5 TRAFFIC_TUNNEL=6
 Tunnel TUNNEL_NONE=0 TUNNEL_CLOUDFLARE=1 TUNNEL_TAILSCALE=2

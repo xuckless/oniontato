@@ -6,10 +6,11 @@ import "oniontato/v2/common.proto";
 
 // Always the first client frame. Reply: Challenge.
 message Hello {
-  uint32 protocol_version = 1;
+  uint32 protocol_version = 1;  // the newest the app speaks
   string org = 2;          // org slug
   bytes client_nonce = 3;  // 32 random bytes
   string address = 4;      // the origin the app dialled, as it has it: signed back, only if it is one of the server's
+  uint32 min_protocol_version = 5;  // the oldest the app speaks; 0: only protocol_version
 }
 message Challenge {
   bytes server_nonce = 1;
@@ -20,6 +21,9 @@ message Challenge {
   int64 server_time = 6;
   OrgInfo org = 7;
   string min_client_version = 8;  // "1.2.0"; empty: any. Only then does the app say its own when signing in
+  // The server's range, both under the signature, as the app's is. Both ends use the highest they share.
+  uint32 min_protocol_version = 9;
+  uint32 protocol_version = 10;
 }
 message OrgInfo {
   bytes org_id = 1;
@@ -65,6 +69,9 @@ message Session {
   repeated Setting policy = 5;
   ServerKeeps keeps = 6;
   repeated string addresses = 7;  // origins this server is reached at from outside, best first; never this computer only
+  // 0 until the server's data came back from a backup. Then every event and message since has a number above this, and
+  // a group made while it was another is dead: nothing is sent under it.
+  uint64 restore_floor = 8;
 }
 message Addresses { repeated string addresses = 1; }  // push: where the server is reached has changed
 // How long the server keeps what no org setting governs, so that members can see it. Hours.
@@ -178,7 +185,10 @@ message LinkOffer { bytes link_id = 1; DeviceCert device = 2; SealedBox bundle =
 message LinkOffered { bytes link_id = 1; SealedBox bundle = 2; }                      // push to the new device
 
 // MLS KeyPackages (RFC 9420), each claimed once.
-message UploadKeyPackages { repeated bytes key_packages = 1; }  // at most 100, 16 KiB each. Reply: KeyPackageCount
+message UploadKeyPackages {
+  repeated bytes key_packages = 1;
+  bool replace = 2;  // drop the ones held for this device: some may be used up, after a restore
+}  // at most 100, 16 KiB each. Reply: KeyPackageCount
 message KeyPackageCount { uint32 count = 1; }
 message ClaimKeyPackages { bytes conversation_id = 1; repeated bytes device_ids = 2; }
 message ClaimedKeyPackages {

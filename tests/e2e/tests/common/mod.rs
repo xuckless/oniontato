@@ -19,9 +19,11 @@ use oniontato_client_core::{
     },
 };
 use oniontato_policy::Value as Setting;
+use oniontato_protocol::{VERSIONS, Versions};
 use oniontato_server::{
     App, Db, admin,
     config::Config,
+    db::STEPS,
     helper::Programs,
     limits::{Limits, Rates},
     reach, router,
@@ -33,7 +35,24 @@ use tokio::runtime::Runtime;
 /// Only a failure waits this long. A hosted test machine is several times slower than a desk.
 pub const PATIENCE: Duration = Duration::from_secs(30);
 
+/// What a release of the server would bring: its schema and the protocol versions it speaks.
+#[derive(Clone, Copy)]
+pub struct Release {
+    pub steps: &'static [(i64, &'static str)],
+    pub versions: Versions,
+}
+
+impl Default for Release {
+    fn default() -> Self {
+        Self {
+            steps: &STEPS,
+            versions: VERSIONS,
+        }
+    }
+}
+
 pub struct Server {
+    pub release: Release,
     pub app: Arc<App>,
     pub dir: TempDir,
     /// Its own, so that a crash ends everything it does.
@@ -113,9 +132,18 @@ impl Server {
         config.0.data_dir = dir.path().to_string_lossy().into_owned();
         config.0.max_orgs = 4;
         configure(&mut config, dir.path());
-        let run = Self::run(config, dir.path(), rates, options.clone(), programs.clone());
+        let release = Release::default();
+        let run = Self::run(
+            config,
+            dir.path(),
+            rates,
+            options.clone(),
+            programs.clone(),
+            release,
+        );
         let (app, runtime) = run.await;
         let server = Self {
+            release,
             app,
             dir,
             runtime: Some(runtime),
@@ -137,15 +165,18 @@ impl Server {
         rates: Rates,
         options: Options,
         programs: Option<Programs>,
+        release: Release,
     ) -> (Arc<App>, Runtime) {
         let runtime = Runtime::new().unwrap();
         let dir = dir.to_owned();
         let app = runtime
             .spawn(async move {
-                let db = Db::open(&dir.join("oniontato.db")).unwrap();
-                App::new(config, db, dir.join("blobs"), Limits::new(rates))
+                let db = Db::open_with(&dir.join("oniontato.db"), release.steps).unwrap();
+                let mut app = App::new(config, db, dir.join("blobs"), Limits::new(rates))
                     .await
-                    .unwrap()
+                    .unwrap();
+                Arc::get_mut(&mut app).unwrap().versions = release.versions;
+                app
             })
             .await
             .unwrap();
@@ -180,6 +211,7 @@ impl Server {
         if let Some(runtime) = self.runtime.take() {
             runtime.shutdown_background();
         }
+        self.app.db.let_go();
     }
 
     /// Starts again on the same data folder and port.
@@ -188,7 +220,15 @@ impl Server {
         let config = Config(self.app.cfg.0.clone());
         let rates = self.app.limits.rates;
         let (options, programs) = (self.options.clone(), self.programs.clone());
-        let (app, runtime) = Self::run(config, self.dir.path(), rates, options, programs).await;
+        let run = Self::run(
+            config,
+            self.dir.path(),
+            rates,
+            options,
+            programs,
+            self.release,
+        );
+        let (app, runtime) = run.await;
         (self.app, self.runtime) = (app, Some(runtime));
         self.answers().await;
     }

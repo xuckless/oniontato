@@ -9,7 +9,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     const SERDE: &str = "#[derive(serde::Serialize, serde::Deserialize)]";
     let mut config = prost_build::Config::new();
     config.extern_path(".oniontato.v2", "::oniontato_protocol");
-    for name in ["ServerConfig", "AutomaticCertificate", "CertificateFiles"] {
+    for name in [
+        "ServerConfig",
+        "AutomaticCertificate",
+        "CertificateFiles",
+        "BackupInfo",
+    ] {
         config.type_attribute(format!(".oniontato.admin.v1.{name}"), SERDE);
     }
     config.type_attribute(

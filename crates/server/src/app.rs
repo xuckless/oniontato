@@ -22,7 +22,7 @@ use crate::linking::Links;
 use crate::reach::Reachability;
 use crate::stats::Stats;
 use crate::tickets::Tickets;
-use crate::{Db, Error};
+use crate::{Db, Error, backup, orgs};
 
 pub struct App {
     pub cfg: Config,
@@ -34,6 +34,12 @@ pub struct App {
     /// The folder of file chunks.
     pub blobs: PathBuf,
     pub started_at: i64,
+    /// See `Session.restore_floor`.
+    pub(crate) restore_floor: u64,
+    /// Where backups are kept, as last chosen; None: in the data folder.
+    pub(crate) backup_folder: RwLock<Option<String>>,
+    /// The protocol versions spoken; tests of updates change it before anyone is served.
+    pub versions: protocol::Versions,
     pub calls: Calls,
     pub stats: Stats,
     pub(crate) pacer: Pacer,
@@ -62,7 +68,35 @@ impl App {
     }
 
     /// The server's identity key is made on the first start and kept in the database, so a backup holds it.
+    ///
+    /// A database just updated is judged here, before anyone can be let in: if the server can't work with it, what
+    /// was there before comes back and nothing starts.
     pub async fn new(
+        cfg: Config,
+        db: Db,
+        blobs: PathBuf,
+        limits: Limits,
+    ) -> Result<Arc<Self>, Error> {
+        let Some(trial) = db.trial() else {
+            return Self::build(cfg, db, blobs, limits).await;
+        };
+        let checked = async {
+            same_key(&db, &trial.before()).await?;
+            let app = Self::build(cfg, db.clone(), blobs, limits).await?;
+            // It answers: what the dashboard asks first reads the orgs and who is in them.
+            orgs::admin_list(&app).await?;
+            Ok::<_, Error>(app)
+        };
+        match checked.await {
+            Ok(app) => {
+                db.passed(trial)?;
+                Ok(app)
+            }
+            Err(why) => Err(db.failed(trial, why)),
+        }
+    }
+
+    async fn build(
         cfg: Config,
         db: Db,
         blobs: PathBuf,
@@ -71,7 +105,11 @@ impl App {
         std::fs::create_dir_all(&blobs)?;
         let key = server_key(&db).await?;
         let tunnels = Tunnels::new(cfg.tunnel());
+        let restore_floor = backup::restore_floor(&db).await?;
+        let backup_folder = RwLock::new(cfg.backup_folder.clone());
         Ok(Arc::new(Self {
+            restore_floor,
+            backup_folder,
             cfg,
             db,
             key,
@@ -79,6 +117,7 @@ impl App {
             limits,
             blobs,
             started_at: system_ms(),
+            versions: protocol::VERSIONS,
             calls: Calls::default(),
             stats: Stats::default(),
             pacer: Pacer::default(),
@@ -164,6 +203,21 @@ pub fn unhex<const N: usize>(text: &str) -> Option<[u8; N]> {
     Some(bytes)
 }
 
+const KEY: &str = "SELECT value FROM meta WHERE key = 'server_key'";
+
+/// Whether the updated database still holds the key that invites pin: without it a new one would be made, and every
+/// app would turn the server away.
+async fn same_key(db: &Db, before: &Path) -> Result<(), Error> {
+    let read = |c: &rusqlite::Connection| {
+        Ok::<Option<Vec<u8>>, Error>(c.query_row(KEY, [], |row| row.get(0)).optional()?)
+    };
+    let had = read(&rusqlite::Connection::open(before)?)?;
+    if had.is_some() && db.read(read).await? != had {
+        return Err(Error::internal("the server's key is gone."));
+    }
+    Ok(())
+}
+
 /// Made at the first start and kept.
 async fn server_key(db: &Db) -> Result<sign::Keys, Error> {
     let fresh: [u8; sign::SEED] = random()?;
@@ -173,13 +227,8 @@ async fn server_key(db: &Db) -> Result<sign::Keys, Error> {
                 "INSERT OR IGNORE INTO meta (key, value) VALUES ('server_key', ?1)",
                 [&fresh[..]],
             )?;
-            let secret: Option<[u8; sign::SEED]> = c
-                .query_row(
-                    "SELECT value FROM meta WHERE key = 'server_key'",
-                    [],
-                    |row| row.get(0),
-                )
-                .optional()?;
+            let secret: Option<[u8; sign::SEED]> =
+                c.query_row(KEY, [], |row| row.get(0)).optional()?;
             secret.ok_or_else(|| Error::internal("the server key is missing"))
         })
         .await?;

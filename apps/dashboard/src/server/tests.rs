@@ -15,9 +15,9 @@ use parallax::{
 };
 use tempfile::TempDir;
 
+use super::{Crashes, Ended, Here, Host, Link, LinkEvent, Process, Seen, Then, program};
 #[cfg(unix)]
-use super::{Crashes, Ended, GRACE, start};
-use super::{Here, Host, Link, LinkEvent, Process, Seen, Then, program};
+use super::{GRACE, start};
 use crate::{
     api::{Api, plain},
     dashboard::{Dashboard, Data, Load, Page},

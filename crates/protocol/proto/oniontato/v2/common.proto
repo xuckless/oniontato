@@ -1,8 +1,8 @@
 syntax = "proto3";
 package oniontato.v2;
 
-// Ids of users, orgs, conversations, files and calls are 16 random bytes. A device's id is the hash of its public key (crate::sign)
-// (32 bytes). Times are Unix milliseconds.
+// Ids of users, orgs, conversations, files and calls are 16 random bytes. A device's id is the 32 byte hash of its
+// public key (crate::sign). Times are Unix milliseconds.
 
 enum Platform {
   PLATFORM_UNSPECIFIED = 0;

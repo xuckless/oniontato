@@ -9,6 +9,7 @@ use super::{FeatureEvent, tell};
 use crate::{
     AccountId, Id,
     action::OrgAction,
+    conversations,
     ctx::{Ctx, Error, reply},
     db::Table,
     messages::Stored,
@@ -70,6 +71,9 @@ pub(super) async fn handle(ctx: Arc<Ctx>, action: OrgAction) -> Result<(), Error
             let Ok(stored) = serde_json::from_slice::<Stored>(&row.value) else {
                 continue;
             };
+            if conversations::blocked(&ctx.db, stored.sender())? {
+                continue;
+            }
             if let Some(text) = around(&stored.content(), &wanted) {
                 held.insert((conversation, stored.seq()));
                 found.messages.push((conversation, key, text));
@@ -133,6 +137,7 @@ async fn on_server(
             let content = protocol::Content::decode(bytes).map_err(|_| Error::Protocol)?;
             if let Some(text) = around(&content, wanted)
                 && !held.contains(&(conversation, event.seq))
+                && !conversations::blocked(&ctx.db, sender)?
             {
                 found.push(Found {
                     conversation,

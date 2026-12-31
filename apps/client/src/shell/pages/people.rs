@@ -92,11 +92,12 @@ impl Render for PeoplePage {
                 })
                 .map(|member| {
                     let run = Run::open(account.id, OrgPage::Profile(member.id));
-                    let note = match (member.suspended, member.trust) {
-                        (true, _) => "Suspended",
-                        (false, Trust::KeyChanged) => "Key changed",
-                        (false, Trust::Verified) => "Verified",
-                        (false, Trust::Unverified) => "",
+                    let note = match (member.suspended, member.blocked, member.trust) {
+                        (true, ..) => "Suspended",
+                        (false, true, _) => "Blocked",
+                        (false, false, Trust::KeyChanged) => "Key changed",
+                        (false, false, Trust::Verified) => "Verified",
+                        (false, false, Trust::Unverified) => "",
                     };
                     row(
                         SharedString::from(format!("p-{:?}", member.id.0)),

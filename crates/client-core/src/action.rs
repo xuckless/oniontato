@@ -222,6 +222,11 @@ pub enum OrgAction {
     },
     Kick(Id),
     Ban(Id),
+    /// Hides a person on this device; see `Member::blocked`.
+    Block {
+        member: Id,
+        blocked: bool,
+    },
     SetCustomRole {
         member: Id,
         role: Id,

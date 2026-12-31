@@ -247,7 +247,7 @@ const ROWS: &[(&str, &str)] = &[
         "Members may export / delete their account",
         "retention.member_export retention.member_delete",
     ),
-    ("Block, mute, time out, kick, ban", "moderation.actions"),
+    ("Suspend, remove, ban", "moderation.actions"),
     ("Reports go to: owner / moderators", "moderation.reports_to"),
     (
         "Report includes the reported message (reporter agrees)",

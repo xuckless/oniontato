@@ -222,9 +222,9 @@ settings! {
         "Forwarding",
         "Lets people forward messages.",
         Kind::Flag, DefaultValue::Flag(true);
-    MESSAGES_COPYING = "messages.copying", Messages, Client, false,
+    MESSAGES_COPYING = "messages.copying", Messages, Client, true,
         "Copying text",
-        "Lets people copy message text.",
+        "Lets people copy message text. Turning it off can't stop a photo of the screen or a changed app.",
         Kind::Flag, DefaultValue::Flag(true);
     FILES_ENABLED = "files.enabled", Files, Server, true,
         "File sharing",
@@ -455,8 +455,8 @@ settings! {
         "Lets members delete their account themselves.",
         Kind::Flag, DefaultValue::Flag(true);
     MODERATION_ACTIONS = "moderation.actions", Moderation, Server, true,
-        "Block, mute, time out, kick, ban",
-        "Lets moderators act against members.",
+        "Suspend, remove, ban",
+        "Lets moderators suspend, remove and ban members.",
         Kind::Flag, DefaultValue::Flag(true);
     MODERATION_REPORTS_TO = "moderation.reports_to", Moderation, Server, true,
         "Reports go to",

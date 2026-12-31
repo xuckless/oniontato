@@ -6,7 +6,7 @@ use oniontato_client_core::{
     state::{LocalSettings, Privacy},
 };
 use oniontato_policy::keys;
-use oniontato_ui_kit::{section_label, text::DELETE_ACCOUNT};
+use oniontato_ui_kit::{note, section_label, text::DELETE_ACCOUNT};
 use parallax::{
     gpui::Entity,
     prelude::*,
@@ -16,8 +16,12 @@ use parallax::{
     },
 };
 
-use super::{confirmed_button, explained_button, follow, page};
-use crate::{shell::PinForm, store};
+use super::{action_button, confirmed_button, explained_button, follow, page};
+use crate::{
+    background::{StartAtLogin, start_at_login},
+    shell::PinForm,
+    store,
+};
 
 /// An on-off setting: id, label, how it reads and how it is written. A new one is a row.
 type Toggle = (
@@ -99,6 +103,7 @@ pub struct AppSettingsPage {
     device_name: Option<SharedString>,
     pin: Entity<PinForm>,
     _state: Subscription,
+    _login: Subscription,
 }
 
 impl AppSettingsPage {
@@ -107,6 +112,7 @@ impl AppSettingsPage {
             device_name: None,
             pin: cx.new(|cx| PinForm::new(window, cx)),
             _state: follow(window, cx),
+            _login: cx.observe_global_in::<StartAtLogin>(window, |_, _, cx| cx.notify()),
         }
     }
 }
@@ -136,6 +142,47 @@ impl Render for AppSettingsPage {
         ));
         body.push(section_label("App lock", window, cx).into_any_element());
         body.push(self.pin.clone().into_any_element());
+        let blocked: Vec<_> = state
+            .accounts
+            .iter()
+            .filter(|account| !state.needs_pin(account))
+            .flat_map(|account| {
+                let people = account.members.values().filter(|m| m.blocked);
+                people.map(move |m| (account, m))
+            })
+            .collect();
+        if !blocked.is_empty() {
+            body.push(section_label("Blocked people", window, cx).into_any_element());
+        }
+        body.extend(blocked.into_iter().map(|(account, member)| {
+            let unblock = OrgAction::Block {
+                member: member.id,
+                blocked: false,
+            };
+            div()
+                .flex()
+                .items_center()
+                .gap(Space::Related.px(window, cx))
+                .child(div().flex_1().min_w_0().child(note(format!(
+                    "{} (@{}) · {}",
+                    member.display_name, member.username, account.org_name
+                ))))
+                .child(action_button(
+                    SharedString::from(format!("unblock-{:?}", member.id.0)),
+                    "Unblock",
+                    account.id,
+                    unblock,
+                ))
+                .into_any_element()
+        }));
+        if let Some(&StartAtLogin(on)) = cx.try_global() {
+            body.push(
+                Switch::new("start-at-login", on)
+                    .label("Start Oniontato when you log in to this computer")
+                    .on_change(|on, _, cx| start_at_login(*on, cx))
+                    .into_any_element(),
+            );
+        }
         body.push(section_label("Orgs on this device", window, cx).into_any_element());
         if state.accounts.is_empty() {
             body.push(Text::muted("None.").into_any_element());

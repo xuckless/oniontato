@@ -1195,7 +1195,8 @@ async fn all_agree(seats: &[&Seat], conversation: Id, texts: usize) {
     for seat in seats {
         seat.sees("every message", |a| {
             let messages = &a.timelines.get(&conversation)?.messages;
-            (messages.len() >= texts && messages.iter().all(|m| m.seq > 0)).then_some(())
+            let sent = messages.iter().filter(|m| !matches!(m.body, Body::Note(_)));
+            (sent.clone().count() >= texts && sent.clone().all(|m| m.seq > 0)).then_some(())
         })
         .await;
         let timeline = seat.timeline(conversation);

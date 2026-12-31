@@ -5957,6 +5957,7 @@ dependencies = [
  "parallax-notifications",
  "parallax-rich-text",
  "parallax-system",
+ "parallax-tray-icon",
  "qrcode",
 ]
 

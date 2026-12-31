@@ -630,13 +630,15 @@ impl Seat {
         .await
     }
 
-    /// The texts of an open timeline, oldest first; None for what can't be read or was deleted.
+    /// The texts of an open timeline, oldest first; None for what can't be read or was deleted. Without the notes a
+    /// device made itself.
     pub fn timeline(&self, conversation: Id) -> Vec<Option<String>> {
         let state = self.person.client.state();
         let account = in_account(&state, self.account).unwrap();
         let messages = &account.timelines[&conversation].messages;
         messages
             .iter()
+            .filter(|m| !matches!(m.body, Body::Note(_)))
             .map(|m| said(m).map(str::to_owned))
             .collect()
     }

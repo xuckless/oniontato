@@ -19,10 +19,14 @@ pub(crate) enum Event {
     Avatar(Id, Option<Arc<[u8]>>),
     SafetyNumber(Id, String),
     Trust(Id, Trust),
+    Blocked(Id, bool),
 }
 
 pub(super) fn reduce(state: &mut AppState, account: AccountId, event: Event) {
-    let (Event::Avatar(id, _) | Event::SafetyNumber(id, _) | Event::Trust(id, _)) = &event;
+    let (Event::Avatar(id, _)
+    | Event::SafetyNumber(id, _)
+    | Event::Trust(id, _)
+    | Event::Blocked(id, _)) = &event;
     let Some(member) = reducer::account_mut(state, account).and_then(|a| a.members.get_mut(id))
     else {
         return;
@@ -31,6 +35,7 @@ pub(super) fn reduce(state: &mut AppState, account: AccountId, event: Event) {
         Event::Avatar(_, image) => member.avatar = image,
         Event::SafetyNumber(_, number) => member.safety_number = Some(number),
         Event::Trust(_, trust) => member.trust = trust,
+        Event::Blocked(_, blocked) => member.blocked = blocked,
     }
 }
 
@@ -114,6 +119,16 @@ pub(super) async fn handle(ctx: Arc<Ctx>, action: OrgAction) -> Result<(), Error
                 );
             }
             avatar(&ctx, &wire).await?;
+        }
+        OrgAction::Block { member, blocked } => {
+            let mut stored: StoredMember = conversations::stored_member(&ctx.db, &member.0)?
+                .ok_or(Error::Invalid("That member is gone."))?;
+            stored.blocked = blocked;
+            stored.save(&ctx.db, &member.0)?;
+            tell(&ctx, FeatureEvent::People(Event::Blocked(member, blocked)));
+            if blocked {
+                conversations::quieten(&ctx, member)?;
+            }
         }
         OrgAction::SetVerified { member, verified } => {
             let mut stored: StoredMember = conversations::stored_member(&ctx.db, &member.0)?

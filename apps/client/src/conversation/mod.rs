@@ -1,14 +1,19 @@
 //! One conversation: header, messages, composer and the member panel.
 
+mod aside;
 mod composer;
 mod create;
+mod dialogs;
 mod header;
 mod members;
 mod messages;
 mod settings;
 mod timeline;
 
-use std::{collections::HashMap, path::PathBuf};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+};
 
 use oniontato_client_core::{
     AccountId, Action, AppState, Id,
@@ -39,6 +44,37 @@ pub fn watched(account: AccountId, conversation: Id, cx: &App) -> bool {
         .is_some_and(|w| w.0.values().any(|seen| *seen == (account, conversation)))
 }
 
+/// Where a pane scrolls to once its timeline holds it: the conversation and the message's number.
+#[derive(Default)]
+struct Wanted(Option<(AccountId, Id, u64)>);
+
+impl Global for Wanted {}
+
+/// Opens a conversation at one of its messages.
+pub fn show_message(account: AccountId, conversation: Id, seq: u64, cx: &mut App) {
+    cx.set_global(Wanted(Some((account, conversation, seq))));
+    send(
+        account,
+        OrgAction::Open(OrgPage::Conversation(conversation)),
+        cx,
+    );
+    send(account, OrgAction::ShowMessage { conversation, seq }, cx);
+}
+
+/// Whose messages are hidden until asked for.
+pub fn is_blocked(account: &Account, user: Id) -> bool {
+    account.members.get(&user).is_some_and(|m| m.blocked)
+}
+
+/// The other person of a direct conversation whom this person blocked.
+pub fn blocked_direct(account: &Account, conversation: &Conversation) -> bool {
+    conversation.kind == ConversationKind::Direct
+        && conversation
+            .members
+            .iter()
+            .any(|member| is_blocked(account, *member))
+}
+
 pub fn init(cx: &mut App) {
     parallax_rich_text::init(cx);
 }
@@ -63,22 +99,25 @@ struct Rights {
     add: bool,
     remove: bool,
     delete: bool,
+    pin: bool,
 }
 
 impl Rights {
     fn of(conversation: &Conversation) -> Self {
         // Who made it, or an admin of the org.
         let manages = conversation.my_role >= Role::Admin;
-        let [update, add, remove, delete] = match conversation.kind {
-            ConversationKind::Direct => [true, false, false, true],
-            ConversationKind::Group => [true, true, manages, manages],
-            ConversationKind::Channel => [manages; 4],
+        let moderates = conversation.my_role >= Role::Moderator;
+        let [update, add, remove, delete, pin] = match conversation.kind {
+            ConversationKind::Direct => [true, false, false, true, true],
+            ConversationKind::Group => [true, true, manages, manages, true],
+            ConversationKind::Channel => [manages, manages, manages, manages, moderates],
         };
         Self {
             update,
             add,
             remove,
             delete,
+            pin,
         }
     }
 }
@@ -104,10 +143,14 @@ pub struct ConversationPane {
     members_open: bool,
     drafts: settings::Drafts,
     feed: timeline::Feed,
-    _subscriptions: [Subscription; 3],
+    /// What the thread's composer writes.
+    thread_field: Entity<TextField>,
+    /// Messages of blocked people the person asked to see.
+    revealed: HashSet<Id>,
+    _subscriptions: [Subscription; 4],
 }
 
-fn name_of(account: &Account, user: Id) -> SharedString {
+pub fn name_of(account: &Account, user: Id) -> SharedString {
     account
         .members
         .get(&user)
@@ -151,8 +194,19 @@ impl ConversationPane {
             field.set_text(&draft, window, cx);
             field.focus(window, cx);
         });
+        let thread_field = cx.new(|cx| {
+            TextField::new("thread-composer", cx)
+                .label("Reply in thread")
+                .placeholder("Reply in thread")
+                .multi_line(1, Some(6), Some(Chord::Plain))
+        });
         let subscriptions = [
             cx.subscribe_in(&field, window, Self::typed),
+            cx.subscribe_in(&thread_field, window, |this, _, event, window, cx| {
+                if matches!(event, TextFieldEvent::Submit) {
+                    this.reply_in_thread(window, cx);
+                }
+            }),
             store::observe(window, cx, Self::changed),
             cx.observe_window_activation(window, Self::changed),
         ];
@@ -182,6 +236,8 @@ impl ConversationPane {
             members_open: false,
             drafts: Default::default(),
             feed,
+            thread_field,
+            revealed: HashSet::new(),
             _subscriptions: subscriptions,
         };
         pane.changed(window, cx);
@@ -240,6 +296,13 @@ impl ConversationPane {
         self.feed
             .take(timeline.cloned().unwrap_or_default(), account.me);
         let messages = timeline.map_or(&[][..], |t| &t.messages);
+        if let Some(&Wanted(Some((account, conversation, seq)))) = cx.try_global()
+            && (account, conversation) == here
+            && let Some(at) = messages.iter().position(|m| m.seq == seq)
+        {
+            self.feed.show(at);
+            cx.set_global(Wanted(None));
+        }
         if window.is_window_active()
             && self.feed.list.is_following_tail()
             && found(account, self.conversation).is_some_and(|c| c.unread > 0)
@@ -321,10 +384,15 @@ impl ConversationPane {
         }
     }
 
-    /// Escape closes the innermost thing: an edit or reply, the panel, then the conversation.
+    /// Escape closes the innermost thing: an edit or reply, a panel, then the conversation.
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let state = store::state(cx);
+        let aside = account_in(&state, self.account)
+            .is_some_and(|a| aside::open_in(a, self.conversation).is_some());
         if self.composing != Composing::New {
             self.compose(Composing::New, "", window, cx);
+        } else if aside {
+            send(self.account, OrgAction::CloseAside, cx);
         } else if self.members_open {
             self.members_open = false;
             cx.notify();
@@ -354,10 +422,19 @@ impl Render for ConversationPane {
             .into_any_element();
         };
         let narrow = window.viewport_size().width < px(ONE_PANE);
-        let members = self
-            .members_open
-            .then(|| self.members(account, conversation, window, cx));
-        let talk = (!narrow || members.is_none()).then(|| {
+        // One panel beside the conversation at a time; a thread or the pins, asked for from a message, go over the
+        // members.
+        let side = match aside::open_in(account, conversation.id) {
+            Some(aside) => Some(
+                self.aside(account, conversation, aside, window, cx)
+                    .into_any_element(),
+            ),
+            None => self.members_open.then(|| {
+                self.members(account, conversation, window, cx)
+                    .into_any_element()
+            }),
+        };
+        let talk = (!narrow || side.is_none()).then(|| {
             div()
                 .flex_1()
                 .min_w_0()
@@ -388,7 +465,7 @@ impl Render for ConversationPane {
                     .min_h_0()
                     .flex()
                     .children(talk)
-                    .children(members),
+                    .children(side),
             )
             .into_any_element()
     }

@@ -16,6 +16,20 @@ pub fn potato() -> Hsla {
     rgb(POTATO).into()
 }
 
+/// The icon the apps show in the system tray, a potato-coloured disc: its side in pixels, and RGBA.
+pub fn tray_disc() -> (u32, Vec<u8>) {
+    const SIDE: u32 = 32;
+    let [_, red, green, blue] = POTATO.to_be_bytes();
+    let rgba = (0..SIDE * SIDE)
+        .flat_map(|at| {
+            let (x, y) = ((at % SIDE) as i32 * 2 - 31, (at / SIDE) as i32 * 2 - 31);
+            let alpha = if x * x + y * y <= 31 * 31 { 255 } else { 0 };
+            [red, green, blue, alpha]
+        })
+        .collect();
+    (SIDE, rgba)
+}
+
 /// Text on [`potato`].
 pub fn on_potato() -> Hsla {
     rgb(0x2a1a05).into()

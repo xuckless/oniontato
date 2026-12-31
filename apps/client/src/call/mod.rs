@@ -68,7 +68,7 @@ fn follow(
     cx: &mut App,
 ) {
     let (tell, mut changes) = mpsc::unbounded();
-    store::observe_app(cx, move || {
+    store::observe_app(cx, move |_| {
         // It fails only once nothing follows any more.
         let _ = tell.unbounded_send(());
     });

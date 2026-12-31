@@ -4,7 +4,6 @@
 #![allow(clippy::unwrap_used)]
 
 use std::collections::VecDeque;
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,7 +23,7 @@ use oniontato_server::limits::{Limits, Rates, per_hour, per_minute};
 use oniontato_server::{App, Db, jobs, orgs, policy, reach, router};
 use sha2::{Digest as _, Sha256};
 use tempfile::TempDir;
-use tokio::net::TcpStream;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest as _};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
@@ -84,12 +83,8 @@ impl Server {
     /// With these as the server's public addresses.
     async fn reached_at(rates: Rates, public_origins: &[&str]) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let listen = SocketAddr::from(([127, 0, 0, 1], port));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listen = listener.local_addr().unwrap();
         let mut config = Config::default();
         config.0.listen = listen.to_string();
         config.0.data_dir = dir.path().to_string_lossy().into_owned();
@@ -105,17 +100,10 @@ impl Server {
         .unwrap();
         let serving = app.clone();
         let task = tokio::spawn(async move {
-            reach::serve_with(serving.clone(), router(serving), Default::default())
-                .await
-                .unwrap();
+            let router = router(serving.clone());
+            let served = reach::serve_on(serving, listener, router, Default::default());
+            served.await.unwrap();
         });
-        tokio::time::timeout(PATIENCE, async {
-            while TcpStream::connect(listen).await.is_err() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
         Self {
             app,
             url: format!("ws://{listen}/v2/ws"),

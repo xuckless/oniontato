@@ -244,6 +244,12 @@ struct Toggle {
     local: bool,
 }
 
+pub const KEEP_AWAKE: &str = if KEEPS_AWAKE {
+    "Keep this computer awake while the server runs"
+} else {
+    "Keep this computer awake (has no effect on this system)"
+};
+
 const TOGGLES: [Toggle; 4] = [
     Toggle {
         id: "plain-http",
@@ -263,11 +269,7 @@ const TOGGLES: [Toggle; 4] = [
     },
     Toggle {
         id: "keep-awake",
-        label: if KEEPS_AWAKE {
-            "Keep this computer awake while the server runs"
-        } else {
-            "Keep this computer awake (has no effect on this system)"
-        },
+        label: KEEP_AWAKE,
         get: |c| c.keep_awake,
         set: |c, on| c.keep_awake = on,
         risk: |_| None,

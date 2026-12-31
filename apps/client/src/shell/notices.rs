@@ -1,7 +1,7 @@
 //! What the person should hear about: the core's notices as toasts, and new messages and calls as system
 //! notifications and the app's badge.
 
-use std::sync::Arc;
+use std::{path::Path, sync::Arc};
 
 use oniontato_client_core::{
     AccountId, Action, Id,
@@ -116,6 +116,18 @@ impl Announcer {
     }
 }
 
+/// Whether the notification plugin's own calls may be made. A Mac ends a program that asks from outside an app
+/// bundle, and a test program also lacks the Swift code behind those calls: both would crash.
+pub fn plugin_reachable() -> bool {
+    !cfg!(target_os = "macos") || std::env::current_exe().is_ok_and(|exe| in_bundle(&exe))
+}
+
+fn in_bundle(program: &Path) -> bool {
+    program
+        .parent()
+        .is_some_and(|folder| folder.ends_with("Contents/MacOS"))
+}
+
 /// What the system has last said about this app's notifications. Only a Mac can say no.
 pub struct Permitted(pub PermissionAnswer);
 
@@ -165,11 +177,13 @@ pub fn announce(mut window: Option<&mut Window>, cx: &mut App) {
         parallax_notifications::show(shown, cx).detach_and_log_err(cx);
     }
     let badge = unread(&now);
-    if badge != unread(&seen) {
+    // Only a Mac's icon takes a number.
+    if cfg!(target_os = "macos") && plugin_reachable() && badge != unread(&seen) {
         parallax_notifications::set_badge(badge, cx).detach_and_log_err(cx);
     }
     // Asked for when there is first something to notify about, not on a bare first start.
     if let Some(window) = window.as_mut()
+        && plugin_reachable()
         && seen.accounts.is_empty()
         && !now.accounts.is_empty()
     {
@@ -177,4 +191,24 @@ pub fn announce(mut window: Option<&mut Window>, cx: &mut App) {
         learn(asked, cx);
     }
     cx.set_global(Told(now));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_program_inside_an_app_bundle_counts_as_one() {
+        for (program, bundled) in [
+            ("/Applications/Oniontato.app/Contents/MacOS/oniontato", true),
+            ("/Users/someone/.local/bin/oniontato", false),
+            (
+                "/work/target/debug/build/oniontato/1/out/oniontato-1",
+                false,
+            ),
+            ("oniontato", false),
+        ] {
+            assert_eq!(in_bundle(Path::new(program)), bundled, "{program}");
+        }
+    }
 }

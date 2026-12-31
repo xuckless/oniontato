@@ -23,7 +23,9 @@ use crate::{conversation::open_create_dialog, store};
 pub use band::band;
 pub use list::ListPane;
 pub use lock::PinForm;
-pub use notices::{Announcer, Permitted, announce, destination, learn as learn_permission};
+pub use notices::{
+    Announcer, Permitted, announce, destination, learn as learn_permission, plugin_reachable,
+};
 pub use palette::open as open_palette;
 pub use recovery::{KitPanel, kit_bar};
 pub use welcome::{Welcome, centred};

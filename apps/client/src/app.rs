@@ -80,7 +80,9 @@ pub fn launch(cx: &mut App) {
     shell::init(cx);
     conversation::init(cx);
     cx.set_global(Boot::Waiting);
-    if let Err(error) = parallax_notifications::listen(cx) {
+    if shell::plugin_reachable()
+        && let Err(error) = parallax_notifications::listen(cx)
+    {
         log::warn!("notifications can't be tapped: {error}");
     }
     let claim = claim_single_instance(

@@ -909,6 +909,17 @@ pub async fn serve(app: Arc<App>, router: Router<()>) -> Result<(), Error> {
 /// [`App::stopping`] was set and every request under way was answered and every socket closed.
 pub async fn serve_with(app: Arc<App>, router: Router<()>, options: Options) -> Result<(), Error> {
     let listener = TcpListener::bind(&app.cfg.listen).await?;
+    serve_on(app, listener, router, options).await
+}
+
+/// [`serve_with`] on a socket that is bound already, so that whoever bound it knows its port: tests take one the
+/// system gives them.
+pub async fn serve_on(
+    app: Arc<App>,
+    listener: TcpListener,
+    router: Router<()>,
+    options: Options,
+) -> Result<(), Error> {
     let local = listener.local_addr()?;
     let domain = app.cfg.domain.as_deref();
     let tls = tls::acceptor(&app, domain, Way::DomainCertificate)?;

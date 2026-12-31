@@ -7,7 +7,7 @@ use oniontato_policy::{DAY_MS, keys};
 use rusqlite::params;
 
 use crate::app::App;
-use crate::{Error, audit, backup, files, policy};
+use crate::{Error, account, audit, backup, files, policy};
 
 const EVERY: Duration = Duration::from_secs(60);
 
@@ -38,6 +38,18 @@ pub async fn once(app: &App) -> Result<(), Error> {
                 .collect::<Result<_, _>>()?;
             for org in orgs {
                 let policy = policy::load(c, org)?;
+                // The setting may have said to keep their data when they left.
+                if policy.text(keys::RETENTION_ON_LEAVE) == "erase" {
+                    let left: Vec<[u8; 16]> = c
+                        .prepare(
+                            "SELECT id FROM users WHERE org_id = ?1 AND removed_at IS NOT NULL",
+                        )?
+                        .query_map([org], |row| row.get(0))?
+                        .collect::<Result<_, _>>()?;
+                    for user in left {
+                        account::erase(c, user)?;
+                    }
+                }
                 for (key, delete) in RETENTION {
                     c.execute(delete, params![org, now - policy.number(key) * DAY_MS])?;
                 }

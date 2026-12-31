@@ -13,7 +13,7 @@ use oniontato_protocol::{self as protocol, server_frame};
 use rusqlite::OptionalExtension;
 use tokio::sync::mpsc;
 
-use crate::bandwidth::Pacer;
+use crate::bandwidth::{Pace, Pacer};
 use crate::calls::Calls;
 use crate::config::Config;
 use crate::limits::{Limits, Rate};
@@ -32,6 +32,8 @@ pub struct App {
     pub started_at: i64,
     pub calls: Calls,
     pub(crate) pacer: Pacer,
+    /// The server's total bandwidth cap, shared by its connections and the calls it relays.
+    pub(crate) total: Arc<Pace>,
     pub reach: RwLock<Reachability>,
     pub(crate) links: Links,
     pub(crate) policies: RwLock<HashMap<[u8; 16], Arc<Policy>>>,
@@ -65,6 +67,7 @@ impl App {
             started_at: system_ms(),
             calls: Calls::default(),
             pacer: Pacer::default(),
+            total: Arc::default(),
             reach: RwLock::default(),
             links: Links::default(),
             policies: RwLock::default(),

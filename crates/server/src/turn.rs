@@ -77,7 +77,7 @@ impl Relay {
             .unwrap_or_else(PoisonError::into_inner)
             .get(&peer)
             .and_then(Weak::upgrade);
-        match bucket {
+        let admitted = match bucket {
             Some(bucket) => bucket
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -86,7 +86,13 @@ impl Relay {
                 .app
                 .rate("turn", peer.ip().to_string().as_bytes(), per_minute(600))
                 .is_ok(),
+        };
+        // Counted against the cap the connections share too, so that they make way for calls.
+        if admitted && self.total.is_some() {
+            let bps = self.app.cfg.bandwidth_bps;
+            self.app.total.book(bytes, bps);
         }
+        admitted
     }
 }
 

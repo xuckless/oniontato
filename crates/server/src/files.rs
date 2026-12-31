@@ -267,20 +267,22 @@ pub async fn finish_file(app: &Arc<App>, s: &Session, req: protocol::FinishFile)
     Ok(server_frame::Body::Ack(protocol::Ack {}))
 }
 
-/// Gives up an upload that will not be finished, and gives back what it took of the day's allowance.
+/// Drops a file its sender will not use: an upload given up, or one whose completion it never heard of and repeats.
+/// An unfinished one gives back what it took of the day's allowance.
 pub async fn abandon_file(app: &Arc<App>, s: &Session, req: protocol::AbandonFile) -> Reply {
     let id = id16(&req.file_id)?;
     let user = s.user;
     app.db
         .write(move |c| {
-            let taken: Option<(i64, i64)> = c
+            let taken: Option<(i64, i64, bool)> = c
                 .query_row(
-                    "DELETE FROM files WHERE id = ?1 AND user_id = ?2 AND ready = 0 RETURNING size, created_at",
+                    "DELETE FROM files WHERE id = ?1 AND user_id = ?2 RETURNING size, created_at, ready",
                     params![id, user],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
                 .optional()?;
-            if let Some((size, created_at)) = taken {
+            // A finished file was moved in full, so what it cost the day stays spent.
+            if let Some((size, created_at, false)) = taken {
                 c.execute(
                     "UPDATE file_usage SET bytes = max(bytes - ?4, 0) WHERE user_id = ?1 AND day = ?2 AND kind = ?3",
                     params![user, created_at / DAY_MS, keys::FILES_UPLOAD_PER_DAY_BYTES, size],

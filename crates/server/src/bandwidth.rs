@@ -24,7 +24,7 @@ impl Default for Pace {
 
 impl Pace {
     /// Books `bytes` at `bps` bits per second, after what is booked already: when they will have passed.
-    fn book(&self, bytes: usize, bps: u64) -> Instant {
+    pub(crate) fn book(&self, bytes: usize, bps: u64) -> Instant {
         let takes = Duration::from_secs_f64(bytes as f64 * 8.0 / bps as f64);
         let mut until = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         *until = (*until).max(Instant::now()) + takes;

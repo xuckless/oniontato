@@ -432,7 +432,7 @@ pub async fn serve_with(app: Arc<App>, router: Router<()>, options: Options) -> 
         Incoming {
             accepted,
             local,
-            cap: Arc::default(),
+            cap: Arc::clone(&app.total),
             bps: app.cfg.bandwidth_bps,
         },
         router.into_make_service_with_connect_info::<Peer>(),

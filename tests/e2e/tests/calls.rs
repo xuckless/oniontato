@@ -31,6 +31,7 @@ use oniontato_policy::{Value, keys};
 use oniontato_server::{calls, turn};
 use oniontato_tunnel::Options;
 use tokio::runtime::Runtime;
+use webrtc_util::Conn;
 
 const RING_MS: i64 = calls::RING_MS;
 
@@ -1289,9 +1290,12 @@ async fn real_engines_talk_through_the_relay_and_find_it_again() {
         who.person.client.media(reals.factory());
     }
     // Every app then relays, and hands out nothing but relayed addresses.
-    ann.set(&[(keys::CALLS_ROUTE, Value::Text("server".into()))])
-        .await;
-    ben.has(&[(keys::CALLS_ROUTE.to_owned(), Value::Text("server".into()))])
+    let settings = [
+        (keys::CALLS_ROUTE, Value::Text("server".into())),
+        (keys::CALLS_MAX_VIDEO_HEIGHT, Value::Number(180)),
+    ];
+    ann.set(&settings).await;
+    ben.has(&settings.map(|(key, value)| (key.to_owned(), value)))
         .await;
     ann.call(direct);
     ben.ringing().await;
@@ -1313,11 +1317,19 @@ async fn real_engines_talk_through_the_relay_and_find_it_again() {
         Box::new(move |frame| {
             // Blue, B first.
             if frame.bytes[0] > 200 && frame.bytes[2] < 60 {
-                let _ = seen.send(());
+                let _ = seen.send(frame.height);
             }
         }),
     );
-    wait("ann's picture", || pictures.try_recv().is_ok()).await;
+    let mut height = 0;
+    wait("ann's picture", || {
+        pictures.try_recv().is_ok_and(|lines| {
+            height = lines;
+            true
+        })
+    })
+    .await;
+    assert!(height <= 180, "{height} lines");
     drop(watch);
 
     let relayed = |when: &str| {
@@ -1364,4 +1376,99 @@ async fn real_engines_talk_through_the_relay_and_find_it_again() {
     ann.hang_up();
     ann.over().await;
     ben.over().await;
+}
+
+/// A way through the relay with the credentials the server gave this person's engine.
+async fn way(
+    host: &Host,
+    engine: &Engine,
+) -> (::turn::client::Client, Arc<dyn Conn + Send + Sync>) {
+    let server = engine
+        .config
+        .ice_servers
+        .iter()
+        .find(|s| !s.username.is_empty())
+        .expect("credentials for the relay");
+    let address = format!("127.0.0.1:{}", host.server.app.cfg.call_port);
+    let client = ::turn::client::Client::new(::turn::client::ClientConfig {
+        stun_serv_addr: address.clone(),
+        turn_serv_addr: address,
+        username: server.username.clone(),
+        password: server.credential.clone(),
+        realm: "oniontato".into(),
+        software: String::new(),
+        rto_in_ms: 0,
+        conn: Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap()),
+        vnet: None,
+    })
+    .await
+    .unwrap();
+    client.listen().await.unwrap();
+    let conn: Arc<dyn Conn + Send + Sync> = Arc::new(client.allocate().await.unwrap());
+    (client, conn)
+}
+
+/// The next datagram.
+async fn hears(conn: &dyn Conn) -> Vec<u8> {
+    let mut buf = [0; 1500];
+    let heard = tokio::time::timeout(PATIENCE, conn.recv_from(&mut buf));
+    let (read, _) = heard.await.expect("a datagram").unwrap();
+    buf[..read].to_vec()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relayed_call_gets_the_share_the_org_set() {
+    const DATAGRAMS: usize = 40;
+    let host = Host::start().await;
+    let (ann, ben, direct) = pair(&host).await;
+    // What gets through of 40 kB sent at once. The least an org can set is 12.5 kB each second.
+    for (bits_per_second, through) in [(100_000, 8..=20), (20_000_000, DATAGRAMS..=DATAGRAMS)] {
+        ann.set(&[(
+            keys::CALLS_RELAY_BANDWIDTH_BPS,
+            Value::Number(bits_per_second),
+        )])
+        .await;
+        ann.call(direct);
+        ben.ringing().await;
+        ben.answer();
+        ann.talking(1).await;
+        ben.talking(1).await;
+        let (_one, from) = way(&host, &ann.engines.last()).await;
+        let (_other, to) = way(&host, &ben.engines.last()).await;
+        // Each lets the other in.
+        let (a, b) = (from.local_addr().unwrap(), to.local_addr().unwrap());
+        from.send_to(b"in", b).await.unwrap();
+        to.send_to(b"in", a).await.unwrap();
+        assert_eq!(hears(&*from).await, b"in");
+
+        for _ in 0..DATAGRAMS {
+            from.send_to(&[7; 1000], b).await.unwrap();
+        }
+        let mut arrived = 0;
+        // Asked again until it fits into what the call has left.
+        let counted = async {
+            loop {
+                from.send_to(b"done", b).await.unwrap();
+                let mut buf = [0; 1500];
+                let next = tokio::time::timeout(Duration::from_millis(50), to.recv_from(&mut buf));
+                if let Ok(heard) = next.await {
+                    match &buf[..heard.unwrap().0] {
+                        b"done" => return,
+                        [7, ..] => arrived += 1,
+                        _ => {}
+                    }
+                }
+            }
+        };
+        tokio::time::timeout(PATIENCE, counted)
+            .await
+            .expect("the last word");
+        assert!(
+            through.contains(&arrived),
+            "{bits_per_second} bit/s let {arrived} through"
+        );
+        ann.hang_up();
+        ann.over().await;
+        ben.over().await;
+    }
 }

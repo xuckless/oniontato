@@ -425,6 +425,7 @@ fn restores(app: &mut Window, here: &Here, key: &str) {
     app.screen.click("Check the backup");
     app.wait("what it holds", |d| matches!(d.restore, Restore::Looked(_)));
     app.says("What changed since");
+    app.says("is let in again");
     app.says("It isn't deleted");
     app.screen.click("Restore");
     app.wait("the server back", |d| matches!(d.link, Link::Up { .. }));

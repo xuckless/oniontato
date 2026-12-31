@@ -355,6 +355,10 @@ impl Dashboard {
                          joined since have to be invited again, and invite links have to be made anew. Apps keep the \
                          messages they already have."
                     )),
+                    text(format!(
+                        "Anyone removed or banned since {made}, and any device signed out since, is let in again. Do \
+                         that again once the server is back."
+                    )),
                 ];
                 if self.here.as_ref().is_ok_and(occupied) {
                     body.push(text(

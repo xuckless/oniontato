@@ -193,6 +193,17 @@ impl CallWindow {
             cx.notify()
         })];
         subscriptions.extend(theme::follow(window, cx));
+        // Minimised or covered, nothing is drawn: stop watching, so that nothing is sent for it.
+        let this = cx.weak_entity();
+        subscriptions.push(window.observe_window_visibility(move |visibility, _, cx| {
+            // The window may be closing.
+            let _ = this.update(cx, |this, cx| {
+                if !visibility.is_visible() {
+                    this.videos.clear();
+                }
+                cx.notify();
+            });
+        }));
         let clock = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
@@ -457,8 +468,10 @@ impl Render for CallWindow {
                 .map(|(source, folder)| OrgAction::CaptureCall { source, folder });
         }
         // Watch exactly the pictures that are shown.
-        self.videos
-            .retain(|source, _| tiles.iter().any(|tile| tile.video.as_ref() == Some(source)));
+        let visible = window.is_visible();
+        self.videos.retain(|source, _| {
+            visible && tiles.iter().any(|tile| tile.video.as_ref() == Some(source))
+        });
         let engine = self
             .engine
             .lock()
@@ -466,6 +479,7 @@ impl Render for CallWindow {
             .as_ref()
             .and_then(|e| e.upgrade());
         let shown = tiles.iter().filter_map(|tile| tile.video.as_ref());
+        let shown = shown.filter(|_| visible);
         for (engine, source) in shown.filter_map(|source| Some((engine.as_ref()?, source))) {
             self.videos.entry(source.clone()).or_insert_with(|| {
                 let image = LiveImage::new();

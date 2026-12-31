@@ -7,6 +7,8 @@ mod call;
 mod conversation;
 #[cfg(test)]
 mod form_tests;
+#[cfg(test)]
+mod keyboard_tests;
 mod shell;
 mod store;
 #[cfg(test)]

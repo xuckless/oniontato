@@ -4,7 +4,10 @@ use std::sync::Arc;
 
 use oniontato_client_core::{
     AccountId, Action, Id, fixtures,
-    state::{Account, AppState, Connection, Join, Link, OrgPage, Privacy, Route},
+    state::{
+        Account, AppState, Connection, ConversationKind, Join, Link, Member, Membership, OrgPage,
+        Privacy, Role, Route,
+    },
 };
 use oniontato_policy::{Value, keys};
 use oniontato_ui_kit::text::READABLE_WARNING;
@@ -211,4 +214,91 @@ fn notifications_say_no_more_than_allowed(cx: &mut TestAppContext) {
         let last = posted.last().map(|n| (n.title.as_ref(), n.body.as_ref()));
         assert_eq!(last, Some((title, body)), "{org} {show} {privacy:?}");
     }
+}
+
+/// The member panel offers exactly what the server would let this person do (`RIGHTS` in its conversations.rs).
+#[gpui::test]
+fn conversation_controls_follow_the_rights(cx: &mut TestAppContext) {
+    use ConversationKind::{Channel, Direct, Group};
+    // The kind and the person's role there; may they change its settings, add, remove, delete.
+    let rows = [
+        (Direct, Role::Member, [true, false, false, true]),
+        (Group, Role::Member, [true, true, false, false]),
+        (Group, Role::Moderator, [true, true, false, false]),
+        (Group, Role::Admin, [true, true, true, true]),
+        (Group, Role::Owner, [true, true, true, true]),
+        (Channel, Role::Member, [false; 4]),
+        (Channel, Role::Moderator, [false; 4]),
+        (Channel, Role::Admin, [true; 4]),
+        (Channel, Role::Owner, [true; 4]),
+    ];
+    let general = Id([10; 16]);
+    for (kind, role, rights) in rows {
+        let state = at(OrgPage::Conversation(general), |a| {
+            // Someone not in it yet, who could be added.
+            let outsider = Member {
+                id: Id([4; 16]),
+                display_name: "Cara".into(),
+                ..Member::default()
+            };
+            a.members.insert(outsider.id, outsider);
+            for c in a.conversations.iter_mut().filter(|c| c.id == general) {
+                (c.kind, c.my_role, c.membership) = (kind, role, Membership::Joined);
+            }
+        });
+        let mut screen = open(cx, state, WIDE);
+        screen.click("Details");
+        let words = screen.words();
+        let offered = [
+            "Messages vanish after",
+            "Add",
+            "Remove",
+            "Delete conversation",
+        ]
+        .map(|control| words.iter().any(|word| word == control));
+        assert_eq!(offered, rights, "{kind:?} {role:?}");
+        screen.close();
+    }
+}
+
+#[gpui::test]
+fn linking_can_be_refused_and_says_why(cx: &mut TestAppContext) {
+    let failed = Link::Failed {
+        message: "That code has already been used.".into(),
+    };
+    let asked = |account| Link::Confirm {
+        account,
+        code: "c".into(),
+        device_name: "Phone".into(),
+    };
+    let devices = |link: &Link| AppState {
+        link: link.clone(),
+        ..at(OrgPage::Devices, |_| {})
+    };
+    let welcome = |link: &Link| AppState {
+        route: Route::Welcome,
+        link: link.clone(),
+        ..AppState::default()
+    };
+    let away = AccountId([2; 16]);
+    // What is on screen, the way out, and what must be said before taking it.
+    let rows = [
+        (devices(&failed), "Try again", "already been used"),
+        (welcome(&failed), "Try again", "already been used"),
+        (
+            devices(&asked(home())),
+            "Cancel",
+            "Let “Phone” into your account?",
+        ),
+    ];
+    for (state, way_out, says) in rows {
+        let mut screen = open(cx, state, WIDE);
+        assert!(screen.says(says), "{says}: {:#?}", screen.words());
+        screen.click(way_out);
+        assert_eq!(screen.taken(), [Action::CancelLink], "{says}");
+        screen.close();
+    }
+    // A code another org is being asked about can't be approved here.
+    let mut screen = open(cx, devices(&asked(away)), WIDE);
+    assert!(!screen.says("Approve"), "{:#?}", screen.words());
 }

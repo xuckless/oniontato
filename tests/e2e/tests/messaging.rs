@@ -1234,6 +1234,49 @@ async fn everyone_talks_at_once() {
 
 /// Closing the app while the server answers nothing: the account's worker is stuck on the first thing asked of it, and
 /// everything asked after that waits behind it.
+/// The server has the message, its answer got lost, and history brings the message before the answer comes again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_that_history_brings_first_is_still_one_message() {
+    let server = Server::start().await;
+    let owner = server.org("home").await;
+    let proxy = Proxy::start(&server).await;
+    let ann = Seat::new("ann", owner).await;
+    let ben = Seat::new("ben", proxy.through(&server.invite("home").await)).await;
+    ann.set(&[on(keys::SECURITY_READABLE_CHANNELS)]).await;
+    let chat = ann.makes("open", Some(true), &["ben"]).await;
+    ben.enters(chat).await;
+    proxy.filter(|frame| match frame.body {
+        Some(server_frame::Body::MessageAccepted(_)) => Verdict::Drop,
+        _ => Verdict::Pass,
+    });
+    ben.person.say(ben.account, chat, "once");
+    let sent = ann.reads(chat, "once").await;
+    ann.act(OrgAction::React {
+        conversation: chat,
+        message: sent.key,
+        emoji: "+".into(),
+    });
+    ben.act(OrgAction::Reconnect);
+    ben.sees("what history brought", |a| {
+        let messages = &a.timelines.get(&chat)?.messages;
+        messages.iter().any(|m| m.seq > 0).then_some(())
+    })
+    .await;
+    proxy.filter(|_| Verdict::Pass);
+    ben.act(OrgAction::Reconnect);
+    let shown = ben
+        .sees("it sent, with the reaction", |a| {
+            let messages = &a.timelines.get(&chat)?.messages;
+            let settled = messages
+                .iter()
+                .all(|m| m.seq > 0 && m.delivery != Delivery::Sending && !m.reactions.is_empty());
+            settled.then_some(messages.len())
+        })
+        .await;
+    assert_eq!(shown, 1);
+    assert_eq!(ben.timeline(chat), [Some("once".to_owned())]);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn what_was_accepted_survives_closing_the_app() {
     let server = Server::start().await;

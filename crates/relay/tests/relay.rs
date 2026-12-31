@@ -889,7 +889,7 @@ async fn udp_that_dies_is_left_for_tcp_once() {
     let world = World::start(Limits::default()).await;
     let path = Route::to(world.address).await;
     let options = Options {
-        heartbeat: Duration::from_millis(500),
+        heartbeat: Duration::from_secs(2),
         ..through(&world, &path)
     };
     let home = world.home_with(1, "potato", options).await;

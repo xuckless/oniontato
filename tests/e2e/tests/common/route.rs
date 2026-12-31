@@ -151,7 +151,11 @@ impl Route {
                                 id.extend_from_slice(&up[6..6 + usize::from(up[5])]);
                             }
                         }
-                        tokio::time::sleep(Duration::from_millis(late.load(Ordering::SeqCst))).await;
+                        // Even a sleep of nothing waits for the timer's next tick, too slow for a datagram.
+                        let held = late.load(Ordering::SeqCst);
+                        if held > 0 {
+                            tokio::time::sleep(Duration::from_millis(held)).await;
+                        }
                         if passes(&[Udp::Both, Udp::Up]) {
                             carried.fetch_add(read, Ordering::SeqCst);
                             let _ = back.send(&up[..read]).await;

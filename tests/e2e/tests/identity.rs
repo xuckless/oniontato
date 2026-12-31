@@ -9,7 +9,9 @@ use common::{PATIENCE, Person, Server, in_account};
 use oniontato_client_core::{
     AccountId, Action, AppState, Id,
     action::{OrgAction, Picture},
-    state::{Body, Connection, ConversationKind, Join, Link, Lock, Membership, Role, Transfer},
+    state::{
+        Body, Connection, ConversationKind, Join, Link, Lock, Membership, OrgPage, Role, Transfer,
+    },
 };
 use oniontato_policy::{Value, keys};
 use oniontato_protocol::{Attachment, InviteLink, prost::Message as _};
@@ -979,10 +981,7 @@ async fn a_session_only_account_leaves_no_trace() {
 
     // Closing the app signs the device out.
     let Person { client, dir, name } = ben;
-    ann.act(
-        a,
-        OrgAction::Open(oniontato_client_core::state::OrgPage::People),
-    );
+    ann.act(a, OrgAction::Open(OrgPage::People));
     drop(client);
     let devices = async || {
         let members = server
@@ -1007,4 +1006,273 @@ async fn a_session_only_account_leaves_no_trace() {
     .await
     .expect("the device is signed out");
     assert_eq!(kept(dir.path()), Vec::<PathBuf>::new());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_orgs_on_two_servers_share_nothing_but_the_app() {
+    let (first, second) = (Server::start().await, Server::start().await);
+    let (ann, cat) = (Person::new("annabell.q"), Person::new("catherine.q"));
+    let home_ann = ann.join(first.org("home").await).await;
+    let work_cat = cat.join(second.org("work").await).await;
+    let mut ben = Person::new("benedict.q");
+    let home = ben.join(first.invite("home").await).await;
+    let work = ben.join(second.invite("work").await).await;
+    let at_home = direct((&ann, home_ann), (&ben, home)).await;
+    let at_work = direct((&cat, work_cat), (&ben, work)).await;
+
+    // Each org has keys of its own, so they don't say that it is the same person.
+    let keys_of = |account: AccountId| {
+        let name: String = account.0.iter().map(|b| format!("{b:02x}")).collect();
+        let database = files(ben.dir.path())
+            .into_iter()
+            .find(|p| p.ends_with(format!("{name}.db")))
+            .expect("the account's database");
+        let held = secrets(&database);
+        let keys: Vec<Vec<u8>> = held
+            .into_iter()
+            .filter(|(kind, _)| kind.contains("key"))
+            .map(|(_, secret)| secret)
+            .collect();
+        assert!(!keys.is_empty());
+        keys
+    };
+    let theirs = keys_of(work);
+    assert!(keys_of(home).iter().all(|key| !theirs.contains(key)));
+
+    // What is said while the app is closed is there when it opens again.
+    let mut old = ben.client.changes();
+    drop(std::mem::replace(
+        &mut ben.client,
+        Person::client(tempfile::tempdir().unwrap().path()),
+    ));
+    tokio::time::timeout(PATIENCE, async {
+        while futures::StreamExt::next(&mut old).await.is_some() {}
+    })
+    .await
+    .expect("the app closes");
+    ann.say(home_ann, at_home, "while you were away");
+    cat.say(work_cat, at_work, "you too, at work");
+    ben.restart().await;
+    ben.reads(home, at_home, "while you were away").await;
+    ben.reads(work, at_work, "you too, at work").await;
+
+    // Signing out of one org leaves the other as it was, and nothing of the first behind.
+    ben.act(home, OrgAction::SignOut);
+    ben.until("signed out", |s| {
+        in_account(s, home).is_none().then_some(())
+    })
+    .await;
+    eventually("its database to go", || accounts(ben.dir.path()) == 1).await;
+    cat.say(work_cat, at_work, "still here");
+    ben.reads(work, at_work, "still here").await;
+}
+
+/// What the old device makes of this code.
+async fn reads_code(old: (&Person, AccountId), code: &str) -> Link {
+    old.0.client.send(Action::CancelLink);
+    old.0
+        .until("no link under way", |s| {
+            (s.link == Link::Idle).then_some(())
+        })
+        .await;
+    old.0.client.send(Action::ReadLinkCode {
+        account: old.1,
+        code: code.into(),
+    });
+    old.0
+        .until("an answer to the code", |s| {
+            matches!(s.link, Link::Confirm { .. } | Link::Failed { .. }).then(|| s.link.clone())
+        })
+        .await
+}
+
+/// Reads the code, says yes, and gives what came of it.
+async fn approves(old: (&Person, AccountId), code: &str) -> Link {
+    let asked = reads_code(old, code).await;
+    assert!(matches!(asked, Link::Confirm { .. }), "{asked:?}");
+    old.0.client.send(Action::ApproveLink);
+    old.0
+        .until("the outcome", |s| {
+            matches!(s.link, Link::Done | Link::Failed { .. }).then(|| s.link.clone())
+        })
+        .await
+}
+
+/// Starts linking on `new` and gives the code it shows.
+async fn shows_code(new: &Person, invite: String) -> String {
+    new.client.send(Action::CancelLink);
+    new.until("no link under way", |s| {
+        (s.link == Link::Idle).then_some(())
+    })
+    .await;
+    new.client.send(Action::StartLink {
+        invite,
+        session_only: false,
+    });
+    new.until("the link code", |s| match &s.link {
+        Link::Showing { code, .. } => Some(code.clone()),
+        _ => None,
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_link_code_works_once_and_a_revoked_device_hears_no_more() {
+    let server = Server::start().await;
+    let ann = Person::new("annabell.q");
+    let a = ann.join(server.org("home").await).await;
+    let ben = Person::new("benedict.q");
+    let b = ben.join(server.org("work").await).await;
+    let mallory = Person::new("catherine.q");
+    let m = mallory.join(server.invite("home").await).await;
+    let chat = direct((&ann, a), (&mallory, m)).await;
+    let phone = Person::new("annabell.q");
+
+    // A code for another org says nothing to this one.
+    let code = shows_code(&phone, server.invite("work").await).await;
+    let answer = reads_code((&ann, a), &code).await;
+    assert!(matches!(answer, Link::Failed { .. }), "{answer:?}");
+    // Its own org takes it.
+    let answer = reads_code((&ben, b), &code).await;
+    assert!(matches!(answer, Link::Confirm { .. }), "{answer:?}");
+
+    // One the new device gave up on stops working, once the server has seen it leave.
+    let code = shows_code(&phone, server.invite("home").await).await;
+    phone.client.send(Action::CancelLink);
+    tokio::time::timeout(PATIENCE, async {
+        while approves((&ann, a), &code).await == Link::Done {}
+    })
+    .await
+    .expect("a cancelled code stops working");
+
+    // One left too long stops working.
+    let code = shows_code(&phone, server.invite("home").await).await;
+    server.app.advance_clock(11 * 60_000);
+    let answer = approves((&ann, a), &code).await;
+    assert!(matches!(answer, Link::Failed { .. }), "{answer:?}");
+
+    // A code that was used is used up.
+    let code = shows_code(&phone, server.invite("home").await).await;
+    assert_eq!(approves((&ann, a), &code).await, Link::Done);
+    let p = connected(&phone, "linked", |c| *c == Connection::Online).await;
+    let answer = approves((&ann, a), &code).await;
+    assert!(matches!(answer, Link::Failed { .. }), "{answer:?}");
+
+    phone
+        .conversation(p, "the keys", |c| {
+            c.id == chat && c.membership == Membership::Joined
+        })
+        .await;
+    mallory.say(m, chat, "to both of your devices");
+    phone.reads(p, chat, "to both of your devices").await;
+
+    let devices = async |who: &Person, account| {
+        who.act(account, OrgAction::Open(OrgPage::Devices));
+        who.until("the devices", |s| {
+            let devices = &in_account(s, account)?.devices;
+            devices.iter().any(|d| d.current).then(|| devices.clone())
+        })
+        .await
+    };
+    let phones = devices(&phone, p).await;
+    let device = phones.into_iter().find(|d| d.current).unwrap().id;
+    let anns = devices(&ann, a).await;
+    assert!(anns.iter().any(|d| d.id == device && !d.current));
+    ann.act(a, OrgAction::RevokeDevice(device.clone()));
+    connected(&phone, "turned away", |c| {
+        matches!(c, Connection::Refused { .. })
+    })
+    .await;
+    ann.until("the device gone", |s| {
+        let devices = &in_account(s, a)?.devices;
+        (!devices.iter().any(|d| d.id == device)).then_some(())
+    })
+    .await;
+    mallory.say(m, chat, "only to the one left");
+    ann.reads(a, chat, "only to the one left").await;
+    let state = phone.client.state();
+    let heard = in_account(&state, p).unwrap().timelines.get(&chat).unwrap();
+    assert!(
+        heard.messages.iter().all(|message| {
+            !matches!(&message.body, Body::Text { text, .. } if text == "only to the one left")
+        }),
+        "the revoked device was told"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_an_admin_does_to_a_member_is_seen_by_everyone_online() {
+    let server = Server::start().await;
+    let ann = Person::new("annabell.q");
+    let a = ann.join(server.org("home").await).await;
+    let (ben, cat) = (Person::new("benedict.q"), Person::new("catherine.q"));
+    let b = ben.join(server.invite("home").await).await;
+    let c = cat.join(server.invite("home").await).await;
+    let ben_id = ann.member(a, "benedict.q").await;
+    cat.member(c, "benedict.q").await;
+
+    let seen = async |what: &str, is: &dyn Fn(Option<(Role, bool)>) -> bool| {
+        for (who, account) in [(&ann, a), (&cat, c)] {
+            who.until(what, |s| {
+                let members = &in_account(s, account)?.members;
+                let ben = members.get(&ben_id).map(|m| (m.role, m.suspended));
+                is(ben).then_some(())
+            })
+            .await;
+        }
+    };
+    ann.act(
+        a,
+        OrgAction::SetRole {
+            member: ben_id,
+            role: Role::Moderator,
+        },
+    );
+    seen("the new role", &|ben| ben == Some((Role::Moderator, false))).await;
+
+    for suspended in [true, false] {
+        ann.act(
+            a,
+            OrgAction::Suspend {
+                member: ben_id,
+                suspended,
+            },
+        );
+        seen("the suspension", &|ben| {
+            ben == Some((Role::Moderator, suspended))
+        })
+        .await;
+        if suspended {
+            connected(&ben, "turned away", |c| {
+                matches!(c, Connection::Refused { .. })
+            })
+            .await;
+        }
+    }
+    ben.act(b, OrgAction::Reconnect);
+    connected(&ben, "back", |c| *c == Connection::Online).await;
+
+    ann.act(a, OrgAction::Kick(ben_id));
+    seen("ben gone", &|ben| ben.is_none()).await;
+    connected(&ben, "turned away", |c| {
+        matches!(c, Connection::Refused { .. })
+    })
+    .await;
+
+    let dan = Person::new("danielle.q");
+    let d = dan.join(server.invite("home").await).await;
+    let dan_id = ann.member(a, "danielle.q").await;
+    cat.member(c, "danielle.q").await;
+    ann.act(a, OrgAction::Ban(dan_id));
+    for (who, account) in [(&ann, a), (&cat, c)] {
+        who.until("dan gone", |s| {
+            (!in_account(s, account)?.members.contains_key(&dan_id)).then_some(())
+        })
+        .await;
+    }
+    connected(&dan, "turned away", |c| {
+        matches!(c, Connection::Refused { .. })
+    })
+    .await;
+    assert!(in_account(&dan.client.state(), d).is_some());
 }

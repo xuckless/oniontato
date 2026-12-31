@@ -36,7 +36,7 @@ settings! {
         Kind::Text { max_chars: 4000 }, DefaultValue::Text("");
     JOINING_MODE = "joining.mode", Joining, Server, true,
         "Join mode",
-        "Invite only; anyone may ask and an admin decides; or anyone may join. An invite always works.",
+        "Invite only; anyone may ask and an admin decides; or anyone may join. An invite always works. Where anyone may join, a banned person can come back with a new account.",
         Kind::Choice(JOIN_MODES), DefaultValue::Text("invite");
     JOINING_WHO_MAY_INVITE = "joining.who_may_invite", Joining, Server, true,
         "Who may invite",

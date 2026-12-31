@@ -387,7 +387,7 @@ impl Dashboard {
                 let status = Box::new(seen.status.clone());
                 self.let_in(Step::Seen(status), cx);
             }
-            Link::Connecting { .. } | Link::Stopping { .. } => {}
+            Link::Connecting { .. } | Link::Crashed { .. } | Link::Stopping { .. } => {}
         }
     }
 

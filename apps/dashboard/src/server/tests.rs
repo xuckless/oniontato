@@ -16,7 +16,7 @@ use parallax::{
 use tempfile::TempDir;
 
 #[cfg(unix)]
-use super::{GRACE, start};
+use super::{Crashes, Ended, GRACE, start};
 use super::{Here, Host, Link, LinkEvent, Process, Seen, Then, program};
 use crate::{
     api::{Api, plain},
@@ -83,6 +83,7 @@ fn child() -> Host {
         .spawn()
         .expect("started");
     Host::Child {
+        crashes: Crashes::default(),
         process: Process::new(spawned),
         here: Here {
             program,
@@ -102,6 +103,7 @@ fn told(link: &Link) -> (&'static str, &str, Option<&str>) {
         Link::Off { problem } => ("off", "", problem.as_deref()),
         Link::Connecting { host, problem } => ("connecting", kept(host), problem.as_deref()),
         Link::Up { host, .. } => ("up", kept(host), None),
+        Link::Crashed { crashes, .. } => ("crashed", "child", Some(&crashes.last)),
         Link::Stopping { then, .. } => match then {
             Then::Nothing => ("stopping", "child", None),
             Then::StartAgain => ("restarting", "child", None),
@@ -143,7 +145,12 @@ fn every_event_has_its_next_state() {
     let begin: Event = || LinkEvent::Start(attached("b"));
     let reached: Event = || LinkEvent::Reached(seen());
     let missed: Event = || LinkEvent::Missed("no answer".into());
-    let exited: Event = || LinkEvent::Exited("it ended".into());
+    let exited: Event = || LinkEvent::Exited(crashed_with("it ended", true));
+    let refused: Event = || LinkEvent::Exited(crashed_with("it ended", false));
+    let crashed: From = || {
+        let host = child();
+        Link::Up { host, seen: seen() }.on(LinkEvent::Exited(crashed_with("boom", true)))
+    };
     let stop: Event = || LinkEvent::Stop(Then::Nothing);
     let restart: Event = || LinkEvent::Stop(Then::StartAgain);
     let gone: Event = || LinkEvent::Gone;
@@ -190,6 +197,21 @@ fn every_event_has_its_next_state() {
         (stopping, gone, stopped),
         (restarting, stop, asked),
         (restarting, gone, stopped),
+        (up_child, exited, ("crashed", "child", Some("it ended"))),
+        (
+            connecting_child,
+            exited,
+            ("crashed", "child", Some("it ended")),
+        ),
+        // Starting it again as it is would end the same way.
+        (up_child, refused, ended),
+        (crashed, begin, started),
+        (crashed, reached, ("crashed", "child", Some("boom"))),
+        (crashed, missed, ("crashed", "child", Some("boom"))),
+        (crashed, gone, ("crashed", "child", Some("boom"))),
+        (crashed, stop, ("off", "", Some("boom"))),
+        (crashed, restart, ("off", "", Some("boom"))),
+        (crashed, refused, ended),
     ];
     for (row, (from, event, next)) in rows.into_iter().enumerate() {
         assert_eq!(told(&from().on(event())), next, "row {row}");
@@ -247,6 +269,14 @@ fn pid(data: &Path) -> String {
         .filter(|pid| pid.ends_with('\n'))
         .map(|pid| pid.trim().to_owned())
         .unwrap_or_default()
+}
+
+fn crashed_with(problem: &str, again: bool) -> Ended {
+    Ended {
+        problem: problem.into(),
+        again,
+        at: Instant::now(),
+    }
 }
 
 #[cfg(unix)]
@@ -419,6 +449,52 @@ fn a_server_that_ends_by_itself_is_told_with_the_end_of_its_log(cx: &mut TestApp
             if problem.contains("the port is taken"))
     };
     wait(cx, &dashboard, "the end is told", ended);
+}
+
+/// A server that crashes comes back, says why, and stays off once it has crashed too often; one that says it can't
+/// start is not tried again.
+#[cfg(unix)]
+#[gpui::test]
+fn a_crashed_server_is_started_again_until_that_is_no_use(cx: &mut TestAppContext) {
+    // What the server does when started: `$runs` is how often that was. Then how often it is started, and what is said.
+    let rows: [(&str, usize, &str); 3] = [
+        ("echo boom; exit 3", 5, "crashed 5 times"),
+        ("echo a bad setting; exit 78", 1, "a bad setting"),
+        (
+            "[ $runs -gt 2 ] && while :; do sleep 0.05; done; echo boom $runs; exit 3",
+            3,
+            "boom 2",
+        ),
+    ];
+    for (then, starts, said) in rows {
+        let folder = TempDir::new().expect("a folder");
+        let body = format!(
+            "[ \"$1\" = serve ] || exit 1\necho run >> \"$3/runs\"\nruns=$(wc -l < \"$3/runs\")\n{then}"
+        );
+        let here = scripted(folder.path(), &body);
+        let data = here.data.clone();
+        let dashboard = cx.new(|cx| Dashboard::new(Ok(here), stand_in(), cx));
+        dashboard.update(cx, |dashboard, cx| {
+            dashboard.first_pause = Duration::from_millis(1);
+            dashboard.run_here(cx);
+        });
+        let runs = || std::fs::read_to_string(data.join("runs")).unwrap_or_default();
+        wait(cx, &dashboard, said, |dashboard| {
+            let kept = match &dashboard.link {
+                Link::Off { problem } => problem.clone(),
+                Link::Connecting {
+                    host: Host::Child { crashes, .. },
+                    ..
+                } if runs().lines().count() == starts => Some(crashes.last.clone()),
+                _ => None,
+            };
+            kept.is_some_and(|kept| kept.contains(said))
+        });
+        assert_eq!(runs().lines().count(), starts, "{then}");
+        // The log of the run before is kept.
+        assert_eq!(data.join("server.log.1").exists(), starts > 1, "{then}");
+        dashboard.update(cx, |dashboard, _| dashboard.quit());
+    }
 }
 
 /// A dashboard that dies can't stop anything: the server notices that the pipe to it has closed.

@@ -42,7 +42,11 @@ impl Db {
 
     fn prepare(mut conn: Connection) -> Result<Self, Error> {
         conn.pragma_update(None, "foreign_keys", true)?;
-        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        // What was answered must be on the disk when the power goes: FULL syncs the log at every commit, and on
+        // macOS only a full sync gets it past the drive's own cache.
+        conn.pragma_update(None, "synchronous", "FULL")?;
+        conn.pragma_update(None, "fullfsync", true)?;
+        conn.pragma_update(None, "checkpoint_fullfsync", true)?;
         conn.pragma_update(None, "secure_delete", true)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
@@ -93,5 +97,21 @@ impl Db {
         })
         .await
         .map_err(Error::internal)?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_commit_is_on_the_disk_before_it_counts() {
+        let dir = tempfile::tempdir().expect("a folder");
+        let db = Db::open(&dir.path().join("a.db")).expect("opened");
+        for (pragma, value) in [("synchronous", 2), ("fullfsync", 1)] {
+            let sql = format!("PRAGMA {pragma}");
+            let set = db.read(move |c| Ok(c.query_row(&sql, [], |r| r.get::<_, i64>(0))?));
+            assert_eq!(set.await.expect("read"), value, "{pragma}");
+        }
     }
 }

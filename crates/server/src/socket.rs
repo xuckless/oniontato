@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade, close_code};
 use axum::extract::{ConnectInfo, Extension, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -16,7 +16,7 @@ use oniontato_protocol::{self as protocol, MAX_FRAME, WS_PATH, client_frame, ser
 use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep_until};
 
-use crate::app::{App, Outbound, QUEUE};
+use crate::app::{App, Outbound, QUEUE, asked_to_stop};
 use crate::session::{self, Entry, Greeting, Session, SignedIn};
 use crate::tls::CertHash;
 use crate::{
@@ -99,9 +99,21 @@ async fn serve(
 ) {
     let mut conn = Conn::New(certificate);
     let mut deadline = Instant::now() + conn.patience();
+    // Held until the socket is done with: the server waits for that before it ends.
+    let mut stopping = app.stopping.subscribe();
     loop {
         let frame = tokio::select! {
             () = sleep_until(deadline) => break,
+            // Between two frames, so whatever was being done is done and answered.
+            () = asked_to_stop(&mut stopping) => {
+                let restarting = CloseFrame {
+                    code: close_code::RESTART,
+                    reason: "restarting".into(),
+                };
+                // The socket may be gone already.
+                let _ = socket.send(Message::Close(Some(restarting))).await;
+                break;
+            }
             pushed = conn.pushed() => match (pushed, &conn) {
                 // The offer or the decision, which is all a waiting device is sent: it may sign in from here on, so
                 // that its answer can't overtake the change.

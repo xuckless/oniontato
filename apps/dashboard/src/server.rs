@@ -8,12 +8,47 @@ use std::{
     time::{Duration, Instant},
 };
 
-use oniontato_admin_api::{OrgSummary, Orgs, ServerConfig, Status};
+use oniontato_admin_api::{EXIT_WONT_START, OrgSummary, Orgs, ServerConfig, Status};
 
 use crate::api::{Answer, Api};
 
 /// How long a server asked to stop is given before it is killed.
 const GRACE: Duration = Duration::from_secs(5);
+
+/// So many crashes within [`CRASHES_WITHIN`] and the server stays off.
+const MOST_CRASHES: usize = 5;
+const CRASHES_WITHIN: Duration = Duration::from_secs(600);
+
+/// The times a child ended without being asked, of late, and why the last time.
+#[derive(Clone, Debug, Default)]
+pub struct Crashes {
+    at: Vec<Instant>,
+    pub last: String,
+}
+
+impl Crashes {
+    fn add(mut self, ended: Ended) -> Self {
+        self.at
+            .retain(|at| ended.at.duration_since(*at) < CRASHES_WITHIN);
+        self.at.push(ended.at);
+        self.last = ended.problem;
+        self
+    }
+
+    /// How many times `first` to wait before the next start: twice as long after each crash.
+    pub fn pause(&self, first: Duration) -> Duration {
+        first * (1 << (self.at.len().clamp(1, MOST_CRASHES) - 1))
+    }
+}
+
+/// How a child ended that was not asked to.
+#[derive(Clone, Debug)]
+pub struct Ended {
+    pub problem: String,
+    /// Whether starting it again as it is could go better: not when it couldn't start at all.
+    pub again: bool,
+    pub at: Instant,
+}
 
 /// The child process. Dropping it stops the server and waits until it has stopped.
 pub struct Process {
@@ -101,8 +136,15 @@ pub fn program(dashboard: Option<&Path>) -> PathBuf {
 }
 
 pub enum Host {
-    Child { process: Process, here: Here },
-    Attached { url: String, token: String },
+    Child {
+        process: Process,
+        here: Here,
+        crashes: Crashes,
+    },
+    Attached {
+        url: String,
+        token: String,
+    },
 }
 
 /// What a probe brings back.
@@ -126,6 +168,11 @@ pub enum Link {
         host: Host,
         seen: Seen,
     },
+    /// The child ended by itself and is started again after a pause.
+    Crashed {
+        here: Here,
+        crashes: Crashes,
+    },
     /// A child has been asked to stop and may take a moment.
     Stopping {
         process: Process,
@@ -144,7 +191,7 @@ pub enum LinkEvent {
     Start(Host),
     Reached(Seen),
     Missed(String),
-    Exited(String),
+    Exited(Ended),
     /// The person stops it, to leave it stopped or to start it again.
     Stop(Then),
     /// The stopping child has nothing left to wait for.
@@ -158,11 +205,21 @@ impl Default for Link {
 }
 
 impl Link {
-    /// Every transition. A child is asked to stop on the way to `Stopping`; its host is dropped on the way to `Off`,
+    /// Every transition. A child that crashes too often stays off. A child is asked to stop on the way to `Stopping`; its host is dropped on the way to `Off`,
     /// which waits for it unless it has gone already.
     pub fn on(self, event: LinkEvent) -> Self {
         use LinkEvent::*;
         match (self, event) {
+            // Its crashes are not forgotten by being started again.
+            (Self::Crashed { crashes: had, .. }, Start(mut host)) => {
+                if let Host::Child { crashes, .. } = &mut host {
+                    *crashes = had;
+                }
+                Self::Connecting {
+                    host,
+                    problem: None,
+                }
+            }
             (_, Start(host)) => Self::Connecting {
                 host,
                 problem: None,
@@ -185,11 +242,34 @@ impl Link {
                     problem: Some(problem),
                 }
             }
-            (Self::Connecting { .. } | Self::Up { .. }, Exited(problem)) => Self::Off {
-                problem: Some(problem),
+            (Self::Connecting { host, .. } | Self::Up { host, .. }, Exited(ended)) => match host {
+                Host::Child { here, crashes, .. } if ended.again => {
+                    let crashes = crashes.add(ended);
+                    if crashes.at.len() < MOST_CRASHES {
+                        return Self::Crashed { here, crashes };
+                    }
+                    let problem = format!(
+                        "The server crashed {MOST_CRASHES} times in 10 minutes, so it stays off.\n{}",
+                        crashes.last
+                    );
+                    Self::Off {
+                        problem: Some(problem),
+                    }
+                }
+                _ => Self::Off {
+                    problem: Some(ended.problem),
+                },
+            },
+            (Self::Crashed { crashes, .. }, Stop(_)) => Self::Off {
+                problem: Some(crashes.last),
+            },
+            // It couldn't be started at all.
+            (Self::Crashed { .. }, Exited(ended)) => Self::Off {
+                problem: Some(ended.problem),
             },
             (link @ Self::Off { .. }, Reached(_) | Missed(_) | Exited(_) | Stop(_) | Gone)
             | (link @ Self::Stopping { .. }, Reached(_) | Missed(_) | Exited(_))
+            | (link @ Self::Crashed { .. }, Reached(_) | Missed(_) | Gone)
             | (link @ (Self::Connecting { .. } | Self::Up { .. }), Gone) => link,
         }
     }
@@ -203,18 +283,22 @@ impl Link {
     }
 
     /// Says whether a child has ended by itself, with the end of its log.
-    pub fn exited(&mut self) -> Option<String> {
+    pub fn exited(&mut self) -> Option<Ended> {
         let (Self::Connecting { host, .. } | Self::Up { host, .. }) = self else {
             return None;
         };
-        let Host::Child { process, here } = host else {
+        let Host::Child { process, here, .. } = host else {
             return None;
         };
         let status = process.child.try_wait().ok().flatten()?;
         let log = std::fs::read_to_string(here.data.join(LOG)).unwrap_or_default();
         let lines: Vec<&str> = log.lines().collect();
         let tail = lines[lines.len().saturating_sub(5)..].join("\n");
-        Some(format!("The server stopped ({status}).\n{tail}"))
+        Some(Ended {
+            problem: format!("The server stopped ({status}).\n{tail}"),
+            again: status.code() != Some(EXIT_WONT_START),
+            at: Instant::now(),
+        })
     }
 
     /// The next look at the server, to run off the main thread. None when there is nothing to look at.
@@ -225,7 +309,7 @@ impl Link {
             Typed(String, String),
         }
         let from = match self {
-            Self::Off { .. } | Self::Stopping { .. } => return None,
+            Self::Off { .. } | Self::Crashed { .. } | Self::Stopping { .. } => return None,
             Self::Up { seen, .. } => Source::Known(seen.api.clone()),
             Self::Connecting {
                 host: Host::Child { here, .. },
@@ -267,10 +351,14 @@ impl Link {
 }
 
 const LOG: &str = "server.log";
+/// The log of the run before this one.
+const LOG_BEFORE: &str = "server.log.1";
 
 pub fn start(here: Here) -> Answer<Host> {
     let spawn = || -> std::io::Result<Child> {
         std::fs::create_dir_all(&here.data)?;
+        // None on the first start.
+        let _ = std::fs::rename(here.data.join(LOG), here.data.join(LOG_BEFORE));
         let log = File::create(here.data.join(LOG))?;
         here.command("serve")
             .arg("--until-stdin-closes")
@@ -283,6 +371,7 @@ pub fn start(here: Here) -> Answer<Host> {
     Ok(Host::Child {
         process: Process::new(child),
         here,
+        crashes: Crashes::default(),
     })
 }
 

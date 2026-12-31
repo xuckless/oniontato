@@ -1,8 +1,11 @@
 //! `oniontato-server`: serve, show the admin token or the backup key, make a backup or restore one.
 
 use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::{Parser, Subcommand};
+use oniontato_admin_api::EXIT_WONT_START;
 use oniontato_server::config::Config;
 use oniontato_server::{App, Error, admin, backup, calls, jobs, reach, turn};
 
@@ -74,8 +77,49 @@ async fn stopped() -> Result<(), Error> {
     Ok(())
 }
 
+/// How long a stop may take. The dashboard kills a server after five seconds.
+const DEADLINE: Duration = Duration::from_secs(4);
+
+/// Serves until `asked` to stop, then ends what is under way: no new connections, answers and writes finished, sockets
+/// told "restarting", the tunnel's program stopped and the database checkpointed.
+async fn serve_until(
+    app: std::sync::Arc<App>,
+    asked: impl Future<Output = Result<(), Error>>,
+) -> Result<(), Error> {
+    let serving = reach::serve(app.clone(), oniontato_server::router(app.clone()));
+    tokio::pin!(serving);
+    tokio::select! {
+        // It ends by itself only when it can't serve.
+        served = &mut serving => return served,
+        asked = asked => asked?,
+    }
+    app.stopping.send_replace(true);
+    let finished = async {
+        serving.await?;
+        app.db.checkpoint().await
+    };
+    match tokio::time::timeout(DEADLINE, finished).await {
+        Ok(finished) => finished,
+        Err(_) => {
+            log::warn!("stopped before everything under way was finished");
+            Ok(())
+        }
+    }
+}
+
 #[tokio::main]
-async fn main() -> Result<(), Error> {
+async fn main() -> ExitCode {
+    match run().await {
+        Ok(()) => ExitCode::SUCCESS,
+        // Every error that gets here came before or instead of serving.
+        Err(error) => {
+            eprintln!("The server can't run: {error}");
+            ExitCode::from(EXIT_WONT_START as u8)
+        }
+    }
+}
+
+async fn run() -> Result<(), Error> {
     let cli = Cli::parse();
     std::fs::create_dir_all(&cli.data_dir)?;
     // Before anything is written into the folder: it has to be empty.
@@ -121,20 +165,23 @@ async fn main() -> Result<(), Error> {
                 .await
                 .inspect_err(|error| log::error!("calls can't be relayed: {error}"))
                 .ok();
+            jobs::clean_up(&app)?;
             tokio::spawn(jobs::run(app.clone()));
             tokio::spawn(calls::run(app.clone()));
             let closed = until_stdin_closes.then(stdin_closed);
-            let abandoned = async {
-                match closed {
-                    Some(closed) => drop(closed.await),
-                    None => std::future::pending().await,
+            let asked = async {
+                let abandoned = async {
+                    match closed {
+                        Some(closed) => drop(closed.await),
+                        None => std::future::pending().await,
+                    }
+                };
+                tokio::select! {
+                    () = abandoned => Ok(()),
+                    stop = stopped() => stop,
                 }
             };
-            tokio::select! {
-                () = abandoned => {}
-                served = reach::serve(app.clone(), oniontato_server::router(app)) => served?,
-                stop = stopped() => stop?,
-            }
+            serve_until(app, asked).await?;
         }
     }
     Ok(())

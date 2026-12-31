@@ -326,6 +326,12 @@ async fn one_choice_gives_an_invite_that_a_real_client_joins_by_and_stop_closes_
     tunnel(server, Tunnel::Cloudflare).await;
     online(server).await;
     assert_eq!(scene.releases.asked(), 1);
+
+    // A server that is stopping ends the program too.
+    let running = scene.stand_in.ran().pop().unwrap();
+    assert!(alive(&running));
+    server.app.stopping.send_replace(true);
+    gone(&running).await;
 }
 
 #[tokio::test]

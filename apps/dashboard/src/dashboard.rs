@@ -1,6 +1,10 @@
 //! The dashboard's state: the link to the server, the page shown, what was loaded for it and what is typed.
 
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use oniontato_admin_api::{
     ApiError, AuditLog, AuditRow, BackupRow, Backups, ChannelRow, Channels, CreatedInvite,
@@ -17,7 +21,7 @@ use crate::{
     api::{Answer, Api, plain},
     computer::Computer,
     letin::{Invites as LetIn, Setup, Step},
-    server::{self, Here, Host, Link, LinkEvent, Then},
+    server::{self, Ended, Here, Host, Link, LinkEvent, Then},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -182,6 +186,8 @@ pub struct Dashboard {
     pub changes: Policy,
     /// "Let people in", while it is under way.
     pub letin: Setup,
+    /// The pause before a crashed server is started again the first time.
+    pub first_pause: Duration,
     heartbeat: Task<()>,
     loader: Task<()>,
 }
@@ -222,6 +228,7 @@ impl Dashboard {
             form: None,
             changes: Policy::default(),
             letin: Setup::default(),
+            first_pause: Duration::from_secs(1),
             heartbeat: Task::ready(()),
             loader: Task::ready(()),
         };
@@ -289,6 +296,7 @@ impl Dashboard {
     pub fn send(&mut self, event: LinkEvent, cx: &mut Context<Self>) {
         let was_up = matches!(self.link, Link::Up { .. });
         let was_stopping = matches!(self.link, Link::Stopping { .. });
+        let had_crashed = matches!(self.link, Link::Crashed { .. });
         let start_again = matches!(
             (&self.link, &event),
             (
@@ -309,6 +317,9 @@ impl Dashboard {
         }
         if !was_stopping && matches!(self.link, Link::Stopping { .. }) {
             self.watch_stop(cx);
+        }
+        if !had_crashed && matches!(self.link, Link::Crashed { .. }) {
+            self.start_after_a_pause(cx);
         }
         // Only now is its port free for the next one.
         if start_again {
@@ -361,6 +372,34 @@ impl Dashboard {
     pub fn problem(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
         self.notice = Some(plain(message));
         cx.notify();
+    }
+
+    /// A crashed server is started again, in place of the heartbeat.
+    fn start_after_a_pause(&mut self, cx: &mut Context<Self>) {
+        let Link::Crashed { crashes, .. } = &self.link else {
+            return;
+        };
+        let pause = crashes.pause(self.first_pause);
+        self.heartbeat = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(pause).await;
+            // Fails only when the dashboard is gone.
+            let _ = this.update(cx, |this, cx| {
+                let Link::Crashed { here, .. } = &this.link else {
+                    return;
+                };
+                match server::start(here.clone()) {
+                    Ok(host) => this.connect(host, cx),
+                    Err(problem) => this.send(
+                        LinkEvent::Exited(Ended {
+                            problem,
+                            again: false,
+                            at: Instant::now(),
+                        }),
+                        cx,
+                    ),
+                }
+            });
+        });
     }
 
     /// Looks for the end of a stopping child, in place of the heartbeat: the window goes on working meanwhile.

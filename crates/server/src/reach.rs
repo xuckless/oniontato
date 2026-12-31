@@ -30,7 +30,7 @@ use tokio::time::{sleep, timeout};
 use tokio_rustls::TlsAcceptor;
 
 use crate::Error;
-use crate::app::{App, hex};
+use crate::app::{App, asked_to_stop, hex};
 use crate::bandwidth::{Pace, Paced};
 use crate::config::Config;
 use crate::helper::{self, Programs};
@@ -597,8 +597,14 @@ async fn listen(
     to: Sender,
 ) {
     let plain_for_all = app.cfg.certificate.is_none() && app.cfg.plain_http_for_others;
+    let mut stopping = app.stopping.subscribe();
     while let Ok(permit) = Arc::clone(&slots).acquire_owned().await {
-        let (tcp, address) = match listener.accept().await {
+        let accepted = tokio::select! {
+            accepted = listener.accept() => accepted,
+            // Nothing new from here on: the port closes.
+            () = asked_to_stop(&mut stopping) => return,
+        };
+        let (tcp, address) = match accepted {
             Ok(accepted) => accepted,
             Err(error) => {
                 log::warn!("accept: {error}");
@@ -701,6 +707,9 @@ async fn relayed(app: &Arc<App>, client: &Client, name: &str, slots: &Arc<Semaph
             }
             accepted = client.accept() => {
                 let Ok((stream, address)) = accepted else { return };
+                if *app.stopping.borrow() {
+                    continue;
+                }
                 let (Some(tls), Ok(permit)) = (tls.clone(), Arc::clone(slots).try_acquire_owned()) else { continue };
                 hand_over(permit, to.clone(), visitor_address(address), true, async move {
                     let (stream, certificate) = tls::accept(&tls, stream).await?;
@@ -748,7 +757,8 @@ pub async fn serve(app: Arc<App>, router: Router<()>) -> Result<(), Error> {
     serve_with(app, router, Options::default()).await
 }
 
-/// [`serve`], with the tunnel's options chosen by code: tests trust their own relay this way.
+/// [`serve`], with the tunnel's options chosen by code: tests trust their own relay this way. Returns once
+/// [`App::stopping`] was set and every request under way was answered and every socket closed.
 pub async fn serve_with(app: Arc<App>, router: Router<()>, options: Options) -> Result<(), Error> {
     let listener = TcpListener::bind(&app.cfg.listen).await?;
     let local = listener.local_addr()?;
@@ -777,6 +787,7 @@ pub async fn serve_with(app: Arc<App>, router: Router<()>, options: Options) -> 
         relayed: false,
     };
     let router = router.layer(middleware::from_fn_with_state(Arc::clone(&app), arrived));
+    let mut stopping = app.stopping.subscribe();
     axum::serve(
         Incoming {
             accepted,
@@ -786,7 +797,10 @@ pub async fn serve_with(app: Arc<App>, router: Router<()>, options: Options) -> 
         },
         router.into_make_service_with_connect_info::<Peer>(),
     )
+    .with_graceful_shutdown(async move { asked_to_stop(&mut stopping).await })
     .await?;
+    // The tunnel to a relay carries sockets until they are closed, so it ends with them.
+    app.stopping.closed().await;
     Ok(())
 }
 

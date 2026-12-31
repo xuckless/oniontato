@@ -11,7 +11,7 @@ use ed25519_dalek::{Signer, SigningKey};
 use oniontato_policy::Policy;
 use oniontato_protocol::{self as protocol, server_frame};
 use rusqlite::OptionalExtension;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::approvals::Lobby;
 use crate::bandwidth::{Pace, Pacer};
@@ -45,6 +45,8 @@ pub struct App {
     pub(crate) tickets: Tickets,
     pub(crate) policies: Arc<RwLock<HashMap<[u8; 16], Arc<Policy>>>>,
     clock_offset_ms: AtomicI64,
+    /// Set once, when the server is asked to stop. Whoever holds a receiver has something to end first.
+    pub stopping: watch::Sender<bool>,
 }
 
 impl App {
@@ -83,6 +85,7 @@ impl App {
             tickets: Tickets::default(),
             policies: Arc::default(),
             clock_offset_ms: AtomicI64::new(0),
+            stopping: watch::Sender::new(false),
         }))
     }
 
@@ -99,6 +102,12 @@ impl App {
     pub fn rate(&self, name: &'static str, key: &[u8], rate: Rate) -> Result<(), Error> {
         self.limits.check(name, key, rate, self.now())
     }
+}
+
+/// Completes once the server is stopping.
+pub(crate) async fn asked_to_stop(stopping: &mut watch::Receiver<bool>) {
+    // The server is gone only after that.
+    let _ = stopping.wait_for(|stopping| *stopping).await;
 }
 
 pub fn system_ms() -> i64 {

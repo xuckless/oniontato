@@ -293,7 +293,16 @@ impl Dashboard {
         ];
         let local = matches!(host, Host::Child { .. });
         let none = seen.orgs.is_empty();
-        let mut body = self.way_in(cx);
+        let mut body = Vec::new();
+        if let Host::Child { crashes, .. } = host
+            && !crashes.last.is_empty()
+        {
+            body.push(text(format!(
+                "The server stopped unexpectedly and was started again. Last time: {}",
+                crashes.last
+            )));
+        }
+        body.extend(self.way_in(cx));
         body.extend(
             facts
                 .into_iter()
@@ -836,6 +845,17 @@ impl Render for Dashboard {
                     this.send(LinkEvent::Stop(Then::Nothing), cx)
                 }));
                 ("Connecting", body)
+            }
+            Link::Crashed { crashes, .. } => {
+                let body = vec![
+                    Spinner::new("crashed").into_any_element(),
+                    text("The server stopped unexpectedly. Starting it again…"),
+                    muted(crashes.last.clone()),
+                    button("stay-off", "Leave it off", cx, |this, cx| {
+                        this.send(LinkEvent::Stop(Then::Nothing), cx)
+                    }),
+                ];
+                ("Restarting", body)
             }
             Link::Stopping { then, .. } => {
                 let words = match then {

@@ -20,7 +20,7 @@ use tokio::process::Command;
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::time::{Instant, sleep, sleep_until, timeout};
 
-use crate::app::{App, hex};
+use crate::app::{App, asked_to_stop, hex};
 use crate::config::Config;
 use crate::{Error, reach};
 
@@ -682,12 +682,14 @@ pub(crate) async fn run(app: Arc<App>, listening: SocketAddr) {
     }
     end_leftover(&folder).await;
     let mut choice = app.tunnels.choice.subscribe();
+    let mut stopping = app.stopping.subscribe();
     loop {
         let chosen = *choice.borrow_and_update();
         reach::tunnel_chosen(&app, chosen);
         tokio::select! {
             () = kept(&app, chosen, listening, &folder) => {}
             changed = choice.changed() => if changed.is_err() { return },
+            () = asked_to_stop(&mut stopping) => return,
         }
     }
 }

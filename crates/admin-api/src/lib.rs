@@ -5,6 +5,9 @@ pub use oniontato_protocol::{Ack, ModerationAction, Role, Setting, prost};
 include!(concat!(env!("OUT_DIR"), "/oniontato.admin.v1.rs"));
 
 pub const PATH: &str = "/admin/api";
+/// The server's exit code when it could not start: a setting, a port taken, a folder it can't use. Starting it again
+/// as it is would end the same way, so it isn't a crash to repeat.
+pub const EXIT_WONT_START: i32 = 78;
 pub const CONTENT_TYPE: &str = "application/x-protobuf";
 
 /// An enum setting as `server.json` writes it: the value's name without the enum's prefix, in lower case.

@@ -227,22 +227,8 @@ impl Server {
         path: &str,
         body: impl Proto,
     ) -> Result<T, (u16, ApiError)> {
-        let token = admin::token(self.dir.path()).unwrap();
-        let answer = self
-            .http
-            .request(method, self.url(path))
-            .bearer_auth(token)
-            .header(reqwest::header::CONTENT_TYPE, CONTENT_TYPE)
-            .body(body.encode_to_vec())
-            .send()
-            .await
-            .unwrap();
-        let status = answer.status();
-        let bytes = answer.bytes().await.unwrap();
-        match status.is_success() {
-            true => Ok(T::decode(bytes).unwrap()),
-            false => Err((status.as_u16(), ApiError::decode(bytes).unwrap())),
-        }
+        let listen = &self.app.cfg.listen;
+        admin_at(&self.http, listen, self.dir.path(), method, path, body).await
     }
 
     /// Makes an org and returns its owner's invite.
@@ -265,7 +251,32 @@ impl Server {
     }
 }
 
-fn free_port() -> u16 {
+/// One admin request to the server listening at `listen` over the data folder `dir`.
+pub async fn admin_at<T: Proto + Default>(
+    http: &reqwest::Client,
+    listen: &str,
+    dir: &Path,
+    method: reqwest::Method,
+    path: &str,
+    body: impl Proto,
+) -> Result<T, (u16, ApiError)> {
+    let answer = http
+        .request(method, format!("http://{listen}/admin/api/{path}"))
+        .bearer_auth(admin::token(dir).unwrap())
+        .header(reqwest::header::CONTENT_TYPE, CONTENT_TYPE)
+        .body(body.encode_to_vec())
+        .send()
+        .await
+        .unwrap();
+    let status = answer.status();
+    let bytes = answer.bytes().await.unwrap();
+    match status.is_success() {
+        true => Ok(T::decode(bytes).unwrap()),
+        false => Err((status.as_u16(), ApiError::decode(bytes).unwrap())),
+    }
+}
+
+pub fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()

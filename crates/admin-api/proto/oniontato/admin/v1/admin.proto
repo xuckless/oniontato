@@ -150,6 +150,7 @@ message Invites { repeated InviteRow invites = 1; }
 message CreatedInvite {
   InviteRow invite = 1;
   string link = 2;  // oniontato://join/…; shown once
+  optional string warning = 3;  // why the link may be of no use to others, in plain words. Show it beside the link
 }
 
 message ChannelRow {

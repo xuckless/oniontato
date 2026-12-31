@@ -4,6 +4,7 @@
 //! connection to [`Client::accept`]. The bytes are exactly what the visitor sent: the home server does its own TLS, so
 //! the relay never holds a key that could read them. A lost connection is dialled again by itself.
 
+pub mod certs;
 pub mod mux;
 pub mod wire;
 
@@ -80,11 +81,17 @@ impl Default for Options {
 pub enum Status {
     Connecting,
     /// Visitors reach this server at `https://<host>`.
+    /// The relay's port is the visitors' port too.
     Online {
         host: String,
+        port: u16,
     },
-    /// With the cause, in plain words. The client keeps trying.
+    /// The connection failed, with the cause in plain words. The name stays this server's; the client keeps trying.
     Problem {
+        message: String,
+    },
+    /// The relay will not give this server the name. The client asks again, rarely.
+    Refused {
         message: String,
     },
 }
@@ -97,7 +104,7 @@ pub enum Error {
     Io(#[from] io::Error),
     #[error("secure connection to the relay failed: {0}")]
     Tls(#[from] rustls::Error),
-    #[error("{0}")]
+    #[error("{}", wire::explain(*.0))]
     Refused(Refusal),
     #[error("the relay stopped answering")]
     Lost,
@@ -224,8 +231,10 @@ async fn run(
     status: watch::Sender<Status>,
 ) {
     let problem = |error: &Error| {
-        status.send_replace(Status::Problem {
-            message: error.to_string(),
+        let message = error.to_string();
+        status.send_replace(match error {
+            Error::Refused(_) => Status::Refused { message },
+            _ => Status::Problem { message },
         });
     };
     let prepared = parse_relay(&config.relay).and_then(|relay| {
@@ -308,7 +317,10 @@ async fn connected(
     let mut control = opener.open().await.map_err(|_| Error::Lost)?;
     control.write_all(&[wire::PING]).await?;
     let (mut control_read, mut control_write) = tokio::io::split(control);
-    status.send_replace(Status::Online { host });
+    status.send_replace(Status::Online {
+        host,
+        port: relay.port,
+    });
 
     let mut ping = tokio::time::interval_at(Instant::now() + options.heartbeat, options.heartbeat);
     let mut deadline = Instant::now() + dead;
@@ -362,12 +374,18 @@ async fn register(
             .export_keying_material([0u8; 32], wire::EXPORTER_LABEL, None)?;
     wire::write_message(
         &mut stream,
-        &wire::Register::new(&config.server_key, &config.name, &exported),
+        &wire::register(&config.server_key, &config.name, &exported),
     )
     .await?;
-    match wire::read_message(&mut stream).await? {
-        wire::Answer::Accepted { host } => Ok((stream, host)),
-        wire::Answer::Refused { reason } => Err(Error::Refused(reason)),
+    match wire::read_message::<wire::TunnelAnswer>(&mut stream)
+        .await?
+        .result
+    {
+        Some(wire::Answered::Host(host)) => Ok((stream, host)),
+        Some(wire::Answered::Refusal(reason)) => Err(Error::Refused(
+            Refusal::try_from(reason).unwrap_or(Refusal::Unspecified),
+        )),
+        None => Err(Error::Lost),
     }
 }
 

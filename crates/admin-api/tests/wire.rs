@@ -24,7 +24,7 @@ MemberChange set_role=1 moderate=2
 NewInvite ttl_hours=1 uses=2 role=3
 InviteRow id=1 created_by=2 created_at=3 expires_at=4 uses_left=5 role=6
 Invites invites=1
-CreatedInvite invite=1 link=2
+CreatedInvite invite=1 link=2 warning=3
 ChannelRow id=1 name=2 topic=3 private=4 announcement=5 server_readable=6 members=7
 Channels channels=1
 NewChannel name=1 topic=2 private=3 announcement=4 server_readable=5

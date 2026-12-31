@@ -1,0 +1,661 @@
+//! A real relay, real tunnels and TLS visitors, all on loopback. The home side is the tunnel crate as the server uses
+//! it, with a small service behind it in place of the server.
+
+#![allow(clippy::unwrap_used)]
+
+#[path = "../../../tests/e2e/tests/common/pki.rs"]
+mod pki;
+
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use oniontato_relay::{Limits, Names, Relay};
+use oniontato_tunnel::certs::CertFiles;
+use oniontato_tunnel::mux::{self, MuxStream, Opener};
+use oniontato_tunnel::wire::{self, Refusal};
+use oniontato_tunnel::{Client, Options, SigningKey, Status, TunnelConfig};
+use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::{ClientConfig, ServerConfig};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::{JoinHandle, JoinSet};
+use tokio::time::{sleep, timeout};
+use tokio_rustls::{TlsAcceptor, TlsConnector, client, server};
+
+const DOMAIN: &str = "relay.test";
+const ACME: &[u8] = b"acme-tls/1";
+const PATIENCE: Duration = Duration::from_secs(20);
+
+struct World {
+    dir: tempfile::TempDir,
+    ca: pki::Authority,
+    address: SocketAddr,
+    limits: Limits,
+    relay: Option<JoinHandle<()>>,
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        if let Some(relay) = &self.relay {
+            relay.abort();
+        }
+    }
+}
+
+impl World {
+    async fn start(limits: Limits) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let ca = pki::Authority::new();
+        ca.issue(dir.path(), "relay", &[DOMAIN]);
+        let address = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let mut world = Self {
+            dir,
+            ca,
+            address,
+            limits,
+            relay: None,
+        };
+        world.run().await;
+        world
+    }
+
+    fn names(&self) -> Names {
+        Names::open(&self.dir.path().join("relay.db")).unwrap()
+    }
+
+    async fn run(&mut self) {
+        let [cert, key] = ["relay.pem", "relay.key"].map(|file| self.dir.path().join(file));
+        let certificate = Arc::new(CertFiles::open(cert, key).unwrap());
+        let relay = Relay::new(DOMAIN, certificate, self.names(), self.limits.clone()).unwrap();
+        let listener = TcpListener::bind(self.address).await.unwrap();
+        self.relay = Some(tokio::spawn(relay.serve(listener)));
+    }
+
+    /// The relay process dies, with everything it held, and starts again.
+    async fn restart(&mut self) {
+        let relay = self.relay.take().unwrap();
+        relay.abort();
+        let _ = relay.await;
+        self.run().await;
+    }
+
+    fn trusting(&self) -> ClientConfig {
+        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(self.ca.roots())
+            .with_no_client_auth()
+    }
+
+    fn options(&self) -> Options {
+        Options {
+            tls: Some(Arc::new(self.trusting())),
+            dial: Some(self.address),
+            min_backoff: Duration::from_millis(20),
+            max_backoff: Duration::from_millis(200),
+            refused_backoff: Duration::from_secs(60),
+            heartbeat: Duration::from_millis(100),
+        }
+    }
+
+    fn tunnel(&self, key: u8, name: &str, options: Options) -> Client {
+        let config = TunnelConfig {
+            relay: format!("https://{DOMAIN}"),
+            server_key: SigningKey::from_bytes(&[key; 32]),
+            name: name.to_owned(),
+        };
+        Client::connect_with(config, options)
+    }
+
+    /// A home server holding `name`, online.
+    async fn home(&self, key: u8, name: &str) -> Home {
+        self.home_with(key, name, self.options()).await
+    }
+
+    async fn home_with(&self, key: u8, name: &str, options: Options) -> Home {
+        let client = Arc::new(self.tunnel(key, name, options));
+        online(&client).await;
+        let files = self
+            .ca
+            .issue(self.dir.path(), name, &[&format!("{name}.{DOMAIN}")]);
+        let mut tls = ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(CertFiles::open(files.cert, files.key).unwrap()));
+        tls.alpn_protocols = vec![ACME.to_vec(), b"http/1.1".to_vec()];
+        let tls = TlsAcceptor::from(Arc::new(tls));
+        let serving = client.clone();
+        let task = tokio::spawn(async move {
+            let mut visitors = JoinSet::new();
+            while let Ok((stream, _)) = serving.accept().await {
+                let tls = tls.clone();
+                visitors.spawn(async move {
+                    if let Ok(stream) = tls.accept(stream).await {
+                        serve(stream).await;
+                    }
+                });
+            }
+        });
+        Home { client, task }
+    }
+
+    /// A visitor's TLS connection to `<name>.relay.test`, or why there is none.
+    async fn try_visit(
+        &self,
+        name: &str,
+        alpn: &[u8],
+    ) -> std::io::Result<client::TlsStream<TcpStream>> {
+        let mut tls = self.trusting();
+        tls.alpn_protocols = vec![alpn.to_vec()];
+        let host = ServerName::try_from(format!("{name}.{DOMAIN}")).unwrap();
+        let tcp = TcpStream::connect(self.address).await?;
+        TlsConnector::from(Arc::new(tls)).connect(host, tcp).await
+    }
+
+    async fn visit(&self, name: &str) -> client::TlsStream<TcpStream> {
+        timeout(PATIENCE, self.try_visit(name, b"http/1.1"))
+            .await
+            .expect("the visit ends")
+            .expect("the visit succeeds")
+    }
+
+    /// A tunnel connection as far as the end of TLS: what a hostile home server starts from.
+    async fn dial(&self) -> client::TlsStream<TcpStream> {
+        let mut tls = self.trusting();
+        tls.alpn_protocols = vec![wire::ALPN.to_vec()];
+        let tcp = TcpStream::connect(self.address).await.unwrap();
+        TlsConnector::from(Arc::new(tls))
+            .connect(ServerName::try_from(DOMAIN).unwrap(), tcp)
+            .await
+            .unwrap()
+    }
+}
+
+struct Home {
+    client: Arc<Client>,
+    task: JoinHandle<()>,
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// The first byte says what the visitor wants.
+async fn serve(mut stream: server::TlsStream<oniontato_tunnel::TunnelStream>) {
+    let Ok(command) = stream.read_u8().await else {
+        return;
+    };
+    match command {
+        b'e' => {
+            let (mut read, mut write) = tokio::io::split(stream);
+            let _ = tokio::io::copy(&mut read, &mut write).await;
+            let _ = write.shutdown().await;
+        }
+        // Answers after the visitor has closed its half.
+        b'h' => {
+            let mut all = Vec::new();
+            if stream.read_to_end(&mut all).await.is_ok() {
+                let _ = stream.write_all(&all.len().to_be_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        }
+        // Closes its own half first and still hears the visitor, which it proves over the echo's next connection.
+        b'w' => {
+            let (mut read, mut write) = tokio::io::split(stream);
+            let _ = write.write_all(b"bye").await;
+            let _ = write.shutdown().await;
+            let mut all = Vec::new();
+            // Ending in an error instead of the visitor's close fails the test through the relay's traffic count.
+            let _ = read.read_to_end(&mut all).await;
+        }
+        // Sends far more than any window holds.
+        b'f' => {
+            let chunk = vec![7; 64 * 1024];
+            for _ in 0..512 {
+                if stream.write_all(&chunk).await.is_err() {
+                    return;
+                }
+            }
+        }
+        _ => {
+            let alpn = stream
+                .get_ref()
+                .1
+                .alpn_protocol()
+                .unwrap_or_default()
+                .to_vec();
+            let _ = stream.write_all(&alpn).await;
+            let _ = stream.shutdown().await;
+        }
+    }
+}
+
+async fn until(client: &Client, what: &str, is: impl Fn(&Status) -> bool) {
+    let mut changes = client.status_changes();
+    timeout(PATIENCE, changes.wait_for(|status| is(status)))
+        .await
+        .unwrap_or_else(|_| panic!("waited for {what}, have {:?}", client.status()))
+        .unwrap();
+}
+
+async fn online(client: &Client) {
+    until(client, "online", |s| matches!(s, Status::Online { .. })).await;
+}
+
+async fn refused(client: &Client, reason: Refusal) {
+    let message = wire::explain(reason).to_owned();
+    let wanted = Status::Refused { message };
+    until(client, &format!("{reason:?}"), |s| *s == wanted).await;
+}
+
+fn bytes(length: usize) -> Vec<u8> {
+    let mut bytes = vec![0; length];
+    getrandom::getrandom(&mut bytes).unwrap();
+    bytes
+}
+
+/// Sends `data` and reads it back, both at once.
+async fn echo<T: AsyncRead + AsyncWrite + Unpin>(stream: T, data: &[u8]) -> std::io::Result<()> {
+    let (mut read, mut write) = tokio::io::split(stream);
+    let mut back = vec![0; data.len()];
+    timeout(PATIENCE, async {
+        tokio::try_join!(
+            async {
+                write.write_all(b"e").await?;
+                write.write_all(data).await?;
+                write.flush().await
+            },
+            async { read.read_exact(&mut back).await.map(drop) }
+        )
+    })
+    .await
+    .expect("the echo ends")?;
+    assert!(back == data, "the bytes came back changed");
+    Ok(())
+}
+
+/// Whether the other side ends the connection, however it does.
+async fn closed(mut stream: impl AsyncRead + Unpin) -> bool {
+    let mut rest = Vec::new();
+    timeout(PATIENCE, stream.read_to_end(&mut rest))
+        .await
+        .is_ok()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn visitors_are_carried_whole_and_apart() {
+    let world = World::start(Limits::default()).await;
+    let _home = world.home(1, "potato").await;
+
+    let visit = world.visit("potato").await;
+    echo(visit, &bytes(8 * 1024 * 1024)).await.unwrap();
+
+    // Someone who asks for much and reads nothing holds up only themselves.
+    let mut slow = world.visit("potato").await;
+    slow.write_all(b"f").await.unwrap();
+    slow.flush().await.unwrap();
+
+    let mut many = JoinSet::new();
+    let world = Arc::new(world);
+    for _ in 0..100 {
+        let world = world.clone();
+        many.spawn(async move {
+            echo(world.visit("potato").await, &bytes(64 * 1024))
+                .await
+                .unwrap();
+        });
+    }
+    while let Some(done) = many.join_next().await {
+        done.unwrap();
+    }
+
+    // The host name is matched whatever its case.
+    echo(world.visit("PoTaTo").await, b"mixed case")
+        .await
+        .unwrap();
+
+    // Each side can close its half and still hear the other.
+    let mut visit = world.visit("potato").await;
+    visit.write_all(&[b'h'; 1001]).await.unwrap();
+    visit.shutdown().await.unwrap();
+    let mut answer = Vec::new();
+    timeout(PATIENCE, visit.read_to_end(&mut answer))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(answer, 1000_usize.to_be_bytes());
+
+    let mut visit = world.visit("potato").await;
+    visit.write_all(b"w").await.unwrap();
+    let mut said = Vec::new();
+    timeout(PATIENCE, visit.read_to_end(&mut said))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(said, b"bye");
+    visit.write_all(b"still heard").await.unwrap();
+    visit.shutdown().await.unwrap();
+    assert!(closed(visit).await);
+
+    // What Let's Encrypt asks for arrives: the relay changes neither the name nor the protocol offered.
+    let mut challenge = world.try_visit("potato", ACME).await.unwrap();
+    assert_eq!(challenge.get_ref().1.alpn_protocol(), Some(ACME));
+    challenge.write_all(b"a").await.unwrap();
+    let mut seen = Vec::new();
+    timeout(PATIENCE, challenge.read_to_end(&mut seen))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(seen, ACME);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tunnel_comes_back_after_either_side_dies_and_the_newest_wins() {
+    let mut world = World::start(Limits::default()).await;
+    let home = world.home(1, "potato").await;
+    let cut = world.visit("potato").await;
+
+    world.restart().await;
+    assert!(closed(cut).await, "a restart ends what it carried");
+    until(&home.client, "the restart", |s| {
+        matches!(s, Status::Online { .. })
+    })
+    .await;
+    // Online may still be the old report for a moment; a visit that works is the proof.
+    timeout(PATIENCE, async {
+        while world.try_visit("potato", b"http/1.1").await.is_err() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the tunnel is back");
+
+    drop(home);
+    let patient = Options {
+        min_backoff: Duration::from_secs(60),
+        max_backoff: Duration::from_secs(60),
+        ..world.options()
+    };
+    let first = world.home_with(1, "potato", patient).await;
+    echo(world.visit("potato").await, b"after the home server died")
+        .await
+        .unwrap();
+
+    // The same server again, before the old link was noticed to be dead.
+    let second = world.home(1, "potato").await;
+    until(&first.client, "being replaced", |s| {
+        matches!(s, Status::Problem { .. })
+    })
+    .await;
+    drop(first);
+    echo(world.visit("potato").await, b"the newer one")
+        .await
+        .unwrap();
+    drop(second);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn names_are_bound_to_keys_and_revocable() {
+    let world = World::start(Limits {
+        address_names: 3,
+        ..Limits::default()
+    })
+    .await;
+    let potato = world.home(1, "potato").await;
+
+    let cases: &[(&str, u8, &str, Refusal)] = &[
+        ("another key, taken name", 2, "potato", Refusal::NameTaken),
+        ("reserved", 2, "admin", Refusal::BadName),
+        ("reserved", 2, "www", Refusal::BadName),
+        ("too short", 2, "a", Refusal::BadName),
+        (
+            "too long",
+            2,
+            "abcdefghijklmnopqrstuvwxyz0123456",
+            Refusal::BadName,
+        ),
+        ("leading hyphen", 2, "-abc", Refusal::BadName),
+        ("trailing hyphen", 2, "abc-", Refusal::BadName),
+        ("punycode", 2, "xn--ptato-9ua", Refusal::BadName),
+        ("two labels", 2, "a.b", Refusal::BadName),
+        ("capitals", 2, "Potato", Refusal::BadName),
+        ("not a letter", 2, "pot_ato", Refusal::BadName),
+    ];
+    for &(case, key, name, reason) in cases {
+        let client = world.tunnel(key, name, world.options());
+        let mut changes = client.status_changes();
+        let status = timeout(
+            PATIENCE,
+            changes.wait_for(|s| !matches!(s, Status::Connecting)),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .clone();
+        let message = wire::explain(reason).to_owned();
+        assert_eq!(status, Status::Refused { message }, "{case}: {name}");
+    }
+
+    // No server registered: the visitor is hung up on without a byte.
+    for name in ["nobody", "a.potato"] {
+        assert!(world.try_visit(name, b"http/1.1").await.is_err(), "{name}");
+    }
+
+    // Two more new names are all one address gets in a day; the ones it has stay.
+    let onion = world.home(3, "onion").await;
+    let leek = world.home(4, "leek").await;
+    refused(&world.tunnel(5, "garlic", world.options()), Refusal::Limit).await;
+    drop(leek);
+    let _leek = world.home(4, "leek").await;
+
+    // Revoking a name cuts it off while connected, visitors included.
+    let visit = world.visit("potato").await;
+    world.names().revoke("potato", false).unwrap();
+    refused(&potato.client, Refusal::Revoked).await;
+    assert!(closed(visit).await);
+    assert!(world.try_visit("potato", b"http/1.1").await.is_err());
+    refused(
+        &world.tunnel(1, "potato", world.options()),
+        Refusal::Revoked,
+    )
+    .await;
+
+    // Revoking a server takes its key out whatever name it asks for.
+    world.names().revoke("onion", true).unwrap();
+    refused(&onion.client, Refusal::Revoked).await;
+    refused(
+        &world.tunnel(3, "shallot", world.options()),
+        Refusal::Revoked,
+    )
+    .await;
+}
+
+/// Sends one registration on `stream` and returns the relay's answer.
+async fn register(
+    stream: &mut client::TlsStream<TcpStream>,
+    message: &wire::TunnelRegister,
+) -> Option<wire::Answered> {
+    wire::write_message(stream, message).await.unwrap();
+    let answer: wire::TunnelAnswer = timeout(PATIENCE, wire::read_message(stream))
+        .await
+        .unwrap()
+        .unwrap();
+    answer.result
+}
+
+fn signed(stream: &client::TlsStream<TcpStream>, key: u8, name: &str) -> wire::TunnelRegister {
+    let exported = stream
+        .get_ref()
+        .1
+        .export_keying_material([0u8; 32], wire::EXPORTER_LABEL, None)
+        .unwrap();
+    wire::register(&SigningKey::from_bytes(&[key; 32]), name, &exported)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hostile_home_server_is_refused_and_bounded() {
+    let world = World::start(Limits {
+        address_registrations: 3,
+        ..Limits::default()
+    })
+    .await;
+
+    let mut first = world.dial().await;
+    let registration = signed(&first, 1, "potato");
+    let mut second = world.dial().await;
+    assert_eq!(
+        register(&mut second, &registration).await,
+        Some(wire::Answered::Refusal(Refusal::BadSignature.into())),
+        "a registration replayed on another connection"
+    );
+    let accepted = Some(wire::Answered::Host(format!("potato.{DOMAIN}")));
+    assert_eq!(register(&mut first, &registration).await, accepted);
+
+    // Streams it opens beyond the control stream are reset, so nothing it sends on them is held.
+    let (opener, _inbound, driver) =
+        mux::start(first, yamux::Config::default(), yamux::Mode::Client);
+    let driving = tokio::spawn(driver);
+    let mut control = open(&opener).await;
+    for _ in 0..50 {
+        let extra = open(&opener).await;
+        assert!(closed(extra).await);
+    }
+    control.write_all(&[wire::PING]).await.unwrap();
+    control.flush().await.unwrap();
+    driving.abort();
+
+    let mut third = world.dial().await;
+    let registration = signed(&third, 1, "potato");
+    assert_eq!(register(&mut third, &registration).await, accepted);
+    let mut fourth = world.dial().await;
+    let registration = signed(&fourth, 1, "potato");
+    assert_eq!(
+        register(&mut fourth, &registration).await,
+        Some(wire::Answered::Refusal(Refusal::Limit.into())),
+        "a fourth registration in a minute"
+    );
+}
+
+async fn open(opener: &Opener) -> MuxStream {
+    let mut stream = opener.open().await.unwrap();
+    // The other side learns of a stream with its first write.
+    stream.write_all(&[wire::PING]).await.unwrap();
+    stream.flush().await.unwrap();
+    stream
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hostile_visitor_is_bounded() {
+    let world = World::start(Limits {
+        visitor_idle: 1,
+        name_connections: 2,
+        address_connections: 5,
+        ..Limits::default()
+    })
+    .await;
+    let _home = world.home(1, "potato").await;
+
+    // A ClientHello that claims 60 KiB, in records of 4 KiB.
+    let mut huge = TcpStream::connect(world.address).await.unwrap();
+    let mut records = Vec::new();
+    for i in 0..8 {
+        records.extend_from_slice(&[22, 3, 1, 16, 0]);
+        let mut fragment = vec![0; 4096];
+        if i == 0 {
+            fragment[..4].copy_from_slice(&[1, 0, 0xf0, 0]);
+        }
+        records.extend(fragment);
+    }
+    // The relay may hang up before it has all of it.
+    let _ = huge.write_all(&records).await;
+    assert!(closed(huge).await, "a ClientHello past the limit");
+
+    let quiet = TcpStream::connect(world.address).await.unwrap();
+    assert!(closed(quiet).await, "no ClientHello in time");
+
+    // Idle: one exchange, then nothing.
+    let mut idle = world.visit("potato").await;
+    idle.write_all(b"ex").await.unwrap();
+    assert_eq!(idle.read_u8().await.unwrap(), b'x');
+    assert!(closed(idle).await, "idle for too long");
+
+    // Two visitors are all this name takes at once.
+    let held = [world.visit("potato").await, world.visit("potato").await];
+    assert!(world.try_visit("potato", b"http/1.1").await.is_err());
+    drop(held);
+
+    // Five connections are all one address gets; the tunnel is one of them.
+    let mut open = Vec::new();
+    for _ in 0..4 {
+        open.push(TcpStream::connect(world.address).await.unwrap());
+    }
+    let extra = TcpStream::connect(world.address).await.unwrap();
+    let started = tokio::time::Instant::now();
+    assert!(closed(extra).await);
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "turned away at once"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_days_traffic_survives_a_restart() {
+    let mut world = World::start(Limits {
+        name_daily_bytes: 350_000,
+        ..Limits::default()
+    })
+    .await;
+    let home = world.home(1, "potato").await;
+    let data = bytes(100_000);
+    echo(world.visit("potato").await, &data).await.unwrap();
+    let day = std::time::SystemTime::UNIX_EPOCH
+        .elapsed()
+        .unwrap()
+        .as_secs()
+        / 86_400;
+    let names = world.names();
+    timeout(PATIENCE, async {
+        while names.traffic("potato", day).unwrap() < 200_000 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the traffic is written down");
+
+    world.restart().await;
+    drop(home);
+    let _home = world.home(1, "potato").await;
+    assert!(echo(world.visit("potato").await, &data).await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_renewed_certificate_is_served_without_dropping_the_tunnel() {
+    let world = World::start(Limits::default()).await;
+    let home = world.home(1, "potato").await;
+    let served = |stream: client::TlsStream<TcpStream>| -> CertificateDer<'static> {
+        stream.get_ref().1.peer_certificates().unwrap()[0].clone()
+    };
+    let before = served(world.dial().await);
+    let visit = world.visit("potato").await;
+
+    let renewed = world.ca.issue(world.dir.path(), "relay", &[DOMAIN]);
+    assert_ne!(before, renewed.leaf);
+    assert_eq!(served(world.dial().await), renewed.leaf);
+
+    // A broken file keeps the last certificate that worked.
+    std::fs::write(Path::new(&renewed.cert), "not a certificate").unwrap();
+    assert_eq!(served(world.dial().await), renewed.leaf);
+
+    echo(visit, b"still open").await.unwrap();
+    assert!(matches!(home.client.status(), Status::Online { .. }));
+}

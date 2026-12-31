@@ -12,11 +12,20 @@ publish.workspace = true
 unsafe_code = "deny"
 
 [dev-dependencies]
-oniontato-admin-api.workspace = true
-oniontato-client-core.workspace = true
+oniontato-client-core = { workspace = true, features = ["test-roots"] }
+oniontato-relay.workspace = true
+oniontato-tunnel.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
 oniontato-server.workspace = true
 env_logger.workspace = true
 futures.workspace = true
 reqwest.workspace = true
 tempfile.workspace = true
+base64.workspace = true
+oniontato-admin-api.workspace = true
+oniontato-protocol.workspace = true
+sha2.workspace = true
+tokio-rustls.workspace = true
+tokio-tungstenite.workspace = true
 tokio.workspace = true

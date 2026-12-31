@@ -12,10 +12,11 @@ use oniontato_client_core::{
     state::{Account, Body, Connection, Conversation, Message},
 };
 use oniontato_server::{App, admin, config::Config, reach, router};
+use oniontato_tunnel::Options;
 use tempfile::TempDir;
 use tokio::task::JoinHandle;
 
-const PATIENCE: Duration = Duration::from_secs(10);
+pub const PATIENCE: Duration = Duration::from_secs(10);
 
 pub struct Server {
     pub app: Arc<App>,
@@ -32,6 +33,12 @@ impl Drop for Server {
 
 impl Server {
     pub async fn start() -> Self {
+        Self::start_with(|_, _| {}, Options::default()).await
+    }
+
+    /// A server whose configuration `configure` may change (it gets the data folder), dialling its relay as `options`
+    /// say.
+    pub async fn start_with(configure: impl FnOnce(&mut Config, &Path), options: Options) -> Self {
         // `RUST_LOG=warn` shows what both sides say; a second start keeps the first logger.
         let _ = env_logger::builder().is_test(true).try_init();
         let dir = tempfile::tempdir().unwrap();
@@ -44,10 +51,11 @@ impl Server {
         config.0.listen = format!("127.0.0.1:{port}");
         config.0.data_dir = dir.path().to_string_lossy().into_owned();
         config.0.max_orgs = 4;
+        configure(&mut config, dir.path());
         let app = App::open(config, dir.path()).await.unwrap();
         let serving = app.clone();
         let task = tokio::spawn(async move {
-            reach::serve(serving.clone(), router(serving))
+            reach::serve_with(serving.clone(), router(serving), options)
                 .await
                 .unwrap()
         });

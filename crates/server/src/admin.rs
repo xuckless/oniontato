@@ -19,9 +19,9 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use oniontato_admin_api::{
     ApiError, AuditLog, BackupKey, BackupRow, Backups, CONTENT_TYPE, ChannelRow, Channels,
-    CreatedInvite, CreatedOrg, DashboardAccess, Invites, MemberChange, MemberRow, Members,
-    NewChannel, NewInvite, NewOrg, OrgPatch, OrgSummary, Orgs, PATH, PolicyValues, ServerConfig,
-    Status,
+    CreatedInvite, CreatedOrg, DashboardAccess, InviteRow, Invites, MemberChange, MemberRow,
+    Members, NewChannel, NewInvite, NewOrg, OrgPatch, OrgSummary, Orgs, PATH, PolicyValues,
+    ServerConfig, Status,
 };
 use oniontato_policy::Policy;
 use oniontato_protocol::prost::Message;
@@ -199,17 +199,23 @@ async fn org_id(app: &App, slug: &str) -> Result<[u8; 16], Error> {
         .id)
 }
 
-fn invite_link(app: &App, org: &str, code: String) -> String {
+fn created(app: &App, org: &str, invite: InviteRow, code: String) -> CreatedInvite {
+    let addresses = reach::addresses(app);
+    let warning = reach::invite_warning(&addresses).map(str::to_owned);
     let link = protocol::InviteLink {
-        addresses: reach::addresses(app),
+        addresses,
         org: org.to_owned(),
         code,
         server_key: app.key.public().to_vec().into(),
     };
-    format!(
-        "oniontato://join/{}",
-        URL_SAFE_NO_PAD.encode(link.encode_to_vec())
-    )
+    CreatedInvite {
+        invite: Some(invite),
+        link: format!(
+            "oniontato://join/{}",
+            URL_SAFE_NO_PAD.encode(link.encode_to_vec())
+        ),
+        warning,
+    }
 }
 
 async fn status(State(app): State<Arc<App>>) -> Answer<Status> {
@@ -272,10 +278,7 @@ async fn create_org(
 ) -> Answer<CreatedOrg> {
     app.rate("admin-create", b"org", per_minute(30))?;
     let (org, invite, code) = orgs::admin_create(&app, new).await?;
-    let owner_invite = CreatedInvite {
-        invite: Some(invite),
-        link: invite_link(&app, &org.slug, code),
-    };
+    let owner_invite = created(&app, &org.slug, invite, code);
     Ok(Proto(CreatedOrg {
         org: Some(org),
         owner_invite: Some(owner_invite),
@@ -381,10 +384,7 @@ async fn create_invite(
 ) -> Answer<CreatedInvite> {
     app.rate("admin-create", b"invite", per_minute(60))?;
     let (invite, code) = invites::admin_create(&app, org_id(&app, &slug).await?, new).await?;
-    Ok(Proto(CreatedInvite {
-        invite: Some(invite),
-        link: invite_link(&app, &slug, code),
-    }))
+    Ok(Proto(created(&app, &slug, invite, code)))
 }
 
 async fn revoke_invite(

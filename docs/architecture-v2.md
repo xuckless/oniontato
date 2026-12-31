@@ -107,6 +107,30 @@ spec/             the open specification  assets/brand
 
 With E2EE, a new member or a newly linked device can't read older messages, and the server can't search or scan content.
 
+### What Oniontato answers for, and what it doesn't
+
+A hard line (owner's decision, 2026-12-31). Anything outside the first table is not promised, in the app or anywhere else.
+
+| Oniontato answers for | Because |
+|---|---|
+| The server, the relay and the network can't read messages, files, reactions or calls in end-to-end encrypted conversations | Keys exist only on the members' devices |
+| A message's author is the device that signed it, and only devices certified by a member's account key enter a group | Clients check it themselves; the server's word isn't enough |
+| Message text, file keys and private keys are sealed in the app's own storage | The storage key is in the system's secret store |
+| A server-readable channel always says so | The mode is fixed when the channel is made |
+
+| Not covered | Whose it is |
+|---|---|
+| What the server must know: who is in the org and in which conversation, names, topics and profiles, who writes when, sizes, call times, IP addresses | The org, which runs the server |
+| Everything in a server-readable channel, files included: the org can read it | The org |
+| The server's disk, its backups once copied elsewhere, and who has access to that computer | The org |
+| A downloaded file: it is an ordinary, readable file, so that other apps can open it | The person and their device |
+| An unlocked, stolen or infected device; screenshots; what a member copies or passes on; a modified client | The person |
+| A contact whose safety number was never compared | The two people |
+
+**How long data stays is the org's choice**, not Oniontato's: undelivered messages, readable history, files, audit and access logs each have
+a setting in [org-settings.md](org-settings.md), and the app shows members the values that apply to them. A downloaded file stays on the
+device until its message is deleted or expires, or the person leaves the conversation or signs out. A copy saved elsewhere is theirs.
+
 ## Licences
 
 | Part | Licence |

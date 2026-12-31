@@ -7,56 +7,104 @@ use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use axum::Router;
-use axum::serve::{Listener, ListenerExt};
+use axum::extract::connect_info::Connected;
+use axum::extract::{ConnectInfo, Request};
+use axum::middleware::{self, Next};
+use axum::response::Response;
+use axum::serve::{IncomingStream, Listener};
 use oniontato_admin_api::server_config::Certificate;
 use oniontato_admin_api::status::Reach;
 use oniontato_protocol::Ack;
-use oniontato_tunnel::{Client, Status, TunnelConfig};
+use oniontato_tunnel::{Client, Options, Status, TunnelConfig};
 use rusqlite::OptionalExtension;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
 use tokio_rustls::TlsAcceptor;
 
+use crate::Error;
 use crate::app::App;
 use crate::bandwidth::{Pace, Paced};
-use crate::{Error, tls};
+use crate::tls::{self, CertHash};
 
 const HANDSHAKE: Duration = Duration::from_secs(10);
 /// Connections still in their handshake, at most.
 const HANDSHAKES: usize = 256;
 /// The first byte of a TLS connection: a handshake record.
 const TLS_HANDSHAKE: u8 = 0x16;
+/// How often the relay name is compared with the first org's short name.
+const ORG_POLL: Duration = Duration::from_secs(1);
+
+/// Everything that has a say in whether this server can be reached. Each reports on its own, so that one that works
+/// does not hide one that does not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Way {
+    /// The owner's domain, and its automatic certificate.
+    Domain,
+    DomainCertificate,
+    /// The tunnel to a relay, and the automatic certificate for the name it gave.
+    Relay,
+    RelayCertificate,
+}
+
+impl Way {
+    const COUNT: usize = 4;
+
+    /// The next step when a certificate can't be had.
+    pub(crate) fn certificate_advice(self) -> &'static str {
+        match self {
+            Self::Domain | Self::DomainCertificate => {
+                "Check that the domain points here and that port 443 reaches this server."
+            }
+            Self::Relay | Self::RelayCertificate => {
+                "Let's Encrypt reaches this server through the relay, which must answer on port 443."
+            }
+        }
+    }
+}
 
 pub struct Reachability {
-    pub state: Reach,
-    /// The name the relay gave.
-    pub relay_host: Option<String>,
+    ways: [Reach; Way::COUNT],
+    /// The origin the relay gave, while the name is this server's.
+    relay: Option<String>,
 }
 
 impl Default for Reachability {
     fn default() -> Self {
         Self {
-            state: Reach::LocalOnly(Ack {}),
-            relay_host: None,
+            ways: std::array::from_fn(|_| Reach::LocalOnly(Ack {})),
+            relay: None,
         }
     }
 }
 
-pub(crate) fn set(app: &App, state: Reach) {
+pub(crate) fn set(app: &App, way: Way, state: Reach) {
     app.reach
         .write()
         .unwrap_or_else(PoisonError::into_inner)
-        .state = state;
+        .ways[way as usize] = state;
+}
+
+/// What one way says matters more than another's: a fault more than anything, being reachable more than not trying.
+fn weight(reach: &Reach) -> u8 {
+    match reach {
+        Reach::LocalOnly(_) => 0,
+        Reach::Online(_) => 1,
+        Reach::Connecting(_) => 2,
+        Reach::Problem(_) => 3,
+    }
 }
 
 pub fn state(app: &App) -> Reach {
-    app.reach
-        .read()
-        .unwrap_or_else(PoisonError::into_inner)
-        .state
-        .clone()
+    let reach = app.reach.read().unwrap_or_else(PoisonError::into_inner);
+    reach
+        .ways
+        .iter()
+        .max_by_key(|way| weight(way))
+        .cloned()
+        .unwrap_or(Reach::LocalOnly(Ack {}))
 }
 
 /// The origins to put in an invite, best first.
@@ -79,28 +127,45 @@ pub fn addresses(app: &App) -> Vec<String> {
         .reach
         .read()
         .unwrap_or_else(PoisonError::into_inner)
-        .relay_host
+        .relay
         .clone();
-    let mut addresses: Vec<String> = domain
-        .into_iter()
-        .chain(relay.map(|host| format!("https://{host}")))
-        .collect();
+    let mut addresses: Vec<String> = domain.into_iter().chain(relay).collect();
     if addresses.is_empty() {
         addresses.push(format!("http://localhost:{port}"));
     }
     addresses
 }
 
+/// What to say where an invite is made, when it is of no use to anyone else.
+pub fn invite_warning(addresses: &[String]) -> Option<&'static str> {
+    // Plain HTTP is only ever the fallback to this computer.
+    addresses
+        .iter()
+        .all(|address| address.starts_with("http://"))
+        .then_some(
+            "This invite only works on the server's own computer, because the server has no public address right now. \
+             Give it a domain or a relay (or wait for the relay to connect), then make a new invite.",
+        )
+}
+
 trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
 
 type Io = Box<dyn Stream>;
-type Sender = mpsc::Sender<(Io, SocketAddr)>;
+
+/// Who is on a connection and what they were served.
+#[derive(Clone, Copy, Debug)]
+struct Peer {
+    address: SocketAddr,
+    certificate: CertHash,
+}
+
+type Sender = mpsc::Sender<(Io, Peer)>;
 
 /// What the listener and the tunnel hand to axum.
 struct Incoming {
-    accepted: mpsc::Receiver<(Io, SocketAddr)>,
-    local: SocketAddr,
+    accepted: mpsc::Receiver<(Io, Peer)>,
+    local: Peer,
     /// The total bandwidth cap, shared by every connection.
     cap: Arc<Pace>,
     bps: u64,
@@ -108,21 +173,35 @@ struct Incoming {
 
 impl Listener for Incoming {
     type Io = Io;
-    type Addr = SocketAddr;
+    type Addr = Peer;
 
-    async fn accept(&mut self) -> (Io, SocketAddr) {
+    async fn accept(&mut self) -> (Io, Peer) {
         match self.accepted.recv().await {
-            Some((io, address)) => (
-                Box::new(Paced::new(io, self.cap.clone(), self.bps)),
-                address,
-            ),
+            Some((io, peer)) => (Box::new(Paced::new(io, self.cap.clone(), self.bps)), peer),
             None => std::future::pending().await,
         }
     }
 
-    fn local_addr(&self) -> io::Result<SocketAddr> {
+    fn local_addr(&self) -> io::Result<Peer> {
         Ok(self.local)
     }
+}
+
+impl Connected<IncomingStream<'_, Incoming>> for Peer {
+    fn connect_info(stream: IncomingStream<'_, Incoming>) -> Self {
+        *stream.remote_addr()
+    }
+}
+
+/// Puts what is known of the connection where the handlers look for it.
+async fn arrived(
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    request.extensions_mut().insert(ConnectInfo(peer.address));
+    request.extensions_mut().insert(peer.certificate);
+    next.run(request).await
 }
 
 /// Runs the handshake off the accept loop, so a slow visitor holds up nobody else.
@@ -130,13 +209,17 @@ fn hand_over(
     permit: OwnedSemaphorePermit,
     to: Sender,
     address: SocketAddr,
-    handshake: impl Future<Output = io::Result<Io>> + Send + 'static,
+    handshake: impl Future<Output = io::Result<(Io, CertHash)>> + Send + 'static,
 ) {
     tokio::spawn(async move {
         let _permit = permit;
-        if let Ok(Ok(stream)) = timeout(HANDSHAKE, handshake).await {
+        if let Ok(Ok((stream, certificate))) = timeout(HANDSHAKE, handshake).await {
+            let peer = Peer {
+                address,
+                certificate,
+            };
             // Fails only when the server is stopping.
-            let _ = to.send((stream, address)).await;
+            let _ = to.send((stream, peer)).await;
         }
     });
 }
@@ -165,47 +248,49 @@ async fn listen(
                 || (address.ip().is_loopback()
                     && tcp.peek(&mut first).await? > 0
                     && first[0] != TLS_HANDSHAKE);
-            let stream: Io = if plain {
-                Box::new(tcp)
+            Ok(if plain {
+                (Box::new(tcp) as Io, CertHash::default())
             } else {
                 let tls = tls.ok_or_else(|| io::Error::other("no certificate for this address"))?;
-                Box::new(tls.accept(tcp).await?)
-            };
-            Ok::<_, io::Error>(stream)
+                let (stream, certificate) = tls::accept(&tls, tcp).await?;
+                (Box::new(stream) as Io, certificate)
+            })
         });
     }
 }
 
-/// The label asked of the relay is the first org's slug, so this waits for an org.
-async fn relay_name(app: &App) -> String {
-    loop {
-        let slug = app
-            .db
-            .read(|c| {
-                Ok(c.query_row(
-                    "SELECT slug FROM orgs ORDER BY created_at, slug LIMIT 1",
-                    [],
-                    |row| row.get(0),
-                )
-                .optional()?)
-            })
-            .await;
-        match slug {
-            Ok(Some(slug)) => return slug,
-            Ok(None) => {}
-            Err(error) => log::warn!("relay name: {error}"),
-        }
-        sleep(Duration::from_secs(5)).await;
-    }
+/// The address a relay reports, in its plain form and never one that means this computer: the admin API trusts that.
+fn visitor_address(reported: SocketAddr) -> SocketAddr {
+    let ip = reported.ip().to_canonical();
+    let ip = if ip.is_loopback() {
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+    } else {
+        ip
+    };
+    SocketAddr::new(ip, reported.port())
 }
 
-async fn tunnel(app: Arc<App>, relay: String, slots: Arc<Semaphore>, to: Sender) {
-    let name = relay_name(&app).await;
-    let client = Client::connect(TunnelConfig {
-        relay,
-        server_key: app.key.signing_key().clone(),
-        name,
-    });
+/// The label asked of the relay: the first org's short name.
+async fn relay_name(app: &App) -> Option<String> {
+    let slug = app
+        .db
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT slug FROM orgs ORDER BY created_at, slug LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?)
+        })
+        .await;
+    slug.unwrap_or_else(|error| {
+        log::warn!("relay name: {error}");
+        None
+    })
+}
+
+/// Holds the tunnel for one name, until the tunnel ends for good.
+async fn relayed(app: &Arc<App>, client: &Client, name: &str, slots: &Arc<Semaphore>, to: &Sender) {
     let mut changes = client.status_changes();
     changes.mark_changed();
     let mut tls: Option<TlsAcceptor> = None;
@@ -217,50 +302,105 @@ async fn tunnel(app: Arc<App>, relay: String, slots: Arc<Semaphore>, to: Sender)
                 }
                 let status = changes.borrow_and_update().clone();
                 match status {
-                    Status::Connecting => set(&app, Reach::Connecting(Ack {})),
-                    Status::Problem { message } => set(&app, Reach::Problem(message)),
-                    Status::Online { host } => {
+                    Status::Connecting => set(app, Way::Relay, Reach::Connecting(Ack {})),
+                    Status::Problem { message } => {
+                        let message = format!(
+                            "The relay is not reachable: {message}. Check the relay address and this computer's \
+                             internet connection; the server keeps trying."
+                        );
+                        set(app, Way::Relay, Reach::Problem(message));
+                    }
+                    Status::Refused { message } => {
+                        let message = format!("The relay refused the name “{name}”: {message}.");
+                        app.reach.write().unwrap_or_else(PoisonError::into_inner).relay = None;
+                        set(app, Way::Relay, Reach::Problem(message));
+                    }
+                    Status::Online { host, port } => {
                         if tls.is_none() {
-                            match tls::acceptor(&app, Some(&host)) {
+                            match tls::acceptor(app, Some(&host), Way::RelayCertificate) {
                                 Ok(acceptor) => tls = acceptor,
-                                Err(error) => return set(&app, Reach::Problem(error.to_string())),
+                                Err(error) => {
+                                    set(app, Way::Relay, Reach::Problem(error.to_string()));
+                                    continue;
+                                }
                             }
                         }
-                        let mut reach = app.reach.write().unwrap_or_else(PoisonError::into_inner);
-                        *reach = Reachability { state: Reach::Online(Ack {}), relay_host: Some(host) };
+                        let origin = match port {
+                            443 => format!("https://{host}"),
+                            port => format!("https://{host}:{port}"),
+                        };
+                        app.reach.write().unwrap_or_else(PoisonError::into_inner).relay = Some(origin);
+                        set(app, Way::Relay, Reach::Online(Ack {}));
                     }
                 }
             }
             accepted = client.accept() => {
-                let Ok((stream, mut address)) = accepted else { return };
-                // The relay reports the visitor's address; it must never pass for this computer.
-                if address.ip().is_loopback() {
-                    address.set_ip(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-                }
-                let (Some(tls), Ok(permit)) = (tls.clone(), Arc::clone(&slots).try_acquire_owned()) else { continue };
-                hand_over(permit, to.clone(), address, async move {
-                    let stream: Io = Box::new(tls.accept(stream).await?);
-                    Ok::<_, io::Error>(stream)
+                let Ok((stream, address)) = accepted else { return };
+                let (Some(tls), Ok(permit)) = (tls.clone(), Arc::clone(slots).try_acquire_owned()) else { continue };
+                hand_over(permit, to.clone(), visitor_address(address), async move {
+                    let (stream, certificate) = tls::accept(&tls, stream).await?;
+                    Ok((Box::new(stream) as Io, certificate))
                 });
             }
         }
     }
 }
 
+/// Keeps a tunnel under the first org's name, following it when that changes.
+async fn tunnel(app: Arc<App>, relay: String, options: Options, slots: Arc<Semaphore>, to: Sender) {
+    loop {
+        let Some(name) = relay_name(&app).await else {
+            let message =
+                "The relay address is named after your first org. Make an org to get one."
+                    .to_owned();
+            set(&app, Way::Relay, Reach::Problem(message));
+            sleep(ORG_POLL).await;
+            continue;
+        };
+        set(&app, Way::Relay, Reach::Connecting(Ack {}));
+        let config = TunnelConfig {
+            relay: relay.clone(),
+            server_key: app.key.signing_key().clone(),
+            name: name.clone(),
+        };
+        let client = Client::connect_with(config, options.clone());
+        let renamed = async {
+            while relay_name(&app).await.as_ref() == Some(&name) {
+                sleep(ORG_POLL).await;
+            }
+        };
+        tokio::select! {
+            () = relayed(&app, &client, &name, &slots, &to) => return,
+            () = renamed => {}
+        }
+        app.reach
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .relay = None;
+        set(&app, Way::RelayCertificate, Reach::LocalOnly(Ack {}));
+    }
+}
+
 /// Serves `router` on the configured address and, when set, through the relay.
 pub async fn serve(app: Arc<App>, router: Router<()>) -> Result<(), Error> {
+    serve_with(app, router, Options::default()).await
+}
+
+/// [`serve`], with the tunnel's options chosen by code: tests trust their own relay this way.
+pub async fn serve_with(app: Arc<App>, router: Router<()>, options: Options) -> Result<(), Error> {
     let listener = TcpListener::bind(&app.cfg.listen).await?;
     let local = listener.local_addr()?;
-    let tls = tls::acceptor(&app, app.cfg.domain.as_deref())?;
-    match (&app.cfg.domain, &app.cfg.certificate) {
-        (Some(_), Some(Certificate::Automatic(_))) => set(&app, Reach::Connecting(Ack {})),
-        (Some(_), _) => set(&app, Reach::Online(Ack {})),
-        (None, _) => {}
+    let domain = app.cfg.domain.as_deref();
+    if domain.is_some() {
+        set(&app, Way::Domain, Reach::Online(Ack {}));
     }
+    let tls = tls::acceptor(&app, domain, Way::DomainCertificate)?;
     let (to, accepted) = mpsc::channel(64);
     let slots = Arc::new(Semaphore::new(HANDSHAKES));
     let plain_for_all = app.cfg.certificate.is_none() && app.cfg.plain_http_for_others;
-    tokio::spawn(listen(
+    // Dropping this future stops the listener and the tunnel with it.
+    let mut ways = JoinSet::new();
+    ways.spawn(listen(
         listener,
         tls,
         plain_for_all,
@@ -268,21 +408,81 @@ pub async fn serve(app: Arc<App>, router: Router<()>) -> Result<(), Error> {
         to.clone(),
     ));
     if let Some(relay) = app.cfg.relay.clone() {
-        tokio::spawn(tunnel(Arc::clone(&app), relay, slots, to));
+        ways.spawn(tunnel(Arc::clone(&app), relay, options, slots, to));
     }
     log::info!("listening on {local}");
-    // `tap_io` is what lets a listener of our own carry the visitor's address into `ConnectInfo`.
-    let incoming = Incoming {
-        accepted,
-        local,
-        cap: Arc::default(),
-        bps: app.cfg.bandwidth_bps,
-    }
-    .tap_io(|_| {});
+    let local = Peer {
+        address: local,
+        certificate: CertHash::default(),
+    };
+    let router = router.layer(middleware::from_fn(arrived));
     axum::serve(
-        incoming,
-        router.into_make_service_with_connect_info::<SocketAddr>(),
+        Incoming {
+            accepted,
+            local,
+            cap: Arc::default(),
+            bps: app.cfg.bandwidth_bps,
+        },
+        router.into_make_service_with_connect_info::<Peer>(),
     )
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_relayed_address_never_passes_for_this_computer() {
+        for (reported, taken) in [
+            ("127.0.0.1:9", "0.0.0.0:9"),
+            ("127.9.9.9:9", "0.0.0.0:9"),
+            ("[::1]:9", "0.0.0.0:9"),
+            ("[::ffff:127.0.0.1]:9", "0.0.0.0:9"),
+            ("[::ffff:203.0.113.5]:9", "203.0.113.5:9"),
+            ("203.0.113.5:9", "203.0.113.5:9"),
+            ("192.168.1.2:9", "192.168.1.2:9"),
+            ("[2001:db8::7]:9", "[2001:db8::7]:9"),
+        ] {
+            let address = visitor_address(reported.parse().expect("an address"));
+            assert_eq!(address, taken.parse().expect("an address"), "{reported}");
+            assert!(!address.ip().to_canonical().is_loopback(), "{reported}");
+        }
+    }
+
+    #[test]
+    fn the_worst_news_is_shown() {
+        let problem = Reach::Problem("x".into());
+        let ordered = [
+            Reach::LocalOnly(Ack {}),
+            Reach::Online(Ack {}),
+            Reach::Connecting(Ack {}),
+            problem,
+        ];
+        for pair in ordered.windows(2) {
+            assert!(weight(&pair[0]) < weight(&pair[1]), "{pair:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_local_invite_is_warned_about() {
+        for (addresses, warned) in [
+            (&["http://localhost:8443"][..], true),
+            (&["https://chat.example.org"][..], false),
+            (&["https://potato.relay.example.org:8443"][..], false),
+        ] {
+            assert_eq!(
+                invite_warning(
+                    &addresses
+                        .iter()
+                        .map(|a| (*a).to_owned())
+                        .collect::<Vec<_>>()
+                )
+                .is_some(),
+                warned,
+                "{addresses:?}"
+            );
+        }
+    }
 }

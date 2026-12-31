@@ -35,7 +35,6 @@ pub struct App {
     pub reach: RwLock<Reachability>,
     pub(crate) links: Links,
     pub(crate) policies: RwLock<HashMap<[u8; 16], Arc<Policy>>>,
-    tls_cert_sha256: RwLock<[u8; 32]>,
     clock_offset_ms: AtomicI64,
 }
 
@@ -69,7 +68,6 @@ impl App {
             reach: RwLock::default(),
             links: Links::default(),
             policies: RwLock::default(),
-            tls_cert_sha256: RwLock::new([0; 32]),
             clock_offset_ms: AtomicI64::new(0),
         }))
     }
@@ -86,21 +84,6 @@ impl App {
 
     pub fn rate(&self, name: &'static str, key: &[u8], rate: Rate) -> Result<(), Error> {
         self.limits.check(name, key, rate, self.now())
-    }
-
-    /// The hash of the certificate this process serves; all zeros when TLS ends elsewhere.
-    pub fn tls_cert_sha256(&self) -> [u8; 32] {
-        *self
-            .tls_cert_sha256
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-    }
-
-    pub fn set_tls_cert_sha256(&self, hash: [u8; 32]) {
-        *self
-            .tls_cert_sha256
-            .write()
-            .unwrap_or_else(PoisonError::into_inner) = hash;
     }
 }
 

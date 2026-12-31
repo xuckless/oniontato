@@ -5988,6 +5988,7 @@ dependencies = [
  "oniontato-media",
  "oniontato-policy",
  "oniontato-protocol",
+ "rcgen",
  "reqwest",
  "rusqlite",
  "rustls",
@@ -5998,6 +5999,7 @@ dependencies = [
  "thiserror 2.0.28",
  "tokio",
  "tokio-tungstenite 0.28.0",
+ "webpki-roots 1.0.12",
  "zeroize",
 ]
 
@@ -6150,6 +6152,7 @@ dependencies = [
  "oniontato-protocol",
  "oniontato-tunnel",
  "prost",
+ "rcgen",
  "reqwest",
  "rusqlite",
  "rustls",
@@ -8490,7 +8493,6 @@ checksum = "583c44c2a24fa99b42f798a62fb22a13ec819d1d381d58a424453ebfda8e724e"
 dependencies = [
  "aws-lc-rs",
  "pem",
- "ring",
  "rustls-pki-types",
  "time",
  "x509-parser",
@@ -11795,7 +11797,6 @@ dependencies = [
  "lazy_static",
  "nom 7.1.3",
  "oid-registry",
- "ring",
  "rusticata-macros",
  "thiserror 2.0.28",
  "time",

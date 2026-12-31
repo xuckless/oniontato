@@ -12,14 +12,13 @@ use oniontato_protocol::{
     self as protocol, ErrorCode, address, client_frame, prost::Message as _, server_frame,
 };
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use tokio::{
     net::TcpStream,
     sync::{Notify, mpsc, oneshot, watch},
     time::{Instant, timeout},
 };
 use tokio_tungstenite::{
-    MaybeTlsStream, WebSocketStream,
+    Connector, MaybeTlsStream, WebSocketStream,
     tungstenite::{
         Message,
         client::IntoClientRequest as _,
@@ -71,6 +70,8 @@ pub(crate) struct Greeted {
     pub address: String,
     pub challenge: protocol::Challenge,
     pub client_nonce: [u8; 32],
+    /// Its certificate is good only because it signed it: what else goes to `address` must show the same.
+    pub pin: Option<trust::Pin>,
 }
 
 fn offline<E>(_: E) -> Error {
@@ -94,23 +95,20 @@ pub(crate) async fn greet(
             // Some proxies turn away whoever does not name themselves. No version, no platform.
             let agent = HeaderValue::from_static(trust::AGENT);
             request.headers_mut().insert(USER_AGENT, agent);
+            let (config, unproven) = trust::socket()?;
             let (ws, _) = tokio_tungstenite::connect_async_tls_with_config(
                 request,
                 None,
                 false,
-                trust::connector(),
+                Some(Connector::Rustls(Arc::new(config))),
             )
             .await
             .map_err(offline)?;
-            let certificate: Option<[u8; 32]> = match ws.get_ref() {
-                MaybeTlsStream::Rustls(tls) => tls
-                    .get_ref()
-                    .1
-                    .peer_certificates()
-                    .and_then(|c| c.first())
-                    .map(|c| Sha256::digest(c).into()),
+            let certificate = match ws.get_ref() {
+                MaybeTlsStream::Rustls(tls) => tls.get_ref().1.peer_certificates(),
                 _ => None,
             };
+            let shown = trust::shown(certificate.and_then(|c| c.first()), &unproven);
             let mut socket = Socket { ws, last_id: 0 };
             let client_nonce = random::<32>()?;
             let hello = protocol::Hello {
@@ -124,19 +122,14 @@ pub(crate) async fn greet(
                 Challenge
             )?;
             oniontato_crypto::verify_server_hello(&challenge, &client_nonce, server_key, address)?;
-            if let Some(served) = certificate
-                && !challenge.tls_cert_sha256.is_empty()
-                && served[..] != challenge.tls_cert_sha256[..]
-            {
-                return Err(Error::Invalid(
-                    "The server's certificate is not the one it signed.",
-                ));
-            }
+            // Until here nothing but `Hello` was said.
+            let pin = shown.proven_by(&challenge.tls_cert_sha256)?;
             Ok(Greeted {
                 socket,
                 address: address.clone(),
                 challenge,
                 client_nonce,
+                pin,
             })
         };
         match timeout(CONNECT, attempt)
@@ -251,6 +244,8 @@ pub(crate) struct Request {
 #[derive(Clone)]
 pub(crate) struct Live {
     address: String,
+    /// For file transfers to `address`: it accepts the certificate the socket to it accepted.
+    http: reqwest::Client,
 }
 
 /// The effects' side of the connection. Clones share it.
@@ -301,6 +296,7 @@ impl Conn {
         let (conn, mut wire) = Self::new();
         wire.live.send_replace(Some(Live {
             address: String::new(),
+            http: trust::http(),
         }));
         tokio::spawn(async move {
             while let Some(request) = wire.requests.recv().await {
@@ -357,6 +353,13 @@ impl Conn {
             .unwrap_or_default()
     }
 
+    /// Where files go, and the client that takes them there.
+    pub(crate) fn files(&self) -> Result<(String, reqwest::Client), Error> {
+        let live = self.live.borrow();
+        let live = live.as_ref().ok_or(Error::Offline)?;
+        Ok((live.address.clone(), live.http.clone()))
+    }
+
     /// The server is to be looked for at these addresses, now.
     pub(crate) fn move_to(&self, addresses: Vec<String>) {
         self.moved.send_replace(addresses);
@@ -375,6 +378,8 @@ pub(crate) struct Link {
     pub core: Arc<Mutex<Core>>,
     pub emit: Emit,
     pub jobs: mpsc::UnboundedSender<Job>,
+    /// For file transfers where the web's authorities vouch for the server.
+    pub http: reqwest::Client,
 }
 
 /// Resumes with the saved token, else signs the challenge. None: an admin has yet to let this device in.
@@ -602,8 +607,13 @@ impl Link {
         };
         self.facts.token.clone_from(&session.token);
         self.facts.learn(&session.addresses);
+        let http = match greeted.pin.take() {
+            Some(pin) => trust::pinned_http(pin)?,
+            None => self.http.clone(),
+        };
         wire.live.send_replace(Some(Live {
             address: greeted.address.clone(),
+            http,
         }));
         self.report(Connection::Online);
         let _ = self.jobs.send(Job::Connected(
@@ -669,6 +679,7 @@ mod tests {
     async fn an_unanswered_request_starts_a_new_connection() {
         let live = Live {
             address: String::new(),
+            http: trust::http(),
         };
         for (online, reconnects) in [(true, true), (false, false)] {
             let (conn, mut wire) = Conn::new();

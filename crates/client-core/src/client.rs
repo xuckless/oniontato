@@ -352,7 +352,6 @@ impl Engine {
             db,
             core,
             emit: self.emit.clone(),
-            http: self.http.clone(),
             dir: self.config.data_dir.clone(),
             media: self.media.clone(),
             states: self.publish.subscribe(),
@@ -381,6 +380,7 @@ impl Engine {
             core: ctx.core.clone(),
             emit: self.emit.clone(),
             jobs: jobs.clone(),
+            http: self.http.clone(),
         };
         let tasks = [
             tokio::spawn(link.run(wire)).abort_handle(),

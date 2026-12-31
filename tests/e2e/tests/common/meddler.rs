@@ -2,10 +2,9 @@
 
 use std::sync::{Arc, Mutex};
 
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use futures::{SinkExt as _, StreamExt as _};
 use oniontato_protocol::{
-    Event, Events, InviteLink, ServerFrame, WS_PATH, prost::Message as _, server_frame::Body,
+    Event, Events, ServerFrame, WS_PATH, prost::Message as _, server_frame::Body,
 };
 use tokio::{
     net::{TcpListener, TcpStream},
@@ -13,8 +12,6 @@ use tokio::{
     task::JoinHandle,
 };
 use tokio_tungstenite::{accept_async, connect_async, tungstenite::Message};
-
-const LINK: &str = "oniontato://join/";
 
 pub enum Verdict {
     Pass,
@@ -68,12 +65,7 @@ impl Proxy {
 
     /// The same invite, leading here.
     pub fn through(&self, link: &str) -> String {
-        let bytes = URL_SAFE_NO_PAD
-            .decode(link.strip_prefix(LINK).unwrap())
-            .unwrap();
-        let mut invite = InviteLink::decode(bytes.as_slice()).unwrap();
-        invite.addresses = vec![self.address.clone()];
-        format!("{LINK}{}", URL_SAFE_NO_PAD.encode(invite.encode_to_vec()))
+        super::readdressed(link, &self.address)
     }
 
     /// Judges, and may change, every frame from the server from now on.

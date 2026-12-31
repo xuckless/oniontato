@@ -6,6 +6,7 @@ pub mod meddler;
 
 use std::{path::Path, sync::Arc, time::Duration};
 
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use futures::StreamExt as _;
 use oniontato_admin_api::{
     ApiError, CONTENT_TYPE, CreatedInvite, CreatedOrg, NewInvite, NewOrg, prost::Message as Proto,
@@ -19,6 +20,7 @@ use oniontato_client_core::{
     },
 };
 use oniontato_policy::Value as Setting;
+use oniontato_protocol::InviteLink;
 use oniontato_server::{
     App, Db, admin,
     config::Config,
@@ -274,6 +276,15 @@ pub async fn admin_at<T: Proto + Default>(
         true => Ok(T::decode(bytes).unwrap()),
         false => Err((status.as_u16(), ApiError::decode(bytes).unwrap())),
     }
+}
+
+/// The same invite, leading to `address` and nowhere else.
+pub fn readdressed(link: &str, address: &str) -> String {
+    const PREFIX: &str = "oniontato://join/";
+    let code = link.strip_prefix(PREFIX).unwrap();
+    let mut invite = InviteLink::decode(URL_SAFE_NO_PAD.decode(code).unwrap().as_slice()).unwrap();
+    invite.addresses = vec![address.to_owned()];
+    format!("{PREFIX}{}", URL_SAFE_NO_PAD.encode(invite.encode_to_vec()))
 }
 
 pub fn free_port() -> u16 {

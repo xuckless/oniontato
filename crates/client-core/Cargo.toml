@@ -32,6 +32,7 @@ sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true
+webpki-roots.workspace = true
 zeroize.workspace = true
 
 [features]
@@ -41,5 +42,6 @@ fixtures = []
 test-roots = []
 
 [dev-dependencies]
+rcgen.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

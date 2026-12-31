@@ -1,0 +1,402 @@
+//! A server without a domain: its own certificate, which no authority vouches for and only its signature makes good.
+
+mod common;
+
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use common::{PATIENCE, Person, Seat, Server, free_port, readdressed};
+use futures::{SinkExt as _, StreamExt as _};
+use oniontato_client_core::action::OrgAction;
+use oniontato_client_core::state::{Body, Join, Message, Transfer};
+use oniontato_client_core::{Action, Id};
+use oniontato_protocol::{ClientFrame, WS_PATH, client_frame, prost::Message as _};
+use rcgen::{CertificateParams, KeyPair};
+use rustls::pki_types::pem::PemObject as _;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::{JoinHandle, JoinSet};
+use tokio_rustls::{TlsAcceptor, TlsConnector};
+use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+use tokio_tungstenite::{accept_async, client_async, tungstenite::Message as Frame};
+
+/// The server's own certificate, as it keeps it.
+const OWN_CERTIFICATE: &str = "own-cert.pem";
+
+fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+}
+
+/// TLS as somebody else would speak it: a certificate of their own, for the same address.
+fn somebody_else() -> TlsAcceptor {
+    let key = KeyPair::generate().unwrap();
+    let certificate = CertificateParams::new(["127.0.0.1".to_owned()])
+        .unwrap()
+        .self_signed(&key)
+        .unwrap();
+    let config = rustls::ServerConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![certificate.der().clone()],
+            PrivateKeyDer::from_pem(
+                rustls::pki_types::pem::SectionKind::PrivateKey,
+                key.serialize_der(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    TlsAcceptor::from(Arc::new(config))
+}
+
+fn content(message: &Message) -> Option<(Id, &Transfer)> {
+    match &message.body {
+        Body::Text { files, .. } => files.first().map(|file| (file.id, &file.transfer)),
+        _ => None,
+    }
+}
+
+/// `from` sends a file in the direct chat with `to`, who downloads it and finds it unchanged.
+async fn a_file_arrives(from: &Seat, to: &Seat, names: [&'static str; 2], text: &str) {
+    let [from_name, to_name] = names;
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("recipe.txt");
+    std::fs::write(&path, text).unwrap();
+    let direct = from.direct(to_name).await;
+    from.act(OrgAction::Send {
+        conversation: direct,
+        text: text.into(),
+        reply_to: None,
+        files: vec![path],
+    });
+    assert_eq!(to.direct(from_name).await, direct);
+    let message = to.reads(direct, text).await;
+    let (file, _) = content(&message).unwrap();
+    to.act(OrgAction::Download {
+        conversation: direct,
+        message: message.key,
+        file,
+    });
+    let kept = to
+        .sees("the download", |a| {
+            let messages = &a.timelines.get(&direct)?.messages;
+            match messages
+                .iter()
+                .find_map(|m| content(m).filter(|c| c.0 == file))?
+                .1
+            {
+                Transfer::Local(kept) => Some(kept.clone()),
+                _ => None,
+            }
+        })
+        .await;
+    assert_eq!(std::fs::read_to_string(kept).unwrap(), text);
+}
+
+/// Chat and files, at an address nothing but the server's own signature vouches for, also after a restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_without_a_domain_is_reached_at_its_address() {
+    for host in ["127.0.0.1", "[::1]"] {
+        let dir = tempfile::tempdir().unwrap();
+        let port = free_port();
+        let listen = format!("{host}:{port}");
+        let mut server = Server::start_in(
+            dir,
+            port,
+            |config, _| config.0.listen = listen.clone(),
+            Default::default(),
+        )
+        .await;
+        let origin = format!("https://{listen}");
+        let ann = Seat::new("ann", readdressed(&server.org("home").await, &origin)).await;
+        let ben = Seat::new("ben", readdressed(&server.invite("home").await, &origin)).await;
+        a_file_arrives(&ann, &ben, ["ann", "ben"], "boil, then mash").await;
+        let certificate = read(server.dir.path());
+        server.restart().await;
+        assert_eq!(
+            read(server.dir.path()),
+            certificate,
+            "it keeps its certificate"
+        );
+        a_file_arrives(&ben, &ann, ["ben", "ann"], "salt to taste").await;
+    }
+}
+
+fn read(dir: &Path) -> Vec<u8> {
+    std::fs::read(dir.join(OWN_CERTIFICATE)).unwrap()
+}
+
+/// How the one in between gets what it shows the app.
+#[derive(Clone, Copy)]
+enum Behind {
+    /// TLS to the server too, so the server signs its own certificate.
+    Tls,
+    /// Plain, as a proxy on the server's computer: the server signs no certificate.
+    Forwarded,
+    /// Plain, saying nothing.
+    Plain,
+}
+
+/// Somebody between the app and the server, with a certificate of their own. They keep what the app sent them.
+struct Between {
+    origin: String,
+    heard: Arc<Mutex<Vec<client_frame::Body>>>,
+    task: JoinHandle<()>,
+}
+
+impl Drop for Between {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl Between {
+    async fn start(server: &Server, behind: Behind) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("https://{}", listener.local_addr().unwrap());
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let (to, dir) = (server.app.cfg.listen.clone(), server.dir.path().to_owned());
+        let tls = somebody_else();
+        let task = tokio::spawn({
+            let heard = heard.clone();
+            async move {
+                let mut open = JoinSet::new();
+                while let Ok((app, _)) = listener.accept().await {
+                    let (tls, to, dir, heard) =
+                        (tls.clone(), to.clone(), dir.clone(), heard.clone());
+                    open.spawn(async move {
+                        let app = accept_async(tls.accept(app).await.unwrap()).await.unwrap();
+                        let tcp = TcpStream::connect(&to).await.unwrap();
+                        let mut request =
+                            format!("ws://{to}{WS_PATH}").into_client_request().unwrap();
+                        match behind {
+                            Behind::Tls => {
+                                let mut roots = rustls::RootCertStore::empty();
+                                let own = CertificateDer::from_pem_slice(&read(&dir)).unwrap();
+                                roots.add(own).unwrap();
+                                let config =
+                                    rustls::ClientConfig::builder_with_provider(provider())
+                                        .with_safe_default_protocol_versions()
+                                        .unwrap()
+                                        .with_root_certificates(roots)
+                                        .with_no_client_auth();
+                                let name = ServerName::try_from("oniontato.invalid").unwrap();
+                                let tls = TlsConnector::from(Arc::new(config));
+                                let server = tls.connect(name, tcp).await.unwrap();
+                                carry(app, client_async(request, server).await.unwrap().0, heard)
+                                    .await;
+                            }
+                            Behind::Forwarded | Behind::Plain => {
+                                if matches!(behind, Behind::Forwarded) {
+                                    let visitor = "203.0.113.7".parse().unwrap();
+                                    request.headers_mut().insert("x-forwarded-for", visitor);
+                                }
+                                carry(app, client_async(request, tcp).await.unwrap().0, heard)
+                                    .await;
+                            }
+                        }
+                    });
+                }
+            }
+        });
+        Self {
+            origin,
+            heard,
+            task,
+        }
+    }
+}
+
+async fn carry<A, B>(
+    mut app: tokio_tungstenite::WebSocketStream<A>,
+    mut server: tokio_tungstenite::WebSocketStream<B>,
+    heard: Arc<Mutex<Vec<client_frame::Body>>>,
+) where
+    A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    loop {
+        tokio::select! {
+            up = app.next() => {
+                let Some(Ok(Frame::Binary(bytes))) = up else { return };
+                let frame = ClientFrame::decode(bytes.clone()).unwrap();
+                heard.lock().unwrap().extend(frame.body);
+                server.send(Frame::Binary(bytes)).await.unwrap();
+            }
+            down = server.next() => {
+                let Some(Ok(down)) = down else { return };
+                // The app may be gone already.
+                if app.send(down).await.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Why joining failed. Nothing of an account stays.
+async fn refused(link: String) -> String {
+    let person = Person::new("eve");
+    person.client.send(Action::Join {
+        link,
+        username: "eve".into(),
+        display_name: "eve".into(),
+        rules: String::new(),
+        session_only: false,
+    });
+    let why = person
+        .until("the refusal", |s| match &s.join {
+            Join::Preview { problem, .. } => problem.clone(),
+            Join::Failed { message } => Some(message.clone()),
+            _ => None,
+        })
+        .await;
+    assert!(person.client.state().accounts.is_empty());
+    why
+}
+
+/// An unknown certificate is good only when the server signed that very one, and only for an address. Until then the
+/// app says hello and nothing else: no invite code, no name, no key.
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_in_between_passes_for_the_server() {
+    const SIGNED: &str = "not the one it signed";
+    let server = Server::start().await;
+    let link = server.org("home").await;
+    for (name, behind) in [
+        ("TLS on both sides", Behind::Tls),
+        ("a proxy the server knows of: no hash", Behind::Forwarded),
+        ("plain behind: no hash", Behind::Plain),
+    ] {
+        let between = Between::start(&server, behind).await;
+        let why = refused(readdressed(&link, &between.origin)).await;
+        assert!(why.contains(SIGNED), "{name}: {why}");
+        let heard = between.heard.lock().unwrap();
+        let hello = |frame: &client_frame::Body| matches!(frame, client_frame::Body::Hello(_));
+        assert!(
+            !heard.is_empty() && heard.iter().all(hello),
+            "{name}: {heard:?}"
+        );
+    }
+    // A name has authorities to vouch for it: an unknown certificate stays refused.
+    let port = server.app.cfg.listen.parse::<SocketAddr>().unwrap().port();
+    let why = refused(readdressed(&link, &format!("https://localhost:{port}"))).await;
+    assert!(why.contains("Not connected"), "{why}");
+}
+
+/// Passes everything through, until told to answer new connections itself.
+struct Swapping {
+    origin: String,
+    swapped: Arc<AtomicBool>,
+    /// What the app said under the swapped certificate.
+    taken: Arc<Mutex<Vec<u8>>>,
+    /// How often it came.
+    tried: Arc<Mutex<u32>>,
+    task: JoinHandle<()>,
+}
+
+impl Drop for Swapping {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl Swapping {
+    async fn start(server: &Server) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("https://{}", listener.local_addr().unwrap());
+        let swapped = Arc::new(AtomicBool::new(false));
+        let taken = Arc::new(Mutex::new(Vec::new()));
+        let tried = Arc::new(Mutex::new(0));
+        let (to, tls) = (server.app.cfg.listen.clone(), somebody_else());
+        let task = tokio::spawn({
+            let (swapped, taken, tried) = (swapped.clone(), taken.clone(), tried.clone());
+            async move {
+                let mut open = JoinSet::new();
+                while let Ok((mut app, _)) = listener.accept().await {
+                    if !swapped.load(Ordering::SeqCst) {
+                        let to = to.clone();
+                        open.spawn(async move {
+                            let mut server = TcpStream::connect(to).await.unwrap();
+                            let _ = tokio::io::copy_bidirectional(&mut app, &mut server).await;
+                        });
+                        continue;
+                    }
+                    let (tls, taken, tried) = (tls.clone(), taken.clone(), tried.clone());
+                    open.spawn(async move {
+                        if let Ok(mut app) = tls.accept(app).await {
+                            let mut said = [0; 1024];
+                            if let Ok(read) = app.read(&mut said).await {
+                                taken.lock().unwrap().extend_from_slice(&said[..read]);
+                            }
+                            let _ = app.shutdown().await;
+                        }
+                        *tried.lock().unwrap() += 1;
+                    });
+                }
+            }
+        });
+        Self {
+            origin,
+            swapped,
+            taken,
+            tried,
+            task,
+        }
+    }
+}
+
+/// File transfers accept the certificate the socket proved and no other, up or down.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_transfer_to_a_swapped_certificate_says_nothing() {
+    let server = Server::start().await;
+    let between = Swapping::start(&server).await;
+    let origin = format!("https://{}", server.app.cfg.listen);
+    let ann = Seat::new("ann", readdressed(&server.org("home").await, &origin)).await;
+    let ben = Seat::new(
+        "ben",
+        readdressed(&server.invite("home").await, &between.origin),
+    )
+    .await;
+    let direct = ann.direct("ben").await;
+    assert_eq!(ben.direct("ann").await, direct);
+    // From here on, what ben's app opens ends at somebody else; his socket is open already.
+    between.swapped.store(true, Ordering::SeqCst);
+
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("recipe.txt");
+    std::fs::write(&path, "boil, then mash").unwrap();
+    let send = |text: &str| OrgAction::Send {
+        conversation: direct,
+        text: text.into(),
+        reply_to: None,
+        files: vec![path.clone()],
+    };
+    ann.act(send("down"));
+    let message = ben.reads(direct, "down").await;
+    let (file, _) = content(&message).unwrap();
+    ben.act(OrgAction::Download {
+        conversation: direct,
+        message: message.key,
+        file,
+    });
+    ben.sees("the download to fail", |a| {
+        let messages = &a.timelines.get(&direct)?.messages;
+        let message = messages.iter().find(|m| common::said(m) == Some("down"))?;
+        matches!(content(message)?.1, Transfer::Failed(_)).then_some(())
+    })
+    .await;
+    let before = *between.tried.lock().unwrap();
+    ben.act(send("up"));
+    tokio::time::timeout(PATIENCE, async {
+        while *between.tried.lock().unwrap() == before {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the upload tries");
+    assert_eq!(*between.taken.lock().unwrap(), b"");
+}

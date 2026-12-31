@@ -2,10 +2,11 @@
 
 #![allow(clippy::unwrap_used)]
 
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
-use oniontato_server::{App, config::Config, reach, router};
+use oniontato_admin_api::DashboardAccess;
+use oniontato_server::{App, admin, config::Config, reach, router};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
@@ -73,7 +74,7 @@ impl Server {
         }
     }
 
-    /// The status line of a plain HTTP request for `path`, or nothing when the server hangs up.
+    /// The status line of a plain HTTP request for `path`, or nothing when the server gives no HTTP answer.
     async fn plain(&self, host: IpAddr, path: &str) -> Option<String> {
         let mut stream = TcpStream::connect((host, self.port)).await.unwrap();
         let request =
@@ -85,7 +86,9 @@ impl Server {
         };
         let _ = timeout(PATIENCE, talk).await.expect("an end");
         let answer = String::from_utf8_lossy(&answer);
-        answer.lines().next().map(str::to_owned)
+        let line = answer.lines().next();
+        line.filter(|line| line.starts_with("HTTP/"))
+            .map(str::to_owned)
     }
 }
 
@@ -109,5 +112,31 @@ async fn only_this_computer_speaks_plain_http_unless_the_owner_says_otherwise() 
             ),
             None => assert_eq!(line, None, "{others} {host} {path}"),
         }
+    }
+}
+
+/// Without a domain the server makes its own certificate. TLS with it opens to others what a certificate of theirs
+/// would, but never the admin API.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_s_own_certificate_never_opens_the_admin_api() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let http = reqwest::Client::builder()
+        .danger_accept_invalid_certs(true)
+        .build()
+        .unwrap();
+    for (access, path, status) in [
+        (DashboardAccess::ThisComputer, FILE, 401),
+        (DashboardAccess::ThisComputer, "/admin/api/status", 403),
+        (DashboardAccess::Network, "/admin/api/status", 403),
+    ] {
+        let server = Server::start(|config| config.0.dashboard_access = access as i32).await;
+        let token = admin::token(server._dir.path()).unwrap();
+        let url = format!("https://{}{path}", SocketAddr::new(lan(), server.port));
+        let mut request = http.get(url);
+        if path != FILE {
+            request = request.bearer_auth(token);
+        }
+        let answer = request.send().await.unwrap();
+        assert_eq!(answer.status(), status, "{access:?} {path}");
     }
 }

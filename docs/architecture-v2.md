@@ -50,6 +50,15 @@ An invite link can list several addresses for one server (domain, the owner's ow
 order. A signed-in app is told where the server is reached now, keeps the new addresses ahead of the old ones and falls
 back on those. An app that was away while every address it knows stopped working can't find the server again by itself.
 
+### Without a domain
+
+A server with no certificate of its own makes one and keeps it in its data folder. No authority vouches for it, so the
+app accepts it only at an IP address, and only so: it notes the certificate, says `Hello` and nothing else, and goes on
+only if the server's signed answer, under the key pinned by the invite, names that very certificate. File transfers then
+accept that certificate and no other. The handshake's signature is checked as always, and no setting or link loosens
+this. A name with an unknown certificate is refused. The admin API is never opened to another computer by this
+certificate.
+
 ### Behind your own tunnel or proxy
 
 The owner enters the address people use (`public_origins`). `https://` anywhere; `http://` only for this computer and a

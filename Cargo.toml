@@ -64,6 +64,8 @@ tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
+# The web's authorities, as the socket and file transfers already had them. CDLA-Permissive-2.0, approved for this crate.
+webpki-roots = "1"
 zeroize = { version = "1.8", features = ["derive"] }
 
 # MLS
@@ -81,7 +83,7 @@ webrtc-util = { version = "0.12", default-features = false, features = ["conn", 
 
 # relay and tunnel
 clap = { version = "4", features = ["derive", "env"] }
-rcgen = "0.14"
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging"] }
 rustls-native-certs = "0.8"
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }

@@ -1630,7 +1630,6 @@ mod tests {
             db: Db::in_memory(&key).unwrap(),
             core: Arc::new(std::sync::Mutex::new(Core::open(&key, Vec::new()).unwrap())),
             emit: Emit(queue),
-            http: crate::trust::http(),
             dir: PathBuf::new(),
             media: Arc::default(),
             states: watch::channel(Arc::default()).1,

@@ -3,6 +3,9 @@
 //! Each connection carries the same three tracks from the start (microphone, camera, screen). One that is off is
 //! disabled: a microphone then sends silence, and a picture nothing at all, because its device is stopped. So nothing
 //! is ever negotiated again. (Taking the track off its sender instead crashes in libwebrtc 0.5.2's bindings.)
+//!
+//! Every sender and receiver has a frame cryptor (AES-GCM, a few header bytes of each frame left readable for the
+//! codec) on top of DTLS. libwebrtc 0.5.2's bindings leave its key at 128 bits.
 
 use std::collections::HashMap;
 use std::sync::{
@@ -16,6 +19,9 @@ use libwebrtc::RtcError;
 use libwebrtc::audio_track::RtcAudioTrack;
 use libwebrtc::ice_candidate::IceCandidate;
 use libwebrtc::media_stream_track::MediaStreamTrack;
+use libwebrtc::native::frame_cryptor::{
+    EncryptionAlgorithm, FrameCryptor, KeyDerivationAlgorithm, KeyProvider, KeyProviderOptions,
+};
 use libwebrtc::peer_connection::{
     AnswerOptions, OfferOptions, PeerConnection, PeerConnectionState, SignalingState,
 };
@@ -35,8 +41,8 @@ use tokio::task::JoinHandle;
 
 use crate::capture::{self, Capture, Device};
 use crate::{
-    CallMedia, Chosen, DeviceKind, Devices, Error, MediaConfig, MediaEvent, Signal, Source,
-    VideoFrame, Watch,
+    CallMedia, Chosen, DeviceKind, Devices, Error, LAST_KEY_OPENS, MediaConfig, MediaEvent, Signal,
+    Source, VideoFrame, Watch,
 };
 
 #[derive(Clone, Copy)]
@@ -61,6 +67,10 @@ const RETRY: [Duration; 4] = [
 ];
 /// Candidates held for a description that hasn't come; a connection has a dozen or so.
 const HELD: usize = 256;
+/// The key provider's name for our own key. A peer's is its device id in hex, which is never this.
+const OURS: &str = "ours";
+/// Keys the provider holds for each sender, and so how many epochs apart two share a place.
+const KEY_RING: u64 = 16;
 
 type Show = Arc<dyn Fn(VideoFrame) + Send + Sync>;
 type OnEvent = Arc<dyn Fn(MediaEvent) + Send + Sync>;
@@ -119,7 +129,15 @@ impl Shared {
 }
 
 enum Command {
-    Add { peer: Vec<u8>, offer: bool },
+    Add {
+        peer: Vec<u8>,
+        offer: bool,
+    },
+    Key {
+        sender: Option<Vec<u8>>,
+        epoch: u64,
+        key: [u8; 32],
+    },
     Remove(Vec<u8>),
     Description(Vec<u8>, SessionDescription),
     Candidate(Vec<u8>, IceCandidate),
@@ -213,7 +231,135 @@ fn hidden_description(sdp: &str) -> String {
         .collect()
 }
 
+/// The frame cryptors of one connection, one for each of its senders and receivers, in their order.
+#[derive(Default)]
+struct Cryptors {
+    sealing: Vec<FrameCryptor>,
+    opening: Vec<FrameCryptor>,
+}
+
+fn participant(sender: Option<&[u8]>) -> String {
+    sender.map_or_else(
+        || OURS.to_owned(),
+        |id| id.iter().map(|byte| format!("{byte:02x}")).collect(),
+    )
+}
+
+/// Where the key of an epoch goes, and what each frame says of its key.
+fn place(epoch: u64) -> i32 {
+    (epoch % KEY_RING) as i32
+}
+
+/// The keys frames are sealed and opened with, shared by every connection.
+struct Frames {
+    factory: PeerConnectionFactory,
+    keys: KeyProvider,
+    /// The newest epoch each participant has a key for.
+    epochs: HashMap<String, u64>,
+    /// Keys that the next has replaced, and until when they open.
+    retiring: Vec<(Instant, String, i32)>,
+    /// Only tests send and take clear frames, to show that the others refuse them.
+    encrypts: bool,
+}
+
+impl Frames {
+    fn new(factory: PeerConnectionFactory, encrypts: bool) -> Self {
+        let keys = KeyProvider::new(KeyProviderOptions {
+            shared_key: false,
+            // No key follows from the one before: each comes from the group.
+            ratchet_window_size: 0,
+            ratchet_salt: b"oniontato media".to_vec(),
+            // A frame that doesn't open is dropped, however many there are.
+            failure_tolerance: -1,
+            key_ring_size: KEY_RING as i32,
+            key_derivation_algorithm: KeyDerivationAlgorithm::HKDF,
+        });
+        Self {
+            factory,
+            keys,
+            epochs: HashMap::new(),
+            retiring: Vec::new(),
+            encrypts,
+        }
+    }
+
+    /// Where our own key is now. Before there is one, nothing is sealed there, and nothing is sent.
+    fn ours(&self) -> i32 {
+        self.epochs.get(OURS).map_or(0, |epoch| place(*epoch))
+    }
+
+    /// Gives every sender and receiver that has none yet its cryptor. Before anything flows: a frame passes through
+    /// encrypted or not at all, in both directions.
+    fn guard(&self, connection: &PeerConnection, peer: &[u8], cryptors: &mut Cryptors) {
+        if !self.encrypts {
+            return;
+        }
+        // Only our own tracks are sent; a sender without one has nothing to seal.
+        let senders = connection.senders().into_iter();
+        let senders = senders.filter(|sender| sender.track().is_some());
+        for sender in senders.skip(cryptors.sealing.len()) {
+            let cryptor = FrameCryptor::new_for_rtp_sender(
+                &self.factory,
+                OURS.to_owned(),
+                EncryptionAlgorithm::AesGcm,
+                self.keys.clone(),
+                sender,
+            );
+            cryptor.set_key_index(self.ours());
+            cryptor.set_enabled(true);
+            cryptors.sealing.push(cryptor);
+        }
+        for receiver in connection
+            .receivers()
+            .into_iter()
+            .skip(cryptors.opening.len())
+        {
+            let cryptor = FrameCryptor::new_for_rtp_receiver(
+                &self.factory,
+                participant(Some(peer)),
+                EncryptionAlgorithm::AesGcm,
+                self.keys.clone(),
+                receiver,
+            );
+            cryptor.set_enabled(true);
+            cryptors.opening.push(cryptor);
+        }
+    }
+
+    /// True: our own key has moved, and what seals must follow.
+    fn set(&mut self, sender: Option<&[u8]>, epoch: u64, key: [u8; 32]) -> bool {
+        let who = participant(sender);
+        let last = self.epochs.insert(who.clone(), epoch);
+        if last == Some(epoch) {
+            return false;
+        }
+        let at = place(epoch);
+        self.retiring
+            .retain(|(_, of, old)| (of, *old) != (&who, at));
+        if let Some(old) = last.map(place).filter(|old| *old != at) {
+            let until = Instant::now() + LAST_KEY_OPENS;
+            self.retiring.push((until, who.clone(), old));
+        }
+        self.keys.set_key(who, at, key.to_vec());
+        sender.is_none()
+    }
+
+    /// Takes the keys whose time is over out of use. The provider can only replace one, so with one nobody knows.
+    fn retire(&mut self, now: Instant) {
+        self.retiring.retain(|(until, who, at)| {
+            let mut unknown = [0; 32];
+            // Without randomness it stays for the next try.
+            let over = *until <= now && getrandom::getrandom(&mut unknown).is_ok();
+            if over {
+                self.keys.set_key(who.clone(), *at, unknown.to_vec());
+            }
+            !over
+        });
+    }
+}
+
 struct Peer {
+    cryptors: Cryptors,
     connection: PeerConnection,
     /// Whether this side makes the offers.
     offers: bool,
@@ -233,6 +379,7 @@ impl Drop for Peer {
 
 struct Mesh {
     factory: PeerConnectionFactory,
+    frames: Frames,
     rtc: RtcConfiguration,
     hide_address: bool,
     /// Height and frames each second, at most.
@@ -268,6 +415,7 @@ impl Mesh {
                     }
                 },
                 _ = levels.tick() => {
+                    self.frames.retire(Instant::now());
                     self.levels().await;
                     let peers: Vec<_> = self.peers.keys().cloned().collect();
                     for peer in peers {
@@ -284,6 +432,14 @@ impl Mesh {
     async fn take(&mut self, command: Command) -> Result<(), Error> {
         match command {
             Command::Add { peer, offer } => self.add(peer, offer).await?,
+            Command::Key { sender, epoch, key } => {
+                if self.frames.set(sender.as_deref(), epoch, key) {
+                    let at = self.frames.ours();
+                    for cryptor in self.peers.values().flat_map(|peer| &peer.cryptors.sealing) {
+                        cryptor.set_key_index(at);
+                    }
+                }
+            }
             Command::Remove(peer) => {
                 self.peers.remove(&peer);
             }
@@ -390,10 +546,13 @@ impl Mesh {
             .set_remote_description(description)
             .await
             .map_err(failed)?;
+        // Before we answer, so before anything can arrive, also on tracks we didn't ask for.
+        self.frames.guard(&peer.connection, &id, &mut peer.cryptors);
         if offered {
             // Only now: `add_track` takes over the transceivers the offer made.
             if matches!(peer.remote, Remote::Awaited(_)) {
                 Self::attach(&peer.connection, &self.tracks)?;
+                self.frames.guard(&peer.connection, &id, &mut peer.cryptors);
             }
             let answer = peer
                 .connection
@@ -454,7 +613,8 @@ impl Mesh {
             let stream = event.streams.first().map(|s| s.id()).unwrap_or_default();
             let _ = commands.send(Command::Remote(peer.clone(), event.track, stream));
         })));
-        let new = Peer {
+        let mut new = Peer {
+            cryptors: Cryptors::default(),
             connection,
             offers: offer,
             remote: Remote::Awaited(Vec::new()),
@@ -466,6 +626,7 @@ impl Mesh {
         };
         if offer {
             Self::attach(&new.connection, &self.tracks)?;
+            self.frames.guard(&new.connection, &id, &mut new.cryptors);
         }
         self.peers.insert(id.clone(), new);
         if offer {
@@ -625,6 +786,8 @@ fn speak_with(factory: &PeerConnectionFactory, name: Option<&String>) {
 /// What stands behind a call's tracks: this computer's devices, or in tests stand-ins.
 struct Backing {
     run: capture::Run,
+    /// False only in tests.
+    encrypts: bool,
     /// Made inside the engine's runtime.
     microphone: fn(&PeerConnectionFactory) -> RtcAudioTrack,
     microphones: fn(&PeerConnectionFactory) -> Vec<String>,
@@ -633,6 +796,7 @@ struct Backing {
 
 const REAL: Backing = Backing {
     run: capture::real,
+    encrypts: true,
     // The system's microphone and speakers, with libwebrtc's echo cancellation. Without them a call still shows video.
     microphone: |factory| {
         if factory.acquire_platform_adm() {
@@ -656,6 +820,7 @@ const REAL: Backing = Backing {
 #[cfg(any(test, feature = "synthetic"))]
 const SYNTHETIC: Backing = Backing {
     run: crate::synthetic::pictures,
+    encrypts: true,
     microphone: |factory| factory.create_audio_track(STREAMS[0], crate::synthetic::tone()),
     microphones: |_| crate::synthetic::names(),
     devices: |_| Devices {
@@ -683,6 +848,16 @@ pub fn engine(config: MediaConfig) -> Result<Box<dyn CallMedia>, Error> {
 #[cfg(any(test, feature = "synthetic"))]
 pub fn synthetic(config: MediaConfig) -> Result<Box<dyn CallMedia>, Error> {
     start(config, SYNTHETIC)
+}
+
+/// [`synthetic`] without frame encryption, as an engine that doesn't know it would be.
+#[cfg(test)]
+pub(crate) fn clear(config: MediaConfig) -> Result<Box<dyn CallMedia>, Error> {
+    let clear = Backing {
+        encrypts: false,
+        ..SYNTHETIC
+    };
+    start(config, clear)
 }
 
 fn start(config: MediaConfig, backing: Backing) -> Result<Box<dyn CallMedia>, Error> {
@@ -747,6 +922,7 @@ fn start(config: MediaConfig, backing: Backing) -> Result<Box<dyn CallMedia>, Er
     let shared = Arc::new(Shared::default());
     let or = |value: u32, fallback: u32| if value == 0 { fallback } else { value };
     let mesh = Mesh {
+        frames: Frames::new(factory.clone(), backing.encrypts),
         factory: factory.clone(),
         rtc,
         hide_address: config.relay_only,
@@ -820,6 +996,14 @@ impl CallMedia for Engine {
                 peer,
                 IceCandidate::parse(&sdp_mid, sdp_m_line_index, &candidate).map_err(unreadable)?,
             ),
+        })
+    }
+
+    fn set_key(&self, sender: Option<&[u8]>, epoch: u64, key: &[u8; 32]) -> Result<(), Error> {
+        self.send(Command::Key {
+            sender: sender.map(<[u8]>::to_vec),
+            epoch,
+            key: *key,
         })
     }
 

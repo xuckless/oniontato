@@ -23,11 +23,14 @@ use crate::{
 };
 
 const LINK_PREFIX: &str = "oniontato-link:";
-const LINK_HPKE: HpkeConfig = HpkeConfig(
-    HpkeKemType::DhKem25519,
+/// The bundle carries the account's private key past the server, so it gets the hybrid of ML-KEM-768 and X25519.
+pub(crate) const LINK_HPKE: HpkeConfig = HpkeConfig(
+    HpkeKemType::XWingKemDraft6,
     HpkeKdfType::HkdfSha256,
     HpkeAeadType::ChaCha20Poly1305,
 );
+/// An X-Wing public key.
+const LINK_KEY: usize = 1216;
 const MAX_LINK_CODE: usize = 4096;
 
 #[derive(Clone, PartialEq, Message, Zeroize, ZeroizeOnDrop)]
@@ -307,7 +310,7 @@ impl Core {
         let payload =
             LinkPayload::decode(bytes.as_slice()).map_err(|_| Error::InvalidInput("link code"))?;
         if payload.link_id.len() != 16
-            || payload.hpke_key.len() != 32
+            || payload.hpke_key.len() != LINK_KEY
             || payload.server_key.len() != 32
         {
             return Err(Error::InvalidInput("link code field lengths"));

@@ -31,6 +31,8 @@ impl Api {
         if url.scheme() != "https" && !local {
             return Err("Another computer must be reached over https.".to_owned());
         }
+        // Already installed is fine. Without it the client would have no TLS at all.
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let http = Client::builder()
             .connect_timeout(Duration::from_secs(5))
             // A backup answers only once it is written.
@@ -77,5 +79,21 @@ impl Api {
         }
         T::decode(bytes)
             .map_err(|error| plain(format!("The server's answer can't be read: {error}")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_dashboard_far_away_offers_the_post_quantum_exchange_first() {
+        Api::new("https://chat.example.com", "token").unwrap();
+        // What a client built without one of its own takes.
+        let provider = rustls::crypto::CryptoProvider::get_default().unwrap();
+        assert_eq!(
+            provider.kx_groups[0].name(),
+            rustls::NamedGroup::X25519MLKEM768
+        );
     }
 }

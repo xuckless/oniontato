@@ -68,6 +68,7 @@ async fn refresh(app: &App, org: [u8; 16]) -> Result<Arc<Policy>, Error> {
 
 /// After a change: everyone gets the settings as they are now.
 pub(crate) async fn publish(app: &App, org: [u8; 16]) -> Result<Arc<Policy>, Error> {
+    let _turn = app.publishing.lock().await;
     let policy = refresh(app, org).await?;
     app.registry
         .push_org(&org, server_frame::Body::Policy(wire(&policy)));

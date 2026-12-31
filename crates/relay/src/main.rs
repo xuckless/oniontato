@@ -1,4 +1,4 @@
-use std::net::SocketAddr;
+use std::net::{SocketAddr, UdpSocket};
 use std::path::PathBuf;
 
 use anyhow::Context;
@@ -46,6 +46,22 @@ enum Command {
     },
 }
 
+/// Completes when the process is asked to stop.
+async fn stopped() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let Ok(mut terminate) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = terminate.recv() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
@@ -66,7 +82,14 @@ async fn main() -> anyhow::Result<()> {
                 .await
                 .with_context(|| format!("can't listen on {listen}"))?;
             log::info!("relaying for {domain} on {listen}");
-            relay.serve(listener).await;
+            // Without it home servers come over TCP, as to a relay behind something that passes no UDP.
+            let udp = UdpSocket::bind(listen)
+                .inspect_err(|error| log::warn!("no QUIC, can't take UDP {listen}: {error}"))
+                .ok();
+            relay
+                .serve(listener, udp, stopped())
+                .await
+                .context("can't serve QUIC")?;
         }
     }
     Ok(())

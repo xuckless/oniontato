@@ -3,13 +3,20 @@
 //! [`Client::connect`] dials out, claims `<name>.<relay domain>` with the server's key and then hands every public
 //! connection to [`Client::accept`]. The bytes are exactly what the visitor sent: the home server does its own TLS, so
 //! the relay never holds a key that could read them. A lost connection is dialled again by itself.
+//!
+//! The connection is QUIC where UDP gets through, so that one visitor's lost packet holds up no other, and else TLS
+//! over TCP. Only the handshakes are raced: one of them registers.
+//! Dialling -> (QUIC, or TCP after [`Options::head_start`]) Registering -> Online -> (lost) Dialling.
+//! A QUIC connection that dies of silence makes the next attempt TCP alone, once.
 
 pub mod certs;
 pub mod mux;
 pub mod wire;
 
+use mux::Carrier;
+
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -21,7 +28,7 @@ use rustls::{ClientConfig, RootCertStore};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex, mpsc, watch};
-use tokio::task::JoinSet;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, timeout};
 use tokio_rustls::TlsConnector;
 use tokio_util::sync::{CancellationToken, DropGuard};
@@ -62,6 +69,8 @@ pub struct Options {
     pub refused_backoff: Duration,
     /// How often to ping. The connection counts as lost after three unanswered intervals.
     pub heartbeat: Duration,
+    /// How long QUIC has before TCP is tried beside it. None: TCP alone.
+    pub head_start: Option<Duration>,
 }
 
 impl Default for Options {
@@ -73,6 +82,7 @@ impl Default for Options {
             max_backoff: Duration::from_secs(30),
             refused_backoff: Duration::from_secs(300),
             heartbeat: Duration::from_secs(20),
+            head_start: Some(Duration::from_secs(2)),
         }
     }
 }
@@ -115,8 +125,13 @@ pub enum Error {
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// A visitor's connection, carried through the relay.
-#[derive(Debug)]
 pub struct TunnelStream(mux::MuxStream);
+
+impl std::fmt::Debug for TunnelStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TunnelStream")
+    }
+}
 
 impl AsyncRead for TunnelStream {
     fn poll_read(
@@ -148,11 +163,16 @@ impl AsyncWrite for TunnelStream {
 
 type Accepted = (TunnelStream, SocketAddr);
 
+/// How long either end of a tunnel, stopping, waits for what it has sent to arrive.
+pub const LAST_WORDS: Duration = Duration::from_secs(1);
+
 /// A tunnel that stays up. Dropping it closes it.
 #[derive(Debug)]
 pub struct Client {
     incoming: Mutex<mpsc::Receiver<Accepted>>,
     status: watch::Receiver<Status>,
+    closing: CancellationToken,
+    task: JoinHandle<()>,
     _stop: DropGuard,
 }
 
@@ -168,17 +188,31 @@ impl Client {
         let (status_tx, status_rx) = watch::channel(Status::Connecting);
         let stop = CancellationToken::new();
         let stopped = stop.clone();
-        tokio::spawn(async move {
+        let closing = CancellationToken::new();
+        let asked = closing.clone();
+        let task = tokio::spawn(async move {
             tokio::select! {
                 () = stopped.cancelled() => {}
-                () = run(config, options, incoming_tx, status_tx) => {}
+                () = run(config, options, incoming_tx, status_tx, asked) => {}
             }
         });
         Self {
             incoming: Mutex::new(incoming_rx),
             status: status_rx,
+            closing,
+            task,
             _stop: stop.drop_guard(),
         }
+    }
+
+    /// Closes it, once what the visitors' streams sent has arrived. Drop them first: it waits for them, shortly.
+    pub async fn close(mut self) {
+        self.closing.cancel();
+        // Whoever was never accepted is turned away, so that nobody waits for them.
+        self.incoming.get_mut().close();
+        while self.incoming.get_mut().try_recv().is_ok() {}
+        // An error means the task is gone already.
+        let _ = (&mut self.task).await;
     }
 
     /// The next visitor and their address. Waits across reconnects.
@@ -229,6 +263,7 @@ async fn run(
     options: Options,
     incoming: mpsc::Sender<Accepted>,
     status: watch::Sender<Status>,
+    closing: CancellationToken,
 ) {
     let problem = |error: &Error| {
         let message = error.to_string();
@@ -257,24 +292,55 @@ async fn run(
         Err(error) => return problem(&error),
     };
 
-    let mut backoff = options.min_backoff;
-    while !incoming.is_closed() {
+    let quic = match quinn::crypto::rustls::QuicClientConfig::try_from(tls.as_ref().clone()) {
+        Ok(crypto) => Arc::new(crypto),
+        Err(_) => return problem(&Error::Config("this system can't make a QUIC connection")),
+    };
+    let mut link = Link {
+        config,
+        options,
+        relay,
+        tls,
+        quic,
+        incoming,
+        status: &status,
+        closing: closing.clone(),
+    };
+
+    let mut backoff = link.options.min_backoff;
+    let mut head_start = link.options.head_start;
+    while !link.incoming.is_closed() && !closing.is_cancelled() {
         let started = Instant::now();
-        let Err(error) = connected(&config, &options, &relay, &tls, &incoming, &status).await;
+        let mut over = None;
+        let Err(error) = link.connected(head_start, &mut over).await;
+        if closing.is_cancelled() {
+            break;
+        }
         log::info!("tunnel down: {error}");
         problem(&error);
+        // TCP next, once, after QUIC on which nothing came through any more: still open then, or closed by this end
+        // for want of an answer, rather than ended by the relay.
+        let silent = matches!(error, Error::Lost | Error::Io(_))
+            && over.is_some_and(|quic| {
+                use quinn::ConnectionError::{LocallyClosed, TimedOut};
+                matches!(quic.close_reason(), None | Some(TimedOut | LocallyClosed))
+            });
+        head_start = link.options.head_start.filter(|_| !silent);
         // A connection that lasted a while starts the backoff over.
-        if started.elapsed() > options.max_backoff {
-            backoff = options.min_backoff;
+        if started.elapsed() > link.options.max_backoff {
+            backoff = link.options.min_backoff;
         }
         let wait = match error {
             Error::Refused(
                 Refusal::NameTaken | Refusal::Revoked | Refusal::BadName | Refusal::Version,
-            ) => options.refused_backoff,
+            ) => link.options.refused_backoff,
             _ => backoff,
         };
-        tokio::time::sleep(jitter(wait)).await;
-        backoff = (backoff * 2).min(options.max_backoff);
+        tokio::select! {
+            () = closing.cancelled() => {}
+            () = tokio::time::sleep(jitter(wait)) => {}
+        }
+        backoff = (backoff * 2).min(link.options.max_backoff);
     }
 }
 
@@ -288,105 +354,224 @@ fn jitter(wait: Duration) -> Duration {
     wait / 2 + wait / 2 * u32::from(byte[0]) / 255
 }
 
-/// One connection to the relay, until it fails.
-async fn connected(
-    config: &TunnelConfig,
-    options: &Options,
-    relay: &Relay,
-    tls: &Arc<ClientConfig>,
-    incoming: &mpsc::Sender<Accepted>,
-    status: &watch::Sender<Status>,
-) -> Result<std::convert::Infallible> {
-    let dead = options.heartbeat * 3;
-    let (stream, host) = timeout(dead, register(config, options, relay, tls))
-        .await
-        .map_err(|_| Error::Lost)??;
-
-    let (opener, mut inbound, driver) =
-        mux::start(stream, yamux::Config::default(), yamux::Mode::Client);
-    // Holds the driver and the header readers; dropping it closes the connection.
-    let mut tasks = JoinSet::new();
-    let (lost_tx, mut lost_rx) = mpsc::channel::<()>(1);
-    tasks.spawn(async move {
-        driver.await;
-        let _ = lost_tx.send(()).await;
-    });
-
-    let mut control = opener.open().await.map_err(|_| Error::Lost)?;
-    control.write_all(&[wire::PING]).await?;
-    let (mut control_read, mut control_write) = tokio::io::split(control);
-    let mut ping = tokio::time::interval_at(Instant::now() + options.heartbeat, options.heartbeat);
-    let mut deadline = Instant::now() + dead;
-    let mut byte = [0];
-    loop {
-        tokio::select! {
-            _ = lost_rx.recv() => return Err(Error::Lost),
-            () = tokio::time::sleep_until(deadline) => return Err(Error::Lost),
-            _ = ping.tick() => {
-                timeout(options.heartbeat, control_write.write_all(&[wire::PING])).await.map_err(|_| Error::Lost)??;
-            }
-            // Reading one byte is cancel safe.
-            read = control_read.read(&mut byte) => match (read?, byte[0]) {
-                (0, _) => return Err(Error::Lost),
-                (_, wire::REVOKED) => return Err(Error::Refused(Refusal::Revoked)),
-                _ => {
-                    deadline = Instant::now() + dead;
-                    // The relay answers a ping only once it sends visitors this way: now the name is reachable.
-                    status.send_if_modified(|status| {
-                        let new = !matches!(status, Status::Online { .. });
-                        if new {
-                            *status = Status::Online { host: host.clone(), port: relay.port };
-                        }
-                        new
-                    });
-                }
-            },
-            Some(mut stream) = inbound.next() => {
-                let incoming = incoming.clone();
-                tasks.spawn(async move {
-                    if let Ok(Ok(peer)) = timeout(dead, wire::read_peer(&mut stream)).await {
-                        // A full queue means the server isn't keeping up; the visitor is turned away.
-                        let _ = incoming.try_send((TunnelStream(stream), peer));
-                    }
-                });
-            }
-            // Keeps finished readers from piling up.
-            Some(_) = tasks.join_next() => {}
-        }
-    }
+/// What every connection to the relay is made with.
+struct Link<'a> {
+    config: TunnelConfig,
+    options: Options,
+    relay: Relay,
+    tls: Arc<ClientConfig>,
+    quic: Arc<quinn::crypto::rustls::QuicClientConfig>,
+    incoming: mpsc::Sender<Accepted>,
+    status: &'a watch::Sender<Status>,
+    closing: CancellationToken,
 }
 
-async fn register(
-    config: &TunnelConfig,
-    options: &Options,
-    relay: &Relay,
-    tls: &Arc<ClientConfig>,
-) -> Result<(tokio_rustls::client::TlsStream<TcpStream>, String)> {
-    let tcp = match options.dial {
-        Some(address) => TcpStream::connect(address).await?,
-        None => TcpStream::connect((relay.host.as_str(), relay.port)).await?,
-    };
-    tcp.set_nodelay(true)?;
-    let mut stream = TlsConnector::from(Arc::clone(tls))
-        .connect(relay.name.clone(), tcp)
-        .await?;
-    let exported =
-        stream
-            .get_ref()
-            .1
-            .export_keying_material([0u8; 32], wire::EXPORTER_LABEL, None)?;
-    let register = wire::register(&config.server_key, &config.name, &exported)
-        .ok_or(Error::Config("the server key could not sign"))?;
-    wire::write_message(&mut stream, &register).await?;
-    match wire::read_message::<wire::TunnelAnswer>(&mut stream)
-        .await?
-        .result
-    {
-        Some(wire::Answered::Host(host)) => Ok((stream, host)),
-        Some(wire::Answered::Refusal(reason)) => Err(Error::Refused(
-            Refusal::try_from(reason).unwrap_or(Refusal::Unspecified),
-        )),
-        None => Err(Error::Lost),
+/// The connection that won, not yet registered.
+struct Dialled {
+    carrier: Carrier,
+    /// What the server key signs, so that the registration holds on this connection alone.
+    exported: [u8; 32],
+    /// Of a QUIC connection, with the socket it lives on.
+    quic: Option<(quinn::Endpoint, quinn::Connection)>,
+}
+
+/// Streams the relay may have open here at once: its visitors of one name, and room beyond.
+const VISITORS: u32 = 1024;
+
+impl Link<'_> {
+    /// One connection to the relay, until it fails. `over` is told of a QUIC connection that was used.
+    async fn connected(
+        &mut self,
+        head_start: Option<Duration>,
+        over: &mut Option<quinn::Connection>,
+    ) -> Result<std::convert::Infallible> {
+        let heartbeat = self.options.heartbeat;
+        let dead = heartbeat * 3;
+        let patience = dead + head_start.unwrap_or_default();
+        let registered = timeout(patience, async {
+            let Dialled {
+                mut carrier,
+                exported,
+                quic,
+            } = self.dial(head_start).await?;
+            let endpoint = quic.map(|(endpoint, connection)| {
+                *over = Some(connection.clone());
+                (endpoint, connection)
+            });
+            let host = self.register(carrier.hello(), &exported).await?;
+            Ok::<_, Error>((carrier, endpoint, host))
+        });
+        let (carrier, endpoint, host) = tokio::select! {
+            () = self.closing.cancelled() => return Err(Error::Closed),
+            registered = registered => registered.map_err(|_| Error::Lost)??,
+        };
+
+        let (opener, mut inbound, driver, control) =
+            carrier.streams(yamux::Config::default(), yamux::Mode::Client);
+        // Holds the driver and the header readers; dropping it closes the connection.
+        let mut tasks = JoinSet::new();
+        let (lost_tx, mut lost_rx) = mpsc::channel::<()>(1);
+        tasks.spawn(async move {
+            driver.await;
+            let _ = lost_tx.send(()).await;
+        });
+
+        let mut control = match control {
+            Some(control) => control,
+            None => opener.open().await.map_err(|_| Error::Lost)?,
+        };
+        control.write_all(&[wire::PING]).await?;
+        let (mut control_read, mut control_write) = tokio::io::split(control);
+        let mut ping = tokio::time::interval_at(Instant::now() + heartbeat, heartbeat);
+        let mut deadline = Instant::now() + dead;
+        let mut byte = [0];
+        loop {
+            tokio::select! {
+                _ = lost_rx.recv() => return Err(Error::Lost),
+                () = tokio::time::sleep_until(deadline) => return Err(Error::Lost),
+                () = self.closing.cancelled() => {
+                    let _ = timeout(LAST_WORDS, inbound.drained()).await;
+                    if let Some((endpoint, connection)) = endpoint {
+                        connection.close(0_u8.into(), b"stopping");
+                        let _ = timeout(LAST_WORDS, endpoint.wait_idle()).await;
+                    }
+                    return Err(Error::Closed);
+                }
+                _ = ping.tick() => {
+                    timeout(heartbeat, control_write.write_all(&[wire::PING])).await.map_err(|_| Error::Lost)??;
+                }
+                // Reading one byte is cancel safe.
+                read = control_read.read(&mut byte) => match (read?, byte[0]) {
+                    (0, _) => return Err(Error::Lost),
+                    (_, wire::REVOKED) => return Err(Error::Refused(Refusal::Revoked)),
+                    _ => {
+                        deadline = Instant::now() + dead;
+                        // The relay answers a ping only once it sends visitors this way: now the name is reachable.
+                        self.status.send_if_modified(|status| {
+                            let new = !matches!(status, Status::Online { .. });
+                            if new {
+                                *status = Status::Online { host: host.clone(), port: self.relay.port };
+                            }
+                            new
+                        });
+                    }
+                },
+                Some(mut stream) = inbound.next() => {
+                    let incoming = self.incoming.clone();
+                    tasks.spawn(async move {
+                        if let Ok(Ok(peer)) = timeout(dead, wire::read_peer(&mut stream)).await {
+                            // A full queue means the server isn't keeping up; the visitor is turned away.
+                            let _ = incoming.try_send((TunnelStream(stream), peer));
+                        }
+                    });
+                }
+                // Keeps finished readers from piling up.
+                Some(_) = tasks.join_next() => {}
+            }
+        }
+    }
+
+    /// QUIC first; TCP beside it once QUIC has had its head start or has failed. The first through wins.
+    async fn dial(&self, head_start: Option<Duration>) -> Result<Dialled> {
+        let Some(head_start) = head_start else {
+            return self.tcp().await;
+        };
+        let quic = self.quic();
+        tokio::pin!(quic);
+        match timeout(head_start, &mut quic).await {
+            Ok(Ok(dialled)) => Ok(dialled),
+            Ok(Err(_)) => self.tcp().await,
+            Err(_) => {
+                let tcp = self.tcp();
+                tokio::pin!(tcp);
+                // Whichever ends first and failed leaves the other, which has not ended.
+                tokio::select! {
+                    quic = &mut quic => match quic {
+                        Ok(dialled) => Ok(dialled),
+                        Err(_) => tcp.await,
+                    },
+                    tcp = &mut tcp => match tcp {
+                        Ok(dialled) => Ok(dialled),
+                        Err(error) => quic.await.map_err(|_| error),
+                    },
+                }
+            }
+        }
+    }
+
+    async fn tcp(&self) -> Result<Dialled> {
+        let tcp = match self.options.dial {
+            Some(address) => TcpStream::connect(address).await?,
+            None => TcpStream::connect((self.relay.host.as_str(), self.relay.port)).await?,
+        };
+        tcp.set_nodelay(true)?;
+        let stream = TlsConnector::from(Arc::clone(&self.tls))
+            .connect(self.relay.name.clone(), tcp)
+            .await?;
+        let exported =
+            stream
+                .get_ref()
+                .1
+                .export_keying_material([0u8; 32], wire::EXPORTER_LABEL, None)?;
+        Ok(Dialled {
+            carrier: Carrier::Tcp(Box::new(stream)),
+            exported,
+            quic: None,
+        })
+    }
+
+    /// The same port number as the TCP one, at the first address the name has.
+    async fn quic(&self) -> Result<Dialled> {
+        let relay = match self.options.dial {
+            Some(address) => address,
+            None => tokio::net::lookup_host((self.relay.host.as_str(), self.relay.port))
+                .await?
+                .next()
+                .ok_or(Error::Config("the relay's name has no address"))?,
+        };
+        let any: IpAddr = match relay {
+            SocketAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
+            SocketAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
+        };
+        let endpoint = quinn::Endpoint::client((any, 0).into())?;
+        let heartbeat = self.options.heartbeat;
+        let mut transport = mux::transport(heartbeat * 3, VISITORS);
+        // Home routers forget a UDP way after half a minute of quiet, some sooner.
+        transport.keep_alive_interval(Some(heartbeat / 2));
+        let mut config = quinn::ClientConfig::new(self.quic.clone());
+        config.transport_config(Arc::new(transport));
+        let connection = endpoint
+            .connect_with(config, relay, &self.relay.host)
+            .map_err(io::Error::other)?
+            .await
+            .map_err(io::Error::from)?;
+        let mut exported = [0; 32];
+        connection
+            .export_keying_material(&mut exported, wire::EXPORTER_LABEL, &[])
+            .map_err(|_| Error::Lost)?;
+        let control = connection.open_bi().await.map_err(io::Error::from)?;
+        Ok(Dialled {
+            carrier: Carrier::Quic(connection.clone(), mux::quic_stream(control, None)),
+            exported,
+            quic: Some((endpoint, connection)),
+        })
+    }
+
+    /// Asks for the name. The answer is the host visitors reach this server at.
+    async fn register(&self, stream: &mut mux::MuxStream, exported: &[u8; 32]) -> Result<String> {
+        let register = wire::register(&self.config.server_key, &self.config.name, exported)
+            .ok_or(Error::Config("the server key could not sign"))?;
+        wire::write_message(stream, &register).await?;
+        match wire::read_message::<wire::TunnelAnswer>(stream)
+            .await?
+            .result
+        {
+            Some(wire::Answered::Host(host)) => Ok(host),
+            Some(wire::Answered::Refusal(reason)) => Err(Error::Refused(
+                Refusal::try_from(reason).unwrap_or(Refusal::Unspecified),
+            )),
+            None => Err(Error::Lost),
+        }
     }
 }
 

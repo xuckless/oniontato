@@ -1,44 +1,190 @@
-//! Runs a yamux connection on one task, so both ends can open and receive streams through channels.
+//! A connection that both ends can open and receive streams on: yamux over one TLS connection, run on one task, or
+//! QUIC, which does so itself.
 
 use std::future::{Future, poll_fn};
-use std::task::Poll;
+use std::io;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+use std::time::Duration;
 
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{mpsc, oneshot};
-use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
+use tokio_util::compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
 use yamux::{Config, Connection, ConnectionError, Mode};
 
+pub trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
+
 /// One stream of a connection, with Tokio's read and write traits.
-pub type MuxStream = Compat<yamux::Stream>;
+pub type MuxStream = Box<dyn Io>;
 
-type OpenRequest = oneshot::Sender<Result<yamux::Stream, ConnectionError>>;
+/// What one end lets the other hold on a QUIC connection. A stream that isn't read fills its own window and no other:
+/// the connection has none of its own.
+const STREAM_WINDOW: u32 = 512 * 1024;
 
-/// Opens outbound streams on a connection that [`start`] is running.
-#[derive(Clone, Debug)]
-pub struct Opener(mpsc::Sender<OpenRequest>);
+/// Both ends of a QUIC tunnel: how long silence may last, and how many streams the other side may have open at once.
+pub fn transport(idle: Duration, streams: u32) -> quinn::TransportConfig {
+    let mut transport = quinn::TransportConfig::default();
+    transport
+        // Out of range only for a silence of thousands of years: then none ends the connection.
+        .max_idle_timeout(idle.try_into().ok())
+        .stream_receive_window(STREAM_WINDOW.into())
+        .max_concurrent_bidi_streams(streams.into())
+        .max_concurrent_uni_streams(0_u8.into())
+        .datagram_receive_buffer_size(None);
+    transport
+}
 
-impl Opener {
-    /// The peer learns of the stream with its first write.
-    pub async fn open(&self) -> Result<MuxStream, ConnectionError> {
-        let (reply, answer) = oneshot::channel();
-        self.0
-            .send(reply)
-            .await
-            .map_err(|_| ConnectionError::Closed)?;
-        let stream = answer.await.map_err(|_| ConnectionError::Closed)??;
-        Ok(stream.compat())
+/// One QUIC stream in both directions.
+struct QuicStream {
+    send: quinn::SendStream,
+    recv: quinn::RecvStream,
+    /// Held until the other side has all that was sent; see [`Inbound::drained`].
+    busy: Option<mpsc::Sender<()>>,
+}
+
+impl Drop for QuicStream {
+    fn drop(&mut self) {
+        let Some(busy) = self.busy.take() else { return };
+        // Finished already, or reset by the peer: nothing to wait for either way.
+        let _ = self.send.finish();
+        let delivered = self.send.stopped();
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                let _ = delivered.await;
+                drop(busy);
+            });
+        }
     }
 }
 
-/// Streams the peer opened. Ones that arrive while the queue is full are reset.
+impl AsyncRead for QuicStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        AsyncRead::poll_read(Pin::new(&mut self.recv), cx, buf)
+    }
+}
+
+impl AsyncWrite for QuicStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        AsyncWrite::poll_write(Pin::new(&mut self.send), cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        AsyncWrite::poll_flush(Pin::new(&mut self.send), cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        AsyncWrite::poll_shutdown(Pin::new(&mut self.send), cx)
+    }
+}
+
+/// The stream both directions of a QUIC stream make; `busy` when the end that drops it waits for delivery.
+pub fn quic_stream(
+    (send, recv): (quinn::SendStream, quinn::RecvStream),
+    busy: Option<mpsc::Sender<()>>,
+) -> MuxStream {
+    Box::new(QuicStream { send, recv, busy })
+}
+
+type OpenRequest = oneshot::Sender<Result<yamux::Stream, ConnectionError>>;
+
+/// Opens outbound streams on a connection that [`start`] or [`quic`] is running.
+#[derive(Clone, Debug)]
+pub enum Opener {
+    Yamux(mpsc::Sender<OpenRequest>),
+    Quic(quinn::Connection),
+}
+
+impl Opener {
+    /// The peer learns of the stream with its first write.
+    pub async fn open(&self) -> io::Result<MuxStream> {
+        let gone = || io::Error::from(io::ErrorKind::ConnectionAborted);
+        match self {
+            Self::Yamux(requests) => {
+                let (reply, answer) = oneshot::channel();
+                requests.send(reply).await.map_err(|_| gone())?;
+                let stream = answer
+                    .await
+                    .map_err(|_| gone())?
+                    .map_err(io::Error::other)?;
+                Ok(Box::new(stream.compat()))
+            }
+            Self::Quic(connection) => Ok(quic_stream(connection.open_bi().await?, None)),
+        }
+    }
+}
+
+/// Streams the peer opened.
 #[derive(Debug)]
-pub struct Inbound(mpsc::Receiver<yamux::Stream>);
+pub enum Inbound {
+    /// Ones that arrive while the queue is full are reset.
+    Yamux(mpsc::Receiver<yamux::Stream>),
+    Quic {
+        connection: quinn::Connection,
+        busy: mpsc::Sender<()>,
+        idle: mpsc::Receiver<()>,
+    },
+}
 
 impl Inbound {
-    /// `None` once the connection is gone.
+    /// `None` once the connection is gone. Safe to drop while waiting.
     pub async fn next(&mut self) -> Option<MuxStream> {
-        self.0.recv().await.map(FuturesAsyncReadCompatExt::compat)
+        match self {
+            Self::Yamux(streams) => {
+                let stream = streams.recv().await?;
+                Some(Box::new(stream.compat()))
+            }
+            Self::Quic {
+                connection, busy, ..
+            } => {
+                let stream = connection.accept_bi().await.ok()?;
+                Some(quic_stream(stream, Some(busy.clone())))
+            }
+        }
     }
+
+    /// Returns once every stream handed out has been dropped and, on QUIC, the peer has what was sent on it. A closing
+    /// QUIC connection would throw the rest away.
+    pub async fn drained(self) {
+        if let Self::Quic { busy, mut idle, .. } = self {
+            drop(busy);
+            idle.recv().await;
+        }
+    }
+}
+
+/// Closes the QUIC connection with the future that stands for it, as dropping a yamux driver closes its own.
+struct Closing(quinn::Connection);
+
+impl Drop for Closing {
+    fn drop(&mut self) {
+        // Closing a connection that died would overwrite why it did.
+        if self.0.close_reason().is_none() {
+            self.0.close(0_u8.into(), b"");
+        }
+    }
+}
+
+/// [`start`] for a QUIC connection.
+pub fn quic(connection: quinn::Connection) -> (Opener, Inbound, impl Future<Output = ()> + Send) {
+    let (busy, idle) = mpsc::channel(1);
+    let closing = Closing(connection.clone());
+    let inbound = Inbound::Quic {
+        connection: connection.clone(),
+        busy,
+        idle,
+    };
+    (Opener::Quic(connection), inbound, async move {
+        closing.0.closed().await;
+    })
 }
 
 /// The returned future does all the connection's work and ends when the connection does. Nothing moves unless it is
@@ -84,5 +230,44 @@ where
             }
         }
     });
-    (Opener(open_tx), Inbound(inbound_rx), driver)
+    (Opener::Yamux(open_tx), Inbound::Yamux(inbound_rx), driver)
+}
+
+/// What a home server registers over, and what runs afterwards.
+pub enum Carrier {
+    /// TLS over TCP: yamux follows the registration on the same connection.
+    Tcp(MuxStream),
+    /// QUIC: the stream of the registration stays the control stream.
+    Quic(quinn::Connection, MuxStream),
+}
+
+/// The connection's work; see [`start`].
+pub type Driver = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+impl Carrier {
+    /// Where the registration is said and answered.
+    pub fn hello(&mut self) -> &mut MuxStream {
+        match self {
+            Self::Tcp(stream) | Self::Quic(_, stream) => stream,
+        }
+    }
+
+    /// The streams, once registered. The control stream is here already, or still to be made: the home server opens
+    /// it, the relay takes it.
+    pub fn streams(
+        self,
+        config: Config,
+        mode: Mode,
+    ) -> (Opener, Inbound, Driver, Option<MuxStream>) {
+        match self {
+            Self::Tcp(stream) => {
+                let (opener, inbound, driver) = start(stream, config, mode);
+                (opener, inbound, Box::pin(driver), None)
+            }
+            Self::Quic(connection, control) => {
+                let (opener, inbound, driver) = quic(connection);
+                (opener, inbound, Box::pin(driver), Some(control))
+            }
+        }
+    }
 }

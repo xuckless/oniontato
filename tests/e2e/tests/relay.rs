@@ -131,6 +131,8 @@ struct PublicRelay {
     dir: TempDir,
     public: SocketAddr,
     behind: SocketAddr,
+    /// Where the relay takes QUIC: a port of its own, with no TCP on it, so that whoever dials it is on QUIC.
+    udp: std::net::UdpSocket,
     seen: Seen,
     hellos: Hellos,
     relay: Option<JoinHandle<()>>,
@@ -164,6 +166,7 @@ impl PublicRelay {
             dir,
             public,
             behind,
+            udp: std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
             seen,
             hellos,
             relay: None,
@@ -179,7 +182,11 @@ impl PublicRelay {
         let names = Names::open(&self.dir.path().join("relay.db")).unwrap();
         let relay = Relay::new(DOMAIN, certificate, names, Limits::default()).unwrap();
         let listener = TcpListener::bind(self.behind).await.unwrap();
-        self.relay = Some(tokio::spawn(relay.serve(listener)));
+        let udp = self.udp.try_clone().unwrap();
+        self.relay = Some(tokio::spawn(async move {
+            let stop = std::future::pending();
+            relay.serve(listener, Some(udp), stop).await.unwrap();
+        }));
     }
 
     async fn restart(&mut self) {
@@ -193,9 +200,8 @@ impl PublicRelay {
         format!("https://{host}:{}", self.public.port())
     }
 
-    /// A home server that uses this relay, with its own certificate for `hosts`.
+    /// A home server that uses this relay, with its own certificate for `hosts`. It comes over TCP, past the recorder.
     async fn home(&self, ca: &pki::Authority, hosts: &[&str]) -> Server {
-        let relay = self.origin(DOMAIN);
         let options = Options {
             roots: Some(Arc::new(ca.roots())),
             dial: Some(self.public),
@@ -203,7 +209,13 @@ impl PublicRelay {
             max_backoff: Duration::from_millis(200),
             refused_backoff: Duration::from_secs(60),
             heartbeat: Duration::from_millis(200),
+            head_start: None,
         };
+        self.home_dialling(ca, hosts, options).await
+    }
+
+    async fn home_dialling(&self, ca: &pki::Authority, hosts: &[&str], options: Options) -> Server {
+        let relay = self.origin(DOMAIN);
         Server::start_with(
             |config, dir| {
                 // Open to the network, the admin API still answers nobody who comes through the relay.
@@ -303,6 +315,55 @@ async fn file_message(
         panic!("not a text message");
     };
     (message.key, files[0].id)
+}
+
+/// A file of several chunks from one person to the other, checked byte for byte. Returns its size.
+async fn send_a_file(
+    (ann, a): (&Person, AccountId),
+    (ben, b): (&Person, AccountId),
+    direct: Id,
+) -> u64 {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("potato-plan.bin");
+    let contents: Vec<u8> = b"secret-plan "
+        .iter()
+        .copied()
+        .cycle()
+        .take(3 << 20)
+        .collect();
+    std::fs::write(&path, &contents).unwrap();
+    ann.act(
+        a,
+        OrgAction::Send {
+            conversation: direct,
+            text: "secret-file".into(),
+            reply_to: None,
+            files: vec![path],
+        },
+    );
+    let (message, file) = file_message(ben, b, direct, "secret-file").await;
+    ben.act(
+        b,
+        OrgAction::Download {
+            conversation: direct,
+            message,
+            file,
+        },
+    );
+    let downloaded = ben
+        .until("the download", |s| {
+            let timeline = in_account(s, b)?.timelines.get(&direct)?;
+            timeline.messages.iter().find_map(|m| match &m.body {
+                Body::Text { files, .. } => files.iter().find_map(|f| match &f.transfer {
+                    Transfer::Local(path) if f.id == file => Some(path.clone()),
+                    _ => None,
+                }),
+                _ => None,
+            })
+        })
+        .await;
+    assert!(std::fs::read(downloaded).unwrap() == contents);
+    contents.len() as u64
 }
 
 /// The push of a server's new address to whoever is signed in already.
@@ -409,51 +470,12 @@ async fn a_server_with_no_open_port_works_through_a_relay_that_reads_nothing() {
     ann.reads(a, direct, "secret-two").await;
 
     // A file of several chunks, up through the relay and down again.
-    let folder = tempfile::tempdir().unwrap();
-    let path = folder.path().join("potato-plan.bin");
-    let contents: Vec<u8> = b"secret-plan "
-        .iter()
-        .copied()
-        .cycle()
-        .take(3 << 20)
-        .collect();
-    std::fs::write(&path, &contents).unwrap();
     let to_home = || {
         let hellos = relay.hellos.lock().unwrap();
         hellos.iter().filter(|(home, _)| *home).count()
     };
     let before_the_file = to_home();
-    ann.act(
-        a,
-        OrgAction::Send {
-            conversation: direct,
-            text: "secret-file".into(),
-            reply_to: None,
-            files: vec![path],
-        },
-    );
-    let (message, file) = file_message(&ben, b, direct, "secret-file").await;
-    ben.act(
-        b,
-        OrgAction::Download {
-            conversation: direct,
-            message,
-            file,
-        },
-    );
-    let downloaded = ben
-        .until("the download", |s| {
-            let timeline = in_account(s, b)?.timelines.get(&direct)?;
-            timeline.messages.iter().find_map(|m| match &m.body {
-                Body::Text { files, .. } => files.iter().find_map(|f| match &f.transfer {
-                    Transfer::Local(path) if f.id == file => Some(path.clone()),
-                    _ => None,
-                }),
-                _ => None,
-            })
-        })
-        .await;
-    assert!(std::fs::read(downloaded).unwrap() == contents);
+    let size = send_a_file((&ann, a), (&ben, b), direct).await;
     // What came through the relay is counted as such, up and down.
     let live: Live = server.admin(Method::GET, "live", Ack {}).await;
     let split = |traffic: Traffic| {
@@ -461,7 +483,6 @@ async fn a_server_with_no_open_port_works_through_a_relay_that_reads_nothing() {
         split.and_then(|s| s.total).unwrap()
     };
     let relayed = split(Traffic::Relay);
-    let size = contents.len() as u64;
     assert!(relayed.up > size && relayed.down > size, "{relayed:?}");
     // The certificate that was served is the one whose end Health tells.
     let health: Health = server.admin(Method::GET, "health", Ack {}).await;
@@ -649,4 +670,69 @@ async fn an_invite_from_a_server_without_a_public_address_says_so() {
             .then_some(())
     })
     .await;
+}
+
+/// The server's own connection over QUIC: everything a person does goes through it, and a server that stops says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_reaches_its_relay_over_quic() {
+    let ca = pki::Authority::new();
+    trust_test_root(&ca.der());
+    let relay = PublicRelay::start(&ca).await;
+    let host = format!("home.{DOMAIN}");
+    let options = Options {
+        roots: Some(Arc::new(ca.roots())),
+        dial: Some(relay.udp.local_addr().unwrap()),
+        // Long, so that nothing here is noticed by its silence.
+        heartbeat: Duration::from_secs(30),
+        ..Options::default()
+    };
+    let mut server = relay.home_dialling(&ca, &[&host], options).await;
+    let public = relay.origin(&host);
+    server.org("home").await;
+    online_at(&server, &public).await;
+
+    let (ann, ben) = (Person::new("ann"), Person::new("ben"));
+    let a = ann.join(server.invite("home").await).await;
+    let b = ben.join(server.invite("home").await).await;
+    let ben_id = ann.member(a, "ben").await;
+    ann.act(a, OrgAction::OpenDirect(ben_id));
+    let direct = ann
+        .conversation(a, "the direct chat", |c| c.kind == ConversationKind::Direct)
+        .await;
+    ann.say(a, direct, "over-quic");
+    ben.conversation(b, "ben's keys", |c| {
+        c.id == direct && c.membership == Membership::Joined
+    })
+    .await;
+    ben.reads(b, direct, "over-quic").await;
+    send_a_file((&ann, a), (&ben, b), direct).await;
+
+    // The relay is told that the server went, so its visitors are turned away at once rather than left waiting.
+    server.end().await;
+    let http = reqwest::Client::builder()
+        .add_root_certificate(reqwest::Certificate::from_der(&ca.der()).unwrap())
+        .pool_max_idle_per_host(0)
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap();
+    tokio::time::timeout(PATIENCE, async {
+        loop {
+            match http.get(format!("{public}/v2/key")).send().await {
+                Err(error) if !error.is_timeout() => return,
+                _ => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        }
+    })
+    .await
+    .expect("visitors are turned away");
+}
+
+/// A server that has no org yet has no name to ask for, and stops all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_waiting_for_an_org_stops() {
+    let ca = pki::Authority::new();
+    let relay = PublicRelay::start(&ca).await;
+    let mut server = relay.home(&ca, &[&format!("home.{DOMAIN}")]).await;
+    status(&server, "the wait for an org", |s| !problem(s).is_empty()).await;
+    server.end().await;
 }

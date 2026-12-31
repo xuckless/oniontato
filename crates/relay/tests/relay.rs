@@ -6,9 +6,10 @@
 #[path = "../../../tests/e2e/tests/common/pki.rs"]
 mod pki;
 
-use std::net::SocketAddr;
+use std::net::{SocketAddr, UdpSocket};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use oniontato_relay::{Limits, Names, Relay};
@@ -20,6 +21,7 @@ use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, ServerConfig};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Notify, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{sleep, timeout};
 use tokio_rustls::{TlsAcceptor, TlsConnector, client, server};
@@ -27,6 +29,21 @@ use tokio_rustls::{TlsAcceptor, TlsConnector, client, server};
 const DOMAIN: &str = "relay.test";
 const ACME: &[u8] = b"acme-tls/1";
 const PATIENCE: Duration = Duration::from_secs(20);
+/// What a home server gets to try: QUIC first, or TCP alone, as a server from before QUIC does.
+const CARRIERS: [(&str, Option<Duration>); 2] =
+    [("QUIC", Some(Duration::from_secs(1))), ("TCP", None)];
+
+/// A TCP listener and a UDP socket on one port number of this computer.
+fn both_ports() -> (std::net::TcpListener, UdpSocket) {
+    loop {
+        let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        if let Ok(udp) = UdpSocket::bind(tcp.local_addr().unwrap()) {
+            tcp.set_nonblocking(true).unwrap();
+            udp.set_nonblocking(true).unwrap();
+            return (tcp, udp);
+        }
+    }
+}
 
 struct World {
     dir: tempfile::TempDir,
@@ -35,6 +52,8 @@ struct World {
     address: SocketAddr,
     limits: Limits,
     relay: Option<JoinHandle<()>>,
+    /// Stops the running relay cleanly.
+    stop: Option<oneshot::Sender<()>>,
 }
 
 impl Drop for World {
@@ -51,8 +70,7 @@ impl World {
         let ca = pki::Authority::new();
         ca.issue(dir.path(), "relay", &[DOMAIN]);
         // Held for as long as the world lasts, so that a restarted relay finds its port still its own.
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
+        let (listener, _) = both_ports();
         let address = listener.local_addr().unwrap();
         let mut world = Self {
             dir,
@@ -61,6 +79,7 @@ impl World {
             address,
             limits,
             relay: None,
+            stop: None,
         };
         world.run().await;
         world
@@ -75,7 +94,28 @@ impl World {
         let certificate = Arc::new(CertFiles::open(cert, key).unwrap());
         let relay = Relay::new(DOMAIN, certificate, self.names(), self.limits.clone()).unwrap();
         let listener = TcpListener::from_std(self.listener.try_clone().unwrap()).unwrap();
-        self.relay = Some(tokio::spawn(relay.serve(listener)));
+        // A relay that was here a moment ago may still hold the port.
+        let udp = timeout(PATIENCE, async {
+            loop {
+                match UdpSocket::bind(self.address) {
+                    Ok(udp) => return udp,
+                    Err(_) => sleep(Duration::from_millis(10)).await,
+                }
+            }
+        })
+        .await
+        .expect("the UDP port is free");
+        let (stop, stopped) = oneshot::channel();
+        self.stop = Some(stop);
+        self.relay = Some(tokio::spawn(async move {
+            let stopped = async {
+                // Dropped without a word: the relay goes on.
+                if stopped.await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            };
+            relay.serve(listener, Some(udp), stopped).await.unwrap();
+        }));
     }
 
     /// The relay process dies, with everything it held, and starts again.
@@ -102,6 +142,7 @@ impl World {
             max_backoff: Duration::from_millis(200),
             refused_backoff: Duration::from_secs(60),
             heartbeat: Duration::from_millis(100),
+            head_start: CARRIERS[0].1,
         }
     }
 
@@ -202,6 +243,106 @@ impl Drop for Home {
     }
 }
 
+/// What a [`Route`] lets through.
+#[derive(Clone, Copy)]
+enum Udp {
+    Both,
+    Neither,
+    /// Towards the relay alone: a sender that never hears back.
+    Up,
+}
+
+/// The way from one home server to the relay: TCP and UDP on one port, which a test can spoil.
+struct Route {
+    address: SocketAddr,
+    udp: Arc<AtomicU8>,
+    /// TCP connections made so far: none means the tunnel is QUIC.
+    tcp: Arc<AtomicUsize>,
+    /// Datagrams that came back from the relay, let through or not.
+    heard: Arc<AtomicUsize>,
+    /// Gives the home server another address, as its router might.
+    moved: Arc<Notify>,
+    /// Ends the TCP connections there are.
+    cut: Arc<Notify>,
+    tasks: JoinSet<()>,
+}
+
+impl Route {
+    async fn to(relay: SocketAddr) -> Self {
+        let (listener, front) = both_ports();
+        let address = listener.local_addr().unwrap();
+        let listener = TcpListener::from_std(listener).unwrap();
+        let front = tokio::net::UdpSocket::from_std(front).unwrap();
+        let mut path = Self {
+            address,
+            udp: Arc::default(),
+            tcp: Arc::default(),
+            heard: Arc::default(),
+            moved: Arc::default(),
+            cut: Arc::default(),
+            tasks: JoinSet::new(),
+        };
+        let (tcp, cut) = (path.tcp.clone(), path.cut.clone());
+        path.tasks.spawn(async move {
+            let mut connections = JoinSet::new();
+            loop {
+                tokio::select! {
+                    accepted = listener.accept() => {
+                        let (mut home, _) = accepted.unwrap();
+                        tcp.fetch_add(1, Ordering::SeqCst);
+                        connections.spawn(async move {
+                            let mut relay = TcpStream::connect(relay).await.unwrap();
+                            let _ = tokio::io::copy_bidirectional(&mut home, &mut relay).await;
+                        });
+                    }
+                    () = cut.notified() => connections.abort_all(),
+                }
+            }
+        });
+        let (udp, heard, moved) = (path.udp.clone(), path.heard.clone(), path.moved.clone());
+        path.tasks.spawn(async move {
+            let behind = || async {
+                let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                socket.connect(relay).await.unwrap();
+                socket
+            };
+            let mut back = behind().await;
+            let mut home = None;
+            let (mut up, mut down) = (vec![0; 64 * 1024], vec![0; 64 * 1024]);
+            let passes = |wanted: &[Udp]| {
+                let now = udp.load(Ordering::SeqCst);
+                wanted.iter().any(|way| *way as u8 == now)
+            };
+            loop {
+                tokio::select! {
+                    Ok((read, from)) = front.recv_from(&mut up) => {
+                        home = Some(from);
+                        if passes(&[Udp::Both, Udp::Up]) {
+                            let _ = back.send(&up[..read]).await;
+                        }
+                    }
+                    Ok(read) = back.recv(&mut down) => {
+                        heard.fetch_add(1, Ordering::SeqCst);
+                        if passes(&[Udp::Both]) && let Some(home) = home {
+                            let _ = front.send_to(&down[..read], home).await;
+                        }
+                    }
+                    () = moved.notified() => back = behind().await,
+                }
+            }
+        });
+        path
+    }
+
+    fn udp(&self, udp: Udp) {
+        self.udp.store(udp as u8, Ordering::SeqCst);
+    }
+
+    fn tcp(&self) -> usize {
+        self.tcp.load(Ordering::SeqCst)
+    }
+}
+
 /// The first byte says what the visitor wants.
 async fn serve(mut stream: server::TlsStream<oniontato_tunnel::TunnelStream>) {
     let Ok(command) = stream.read_u8().await else {
@@ -230,6 +371,8 @@ async fn serve(mut stream: server::TlsStream<oniontato_tunnel::TunnelStream>) {
             // Ending in an error instead of the visitor's close fails the test through the relay's traffic count.
             let _ = read.read_to_end(&mut all).await;
         }
+        // Reads nothing more, and keeps the stream.
+        b's' => std::future::pending().await,
         // Sends far more than any window holds.
         b'f' => {
             let chunk = vec![7; 64 * 1024];
@@ -306,16 +449,43 @@ async fn closed(mut stream: impl AsyncRead + Unpin) -> bool {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn visitors_are_carried_whole_and_apart() {
+    for (carrier, head_start) in CARRIERS {
+        eprintln!("over {carrier}");
+        carried_whole_and_apart(head_start).await;
+    }
+}
+
+async fn carried_whole_and_apart(head_start: Option<Duration>) {
     let world = World::start(Limits::default()).await;
-    let _home = world.home(1, "potato").await;
+    let path = Route::to(world.address).await;
+    let options = Options {
+        dial: Some(path.address),
+        head_start,
+        ..world.options()
+    };
+    let _home = world.home_with(1, "potato", options).await;
 
     let visit = world.visit("potato").await;
     echo(visit, &bytes(8 * 1024 * 1024)).await.unwrap();
 
-    // Someone who asks for much and reads nothing holds up only themselves.
-    let mut slow = world.visit("potato").await;
-    slow.write_all(b"f").await.unwrap();
-    slow.flush().await.unwrap();
+    // Someone who asks for much and reads nothing holds up only themselves, and so does someone who sends what the
+    // home server never reads, however many of them there are.
+    let mut slow = Vec::new();
+    for _ in 0..20 {
+        let mut asks = world.visit("potato").await;
+        asks.write_all(b"f").await.unwrap();
+        asks.flush().await.unwrap();
+        let mut sends = world.visit("potato").await;
+        sends.write_all(b"s").await.unwrap();
+        let sends = tokio::spawn(async move {
+            let chunk = vec![7; 64 * 1024];
+            while sends.write_all(&chunk).await.is_ok() {}
+        });
+        slow.push((asks, sends));
+    }
+    echo(world.visit("potato").await, &bytes(8 * 1024 * 1024))
+        .await
+        .unwrap();
 
     let mut many = JoinSet::new();
     let world = Arc::new(world);
@@ -369,6 +539,10 @@ async fn visitors_are_carried_whole_and_apart() {
         .unwrap()
         .unwrap();
     assert_eq!(seen, ACME);
+    assert_eq!(path.tcp(), usize::from(head_start.is_none()));
+    for (_, sends) in slow {
+        sends.abort();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -656,10 +830,10 @@ async fn a_hostile_visitor_is_bounded() {
     assert!(world.try_visit("potato", b"http/1.1").await.is_err());
     drop(held);
 
-    // Five connections are all one address gets; the tunnel is one of them. The relay takes them side by side, so any
-    // one of these may be the one too many.
+    // Five TCP connections are all one address gets; a QUIC tunnel is counted apart. The relay takes them side by
+    // side, so any one of these may be the one too many.
     let mut open = tokio::task::JoinSet::new();
-    for _ in 0..5 {
+    for _ in 0..6 {
         open.spawn(closed(TcpStream::connect(world.address).await.unwrap()));
     }
     let refused = timeout(Duration::from_secs(5), open.join_next()).await;
@@ -719,4 +893,284 @@ async fn a_renewed_certificate_is_served_without_dropping_the_tunnel() {
 
     echo(visit, b"still open").await.unwrap();
     assert!(matches!(home.client.status(), Status::Online { .. }));
+}
+
+/// Options through `path`, with a heartbeat slow enough that a test can tell what was said from what timed out.
+fn through(world: &World, path: &Route) -> Options {
+    Options {
+        dial: Some(path.address),
+        heartbeat: Duration::from_secs(3),
+        ..world.options()
+    }
+}
+
+/// A visit that works is the proof that the tunnel is there.
+async fn reachable(world: &World) {
+    timeout(PATIENCE, async {
+        loop {
+            if let Ok(visit) = world.try_visit("potato", b"http/1.1").await
+                && echo(visit, b"here").await.is_ok()
+            {
+                return;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the tunnel is there");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_udp_the_tunnel_is_tcp() {
+    let world = World::start(Limits::default()).await;
+    let path = Route::to(world.address).await;
+    path.udp(Udp::Neither);
+    let _home = world.home_with(1, "potato", through(&world, &path)).await;
+    reachable(&world).await;
+    assert_eq!(path.tcp(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn udp_that_dies_is_left_for_tcp_once() {
+    let world = World::start(Limits::default()).await;
+    let path = Route::to(world.address).await;
+    let options = Options {
+        heartbeat: Duration::from_millis(500),
+        ..through(&world, &path)
+    };
+    let home = world.home_with(1, "potato", options).await;
+    reachable(&world).await;
+    assert_eq!(path.tcp(), 0, "QUIC to begin with");
+
+    path.udp(Udp::Neither);
+    until(&home.client, "the silence", |s| {
+        matches!(s, Status::Problem { .. })
+    })
+    .await;
+    reachable(&world).await;
+    assert_eq!(path.tcp(), 1, "TCP straight away, with UDP still dead");
+
+    // The next connection tries QUIC again.
+    path.udp(Udp::Both);
+    path.cut.notify_one();
+    until(&home.client, "the cut", |s| {
+        matches!(s, Status::Problem { .. })
+    })
+    .await;
+    reachable(&world).await;
+    assert_eq!(path.tcp(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_home_server_that_changes_address_keeps_its_tunnel_and_visitors() {
+    let world = World::start(Limits::default()).await;
+    let path = Route::to(world.address).await;
+    let home = world.home_with(1, "potato", through(&world, &path)).await;
+    let mut visit = world.visit("potato").await;
+    visit.write_all(b"ex").await.unwrap();
+    assert_eq!(visit.read_u8().await.unwrap(), b'x');
+    let mut changes = home.client.status_changes();
+    changes.mark_unchanged();
+
+    path.moved.notify_one();
+    visit.write_all(b"y").await.unwrap();
+    let answer = timeout(PATIENCE, visit.read_u8()).await;
+    assert_eq!(answer.expect("it goes on").unwrap(), b'y');
+    reachable(&world).await;
+    assert!(
+        !changes.has_changed().unwrap(),
+        "{:?}",
+        home.client.status()
+    );
+    assert_eq!(path.tcp(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relay_that_crashed_is_noticed_at_the_next_packet() {
+    let mut world = World::start(Limits::default()).await;
+    let path = Route::to(world.address).await;
+    let home = world.home_with(1, "potato", through(&world, &path)).await;
+    reachable(&world).await;
+
+    // What a crashed relay sends: nothing.
+    path.udp(Udp::Neither);
+    world.restart().await;
+    let mut changes = home.client.status_changes();
+    path.udp(Udp::Both);
+    // Well within the nine seconds after which silence would be noticed.
+    timeout(Duration::from_secs(6), async {
+        changes
+            .wait_for(|s| matches!(s, Status::Problem { .. }))
+            .await
+            .unwrap();
+    })
+    .await
+    .expect("the relay says it doesn't know the connection");
+    reachable(&world).await;
+    assert_eq!(
+        path.tcp(),
+        0,
+        "QUIC again, for it was told and not left in silence"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relay_that_stops_says_so() {
+    let mut world = World::start(Limits::default()).await;
+    let path = Route::to(world.address).await;
+    let options = Options {
+        heartbeat: Duration::from_secs(30),
+        ..through(&world, &path)
+    };
+    let home = world.home_with(1, "potato", options).await;
+    world.stop.take().unwrap().send(()).unwrap();
+    until(&home.client, "the goodbye", |s| {
+        matches!(s, Status::Problem { .. })
+    })
+    .await;
+}
+
+/// A home server that stops: what it had sent arrives, and the relay knows at once that it is gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_home_server_that_closes_is_heard_out() {
+    let world = World::start(Limits::default()).await;
+    let path = Route::to(world.address).await;
+    let options = Options {
+        heartbeat: Duration::from_secs(30),
+        ..through(&world, &path)
+    };
+    let client = world.tunnel(1, "potato", options);
+    online(&client).await;
+    let [cert, key] = ["relay.pem", "relay.key"].map(|file| world.dir.path().join(file));
+    let tls = ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_cert_resolver(Arc::new(CertFiles::open(cert, key).unwrap()));
+    // The visitor doesn't care whose certificate this is, only that its name is in it.
+    world
+        .ca
+        .issue(world.dir.path(), "relay", &[DOMAIN, "potato.relay.test"]);
+    let data = bytes(2 * 1024 * 1024);
+    let mut back = Vec::new();
+    let visit = async {
+        let mut visit = world.visit("potato").await;
+        visit.read_to_end(&mut back).await.unwrap();
+    };
+    let serve = async {
+        let (stream, _) = client.accept().await.unwrap();
+        let mut stream = TlsAcceptor::from(Arc::new(tls))
+            .accept(stream)
+            .await
+            .unwrap();
+        stream.write_all(&data).await.unwrap();
+        stream.shutdown().await.unwrap();
+        drop(stream);
+        client.close().await;
+    };
+    timeout(PATIENCE, async { tokio::join!(visit, serve) })
+        .await
+        .expect("both end");
+    assert!(back == data, "{} of {} bytes", back.len(), data.len());
+    assert!(path.tcp() == 0);
+    let gone = world.try_visit("potato", b"http/1.1").await;
+    assert!(gone.is_err(), "the name is offline");
+}
+
+/// Senders that never answer get half the handshake slots at most: the rest are for those who prove their address.
+#[tokio::test(flavor = "multi_thread")]
+async fn unanswered_handshakes_leave_room_for_a_home_server() {
+    let world = World::start(Limits {
+        quic_handshakes: 4,
+        ..Limits::default()
+    })
+    .await;
+    let mut deaf = Vec::new();
+    for key in 10..20 {
+        let path = Route::to(world.address).await;
+        path.udp(Udp::Up);
+        let options = Options {
+            // TCP never comes into it.
+            head_start: Some(Duration::from_secs(600)),
+            ..through(&world, &path)
+        };
+        let client = world.tunnel(key, &format!("deaf{key}"), options);
+        deaf.push((path, client));
+    }
+    timeout(PATIENCE, async {
+        while deaf
+            .iter()
+            .any(|(path, _)| path.heard.load(Ordering::SeqCst) == 0)
+        {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("each was answered");
+
+    let path = Route::to(world.address).await;
+    let _home = world.home_with(1, "potato", through(&world, &path)).await;
+    reachable(&world).await;
+    assert_eq!(path.tcp(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_address_has_so_many_quic_connections_and_tcp_ones_beside() {
+    let world = World::start(Limits {
+        address_connections: 1,
+        ..Limits::default()
+    })
+    .await;
+    let (first, second) = (
+        Route::to(world.address).await,
+        Route::to(world.address).await,
+    );
+    let _potato = world.home_with(1, "potato", through(&world, &first)).await;
+    let _onion = world.home_with(2, "onion", through(&world, &second)).await;
+    assert_eq!((first.tcp(), second.tcp()), (0, 1));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_home_server_that_fails_both_ways_goes_on_trying() {
+    let world = World::start(Limits::default()).await;
+    let path = Route::to(world.address).await;
+    let options = Options {
+        // It believes no certificate, so both ways fail, each on its own time.
+        roots: Some(Arc::new(rustls::RootCertStore::empty())),
+        head_start: Some(Duration::ZERO),
+        ..through(&world, &path)
+    };
+    let client = world.tunnel(1, "potato", options);
+    timeout(PATIENCE, async {
+        while path.tcp() < 5 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("it stopped trying: {:?}", client.status()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_home_server_still_dialling_closes_at_once() {
+    let world = World::start(Limits::default()).await;
+    let path = Route::to(world.address).await;
+    path.udp(Udp::Up);
+    let options = Options {
+        // QUIC alone, never answered as far as this end hears.
+        head_start: Some(Duration::from_secs(600)),
+        ..through(&world, &path)
+    };
+    let client = world.tunnel(1, "potato", options);
+    timeout(PATIENCE, async {
+        while path.heard.load(Ordering::SeqCst) == 0 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("it is dialling");
+    timeout(Duration::from_secs(5), client.close())
+        .await
+        .expect("closed");
 }

@@ -89,7 +89,8 @@ TURN credentials last as long as the call and carry the org's bandwidth cap.
 
 ## relay and tunnel
 
-The home server dials out over TLS and authenticates with its server key. Streams are multiplexed; for each public TCP
+The home server dials out, over QUIC or else TLS, and authenticates with its server key. Each visitor has a stream of its
+own (QUIC's, or yamux's over TLS); for each public TCP
 connection the relay reads the SNI only and passes the bytes on. Names `<slug>.<relay domain>` are first come, bound to the server key,
 stored in SQLite, revocable by the operator, limited in rate, traffic and connections. The home server gets its own
 certificate through the relay (TLS-ALPN-01 passes through).

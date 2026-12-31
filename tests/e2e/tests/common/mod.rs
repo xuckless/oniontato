@@ -42,6 +42,7 @@ use oniontato_tunnel::Options;
 use reqwest::Method;
 use tempfile::TempDir;
 use tokio::runtime::Runtime;
+use tokio::task::JoinHandle;
 
 /// Only a failure waits this long. A hosted test machine is several times slower than a desk.
 pub const PATIENCE: Duration = Duration::from_secs(30);
@@ -69,6 +70,8 @@ pub struct Server {
     pub dir: TempDir,
     /// Its own, so that a crash ends everything it does.
     runtime: Option<Runtime>,
+    /// Ends when the server has stopped by itself.
+    serving: JoinHandle<()>,
     options: Options,
     /// What the server may run as a tunnel, in place of the pinned programs.
     programs: Option<Programs>,
@@ -153,12 +156,13 @@ impl Server {
             programs.clone(),
             release,
         );
-        let (app, runtime) = run.await;
+        let (app, runtime, serving) = run.await;
         let server = Self {
             release,
             app,
             dir,
             runtime: Some(runtime),
+            serving,
             options,
             programs,
             http: {
@@ -178,7 +182,7 @@ impl Server {
         options: Options,
         programs: Option<Programs>,
         release: Release,
-    ) -> (Arc<App>, Runtime) {
+    ) -> (Arc<App>, Runtime, JoinHandle<()>) {
         let runtime = Runtime::new().unwrap();
         let dir = dir.to_owned();
         let app = runtime
@@ -196,7 +200,7 @@ impl Server {
             app.tunnels.programs.set(programs).unwrap();
         }
         let serving = app.clone();
-        runtime.spawn(async move {
+        let task = runtime.spawn(async move {
             // The port may still be held by the one before.
             while reach::serve_with(serving.clone(), router(serving.clone()), options.clone())
                 .await
@@ -205,7 +209,7 @@ impl Server {
                 tokio::task::yield_now().await;
             }
         });
-        (app, runtime)
+        (app, runtime, task)
     }
 
     async fn answers(&self) {
@@ -246,9 +250,19 @@ impl Server {
             programs,
             self.release,
         );
-        let (app, runtime) = run.await;
-        (self.app, self.runtime) = (app, Some(runtime));
+        let (app, runtime, serving) = run.await;
+        (self.app, self.runtime, self.serving) = (app, Some(runtime), serving);
         self.answers().await;
+    }
+
+    /// Stops as the program does when asked to: what is under way is finished first, then everything goes.
+    pub async fn end(&mut self) {
+        self.app.stopping.send_replace(true);
+        tokio::time::timeout(PATIENCE, &mut self.serving)
+            .await
+            .expect("the server stops")
+            .unwrap();
+        self.crash();
     }
 
     /// Ends the server and waits for its port to close.

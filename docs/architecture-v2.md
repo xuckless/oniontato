@@ -46,6 +46,10 @@ host name in the TLS handshake and passes the encrypted bytes on; the certificat
 Whoever controls the domain could in theory issue themselves another certificate, so invite links also carry the hash of
 the server's own keys and clients check it. The relay does see IP addresses, times and sizes.
 
+That connection is QUIC where UDP gets through, so that a packet lost on a home's Wi-Fi holds up one visitor and not all
+of them, and else TLS over TCP, which is tried after two seconds. Visitors come over TCP either way. Whoever runs a relay
+opens its port for both TCP and UDP.
+
 An invite link can list several addresses for one server (domain, the owner's own, relay). The client tries them in
 order. A signed-in app is told where the server is reached now, keeps the new addresses ahead of the old ones and falls
 back on those. If every address it knows has stopped working, it looks in the public directory, below.

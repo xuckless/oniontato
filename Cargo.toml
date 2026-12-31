@@ -39,6 +39,7 @@ ed25519-dalek = { version = "2.2", features = ["zeroize"] }
 env_logger = "0.11"
 futures = "0.3"
 getrandom = "0.2"
+jiff = "1"
 libwebrtc = "0.5.2"
 log = "0.4"
 nokhwa = { version = "0.10.11", features = ["input-native"] }

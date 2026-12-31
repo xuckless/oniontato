@@ -5,9 +5,10 @@
 End-to-end encrypted chat and calls for macOS, Windows, Linux and the web.
 Personal/family project, open source under the [AGPL-3.0](LICENSE).
 
-The server is a relay, a mailbox and a directory. It never sees message or call
-content: clients encrypt with **MLS** (RFC 9420, via OpenMLS, with a hybrid
-post-quantum X-Wing ciphersuite), and call media will use **SFrame**.
+The server is a relay, a mailbox and a directory. In end-to-end encrypted conversations it can't read messages, files
+or calls: clients encrypt with **MLS** (RFC 9420, via OpenMLS, with a hybrid post-quantum X-Wing ciphersuite).
+[What Oniontato answers for, and what it doesn't](docs/architecture-v2.md) is a hard line: server-readable channels, and
+what a server must know to work, are the org's.
 
 | Part | Stack |
 | --- | --- |

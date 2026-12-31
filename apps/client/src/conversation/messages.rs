@@ -12,8 +12,8 @@ use oniontato_client_core::{
 };
 use oniontato_policy::keys;
 use oniontato_ui_kit::{
-    avatar, empty_state, image_source,
-    text::{bytes, clock, date},
+    avatar, empty_state, image_source, note,
+    text::{SAVED_FILE, bytes, clock, date, now_ms},
     theme::potato,
 };
 use parallax::{
@@ -26,7 +26,7 @@ use parallax::{
 };
 use parallax_rich_text::text::TextView;
 
-use super::{Composing, ConversationPane, name_of, now_ms, send};
+use super::{Composing, ConversationPane, name_of, send};
 
 const REACTIONS: [&str; 6] = ["👍", "❤️", "😂", "🎉", "😮", "😢"];
 /// Messages of one person this close together share a name line.
@@ -120,9 +120,13 @@ fn file(
         }
         Transfer::Local(path) => {
             let path = path.clone();
-            Button::new(SharedString::from(format!("open-{:?}", id.0)), "Open")
-                .variant(Variant::Secondary)
-                .on_click(move |_, _, cx| cx.open_with_system(&path))
+            div()
+                .child(note(SAVED_FILE))
+                .child(
+                    Button::new(SharedString::from(format!("open-{:?}", id.0)), "Open")
+                        .variant(Variant::Secondary)
+                        .on_click(move |_, _, cx| cx.open_with_system(&path)),
+                )
                 .into_any_element()
         }
         Transfer::Expired => Text::caption("No longer on the server").into_any_element(),
@@ -366,7 +370,7 @@ impl ConversationPane {
                 .flex()
                 .gap(Space::Tight.px(window, cx))
                 .child(Text::body(name.clone()))
-                .child(Text::caption(format!("{} UTC", clock(message.sent_at))))
+                .child(Text::caption(clock(message.sent_at)))
         });
         let gutter = div()
             .flex_none()

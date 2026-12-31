@@ -28,7 +28,7 @@ type Toggle = (
 const TOGGLES: [Toggle; 3] = [
     (
         "private",
-        "Private mode: calls go through the server, no previews, no automatic downloads",
+        "Private mode: calls go through the server, and notifications show no message text",
         |s| s.privacy == Privacy::Private,
         |s, on| {
             s.privacy = if on {

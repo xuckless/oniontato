@@ -6,17 +6,14 @@ mod header;
 mod members;
 mod messages;
 
-use std::{
-    path::PathBuf,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::path::PathBuf;
 
 use oniontato_client_core::{
     AccountId, Action, AppState, Id,
     action::OrgAction,
     state::{Account, Body, Connection, Conversation, Message, OrgPage},
 };
-use oniontato_ui_kit::empty_state;
+use oniontato_ui_kit::{empty_state, text::now_ms};
 use parallax::{
     gpui::{ScrollHandle, Subscription},
     prelude::*,
@@ -59,12 +56,6 @@ pub struct ConversationPane {
     /// The newest message drawn: a new one scrolls to the end.
     newest: Option<Id>,
     _subscriptions: [Subscription; 3],
-}
-
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| since.as_millis() as i64)
 }
 
 fn name_of(account: &Account, user: Id) -> SharedString {

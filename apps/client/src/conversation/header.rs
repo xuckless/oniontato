@@ -5,7 +5,10 @@ use oniontato_client_core::{
     state::{Account, Connection, Conversation, ConversationKind, OrgPage, Trust},
 };
 use oniontato_policy::keys;
-use oniontato_ui_kit::{page_header, text::encryption_words};
+use oniontato_ui_kit::{
+    page_header,
+    text::{encryption_words, meaning},
+};
 use parallax::{
     prelude::*,
     widgets::{Space, Text, button::elastic::Variant, generic::Button},
@@ -114,14 +117,10 @@ impl ConversationPane {
             .iter()
             .find(|m| **m != account.me && !group)
             .copied();
-        let meaning = match conversation.server_readable {
-            true => "the server and its admins can read these messages",
-            false => "only the people here can read these messages",
-        };
-        let mut facts = vec![format!(
-            "{}: {meaning}.",
-            encryption_words(conversation.server_readable)
-        )];
+        let mut facts = vec![
+            encryption_words(conversation.server_readable).to_owned(),
+            meaning(conversation.server_readable).to_owned(),
+        ];
         facts.extend(conversation.private.then(|| "Private.".to_owned()));
         facts.extend(
             conversation

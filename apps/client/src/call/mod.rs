@@ -32,7 +32,9 @@ type Engine = Arc<Mutex<Option<Weak<dyn CallMedia>>>>;
 pub fn init(cx: &mut App) {
     let engine = Engine::default();
     let made = engine.clone();
-    let client = store::client(cx);
+    let Some(client) = store::client_of(cx) else {
+        return;
+    };
     client.media(Arc::new(move |config, events| {
         let media: Arc<dyn CallMedia> = Arc::from(oniontato_media::engine(config)?);
         media.events(Box::new(move |event| events(event)));
@@ -47,7 +49,8 @@ pub fn init(cx: &mut App) {
         let mut cue = Cue::Silent;
         let mut playing: Option<Task<()>> = None;
         loop {
-            let call: Option<Call> = cx.update(|cx| store::client(cx).state().call.clone());
+            let call: Option<Call> =
+                cx.update(|cx| store::client_of(cx).and_then(|c| c.state().call.clone()));
 
             let next = cue.after(call.as_ref().map(|call| &call.phase));
             if next != cue {

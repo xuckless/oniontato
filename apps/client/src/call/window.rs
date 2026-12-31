@@ -1,14 +1,14 @@
 //! The call's own window: everyone's picture as a grid or around whoever speaks, and the controls.
 
-use std::{
-    collections::HashMap,
-    sync::PoisonError,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{collections::HashMap, sync::PoisonError, time::Duration};
 
 use oniontato_client_core::{AccountId, Action, action::OrgAction, state::CallPhase};
 use oniontato_media::{Source, VideoFrame, Watch};
-use oniontato_ui_kit::{avatar, empty_state, page_header, text::encryption_words, theme};
+use oniontato_ui_kit::{
+    avatar, empty_state, page_header,
+    text::{encryption_words, now_ms},
+    theme,
+};
 use parallax::{
     gpui::{
         Bounds, DevicePixels, LiveImage, LiveImageFrame, ObjectFit, Role, Task, TitlebarOptions,
@@ -249,10 +249,7 @@ impl Render for CallWindow {
             CallPhase::RingingOut => "Calling…".to_owned(),
             CallPhase::Connecting => "Connecting…".to_owned(),
             CallPhase::Active { since } => {
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_or(0, |d| d.as_millis() as i64);
-                let seconds = now.saturating_sub(*since).max(0) / 1000;
+                let seconds = now_ms().saturating_sub(*since).max(0) / 1000;
                 format!("{:02}:{:02}", seconds / 60, seconds % 60)
             }
             CallPhase::Failed(message) => message.clone(),

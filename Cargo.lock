@@ -6132,6 +6132,7 @@ dependencies = [
 name = "oniontato-ui-kit"
 version = "0.2.0"
 dependencies = [
+ "jiff",
  "log",
  "oniontato-policy",
  "parallax",

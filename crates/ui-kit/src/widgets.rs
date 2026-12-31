@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use parallax::{
+    TestTextExt as _,
     gpui::{self, Image, ImageFormat, ImageSource},
     prelude::*,
     widgets::{Avatar, AvatarSize, AvatarStatus, Heading, Space, Text},
@@ -161,4 +162,10 @@ pub fn page_header(title: impl Into<SharedString>, window: &Window, cx: &App) ->
         .border_b_1()
         .border_color(theme.colors.border)
         .child(div().flex_1().min_w_0().child(Heading::h3(title)))
+}
+
+/// A line the person is told, which tests can read back: what is protected, what went wrong.
+pub fn note(words: impl Into<SharedString>) -> impl IntoElement {
+    let words = words.into();
+    Text::muted(words.clone()).test_text(words)
 }

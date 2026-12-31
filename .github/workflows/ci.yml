@@ -38,6 +38,8 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: nextest
+      - if: matrix.part == 'test' && runner.os == 'Windows'
+        run: .github/scripts/localhost-names.ps1
       # On a Mac `cargo parallax` compiles the notifications' Swift code, and cargo alone doesn't. The app calls it
       # only from inside an app bundle, which no test program is.
       - if: matrix.part == 'test'

@@ -176,7 +176,10 @@ async fn socket(proxy: &Proxy) -> Result<impl Sized, u16> {
 async fn two_visitors_of_one_proxy_have_limits_of_their_own() {
     let authority = Authority::new();
     let server = Server::start().await;
+    // By address: Windows takes two seconds to find that nothing listens for "localhost" on ::1, and over 65 sockets
+    // the server drops the first ones, which say nothing, before the last is open.
     let from = |visitor| Way {
+        host: "127.0.0.1",
         visitor,
         ..Way::default()
     };

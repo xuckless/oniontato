@@ -1,5 +1,5 @@
-//! Calls: a mesh of peer connections. The server says who is in and when it ends; signals are sealed with keys of the
-//! conversation's MLS group.
+//! Calls: a mesh of peer connections. The server says who is in and when it ends; signals are sealed, and every frame
+//! of sound and picture encrypted, with keys of the conversation's MLS group.
 
 mod keys;
 
@@ -519,6 +519,25 @@ async fn connect(
     })
 }
 
+/// Gives the engine the frame keys of the group's epoch: ours, and those of each device in `peers`. One it has already
+/// changes nothing.
+fn arm(
+    ctx: &Ctx,
+    conversation: Id,
+    call: Id,
+    media: &dyn CallMedia,
+    peers: &[Vec<u8>],
+) -> Result<(), Error> {
+    let me = mine(ctx)?.1;
+    let core = ctx.core();
+    let theirs = peers.iter().map(|peer| (Some(&peer[..]), &peer[..]));
+    for (sender, device) in std::iter::once((None, &me[..])).chain(theirs) {
+        let (epoch, key) = core.media_key(conversation.0, call.0, device)?;
+        media.set_key(sender, epoch, &key)?;
+    }
+    Ok(())
+}
+
 /// Makes the peer connections those the server lists. The smaller device id makes the offer.
 fn mesh(ctx: &Ctx, id: Id, joined: &mut Joined, call: &protocol::Call) -> Result<(), Error> {
     let me = mine(ctx)?.1;
@@ -537,6 +556,8 @@ fn mesh(ctx: &Ctx, id: Id, joined: &mut Joined, call: &protocol::Call) -> Result
     for gone in joined.peers.iter().filter(|p| !wanted.contains(p)) {
         joined.media.remove_peer(gone);
     }
+    let conversation = Id::from_slice(&call.conversation_id).ok_or(Error::Protocol)?;
+    arm(ctx, conversation, id, &*joined.media, &wanted)?;
     for new in wanted.iter().filter(|p| !joined.peers.contains(p)) {
         joined.media.add_peer(new, me < *new)?;
     }
@@ -1110,12 +1131,17 @@ async fn signalled(ctx: &Arc<Ctx>, new: Option<&protocol::CallSignal>) -> Result
     let slot = ctx.call.lock().await;
     let Some(Live {
         id,
+        conversation,
         stage: Stage::Joined(joined),
         ..
     }) = slot.as_ref()
     else {
         return Ok(());
     };
+    // Without a signal: the group moved to a new epoch.
+    if new.is_none() {
+        arm(ctx, *conversation, *id, &*joined.media, &joined.peers)?;
+    }
     let held = ctx.call_keys().as_mut().map(|keys| keys.held(now()));
     for signal in held.unwrap_or_default().iter().chain(new) {
         if let Err(error) = take(ctx, *id, joined, signal) {

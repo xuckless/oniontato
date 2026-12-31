@@ -29,6 +29,8 @@ use crate::store;
 pub use app_settings::{AppSettingsPage, device_name_field};
 pub use devices::DevicesPage;
 pub use invites::InvitesPage;
+#[cfg(test)]
+pub use linking::picture;
 pub use linking::{LinkingPage, progress as link_progress};
 pub use org_settings::OrgSettingsPage;
 pub use people::PeoplePage;

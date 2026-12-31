@@ -69,8 +69,7 @@ pub struct Client {
 
 impl Client {
     pub fn start(config: ClientConfig) -> Self {
-        // Already installed is fine.
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        crate::trust::install_provider();
         let (input, queue) = mpsc::unbounded_channel();
         let (publish, states) = watch::channel(Arc::new(AppState::default()));
         let media = Arc::new(Mutex::new(None));

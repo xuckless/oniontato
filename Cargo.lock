@@ -6036,6 +6036,7 @@ dependencies = [
  "parallax-tray-icon",
  "reqwest",
  "rustix 1.1.7",
+ "rustls",
  "serde_json",
  "tempfile",
  "zbus 5.19.2",
@@ -6077,6 +6078,7 @@ name = "oniontato-media"
 version = "0.2.0"
 dependencies = [
  "futures",
+ "getrandom 0.2.17",
  "image",
  "libwebrtc",
  "log",

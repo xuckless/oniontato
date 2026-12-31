@@ -5,16 +5,17 @@ use std::sync::Arc;
 use oniontato_client_core::{
     Action, Id,
     action::OrgAction,
-    state::{Account, AsideKind, Found, OrgPage, Route},
+    state::{Account, AsideKind, Found, Link, OrgPage, Route},
 };
 use oniontato_policy::{Value, keys};
-use parallax::gpui::{self, TestAppContext};
+use parallax::gpui::{self, ClipboardKind, TestAppContext};
 
 use crate::{
     action_tests::{reported, threaded},
     app_tests::{at, home},
     background::{self, Closing},
     conversation::watched,
+    shell::pages::picture,
     testing::{Core as _, Screen, Step::RightClick, WIDE, open},
 };
 
@@ -288,4 +289,28 @@ fn a_thread_or_the_pins_go_over_the_members(cx: &mut TestAppContext) {
     screen.taken();
     screen.press("escape");
     assert_eq!(screen.taken(), [Action::Org(home(), OrgAction::CloseAside)]);
+}
+
+/// A link code is about 1,800 characters since its key became post-quantum: it still has a picture, and is copied whole.
+#[gpui::test]
+fn a_long_link_code_is_drawn_and_copied_whole(cx: &mut TestAppContext) {
+    let code = "abcdefghij".repeat(180);
+    let mut state = chat(|_| {});
+    state.route = Route::Org {
+        account: home(),
+        page: OrgPage::Devices,
+    };
+    state.link = Link::Showing {
+        code: code.clone(),
+        expires_at: 0,
+    };
+    assert!(picture(&code).is_some());
+    let mut screen = open(cx, state, WIDE);
+    screen.tall();
+    screen.click("Copy code");
+    let copied = screen.cx.cx.read(|cx| {
+        let item = cx.read_clipboard(ClipboardKind::Standard);
+        item.and_then(|item| item.text())
+    });
+    assert_eq!(copied, Some(code));
 }

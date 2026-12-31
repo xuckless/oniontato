@@ -11,14 +11,15 @@ use parallax::{
         generic::{Button, TextField},
     },
 };
-use qrcode::{Color, QrCode};
+use qrcode::{Color, EcLevel, QrCode};
 
 use super::follow;
 use crate::store;
 
 /// The blank border a scanner needs, in modules.
 const QUIET: usize = 4;
-const QR_SIZE: f32 = 16.;
+/// The code holds a post-quantum key, so the picture has many modules and needs the room.
+const QR_SIZE: f32 = 24.;
 
 pub struct LinkingPage {
     account: AccountId,
@@ -44,8 +45,9 @@ fn cancel(label: &'static str) -> Button {
 }
 
 /// The code as a QR picture, black on white in every theme or cameras won't read it. `None` if it is too long for one.
-pub(super) fn picture(code: &str) -> Option<AnyElement> {
-    let qr = QrCode::new(code.as_bytes()).ok()?;
+pub fn picture(code: &str) -> Option<AnyElement> {
+    // The lowest correction level: a screen isn't scratched, and fewer modules scan better.
+    let qr = QrCode::with_error_correction_level(code.as_bytes(), EcLevel::L).ok()?;
     let (width, colors) = (qr.width(), qr.to_colors());
     let paint = move |bounds: Bounds<Pixels>, (), window: &mut Window, _: &mut App| {
         window.paint_quad(fill(bounds, gpui::white()));
@@ -179,5 +181,18 @@ impl Render for LinkingPage {
             .gap(Space::Related.px(window, cx))
             .child(section_label("Link a device", window, cx))
             .children(body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_link_code_fits_a_picture() {
+        // The longest the crypto tests allow a code to be.
+        for (name, length, shown) in [("a code", 2000, true), ("far too long", 4000, false)] {
+            assert_eq!(picture(&"a".repeat(length)).is_some(), shown, "{name}");
+        }
     }
 }

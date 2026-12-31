@@ -5,16 +5,14 @@ use ed25519_dalek::{Signer as _, SigningKey};
 use oniontato_protocol::{
     Challenge, Content, DeviceCert, KnownKey, LinkOffered, LinkPayload, Text, content, context,
 };
-use openmls::prelude::{
-    HpkeAeadType, HpkeCiphertext, HpkeConfig, HpkeKdfType, HpkeKemType, OpenMlsCrypto as _,
-    OpenMlsProvider as _,
-};
+use openmls::prelude::{OpenMlsCrypto as _, OpenMlsProvider as _};
 use prost::Message as _;
+use sha2::{Digest as _, Sha256};
 
 use crate::{
     CHUNK_OVERHEAD, Core, Error, FileKey, MemberDevice, PendingCommit, Received, Record,
-    RecordMutation, group::pad, identity::signed_input, safety_number, seal::Sealer,
-    verify_device_cert, verify_server_hello,
+    RecordMutation, account::LINK_HPKE, group::pad, identity::signed_input, safety_number,
+    seal::Sealer, verify_device_cert, verify_server_hello,
 };
 
 const KEY: [u8; 32] = [7; 32];
@@ -152,29 +150,23 @@ fn known_answers() {
     assert_eq!(key.verifying_key().to_bytes()[..], public);
     assert_eq!(key.sign(b"").to_bytes()[..], signature);
 
-    // RFC 9180: mode 0, X25519, HKDF-SHA256, ChaCha20Poly1305, the first encryption.
+    // draft-ietf-hpke-pq test vectors, MLKEM768-X25519 (X-Wing): DeriveKeyPair for the linking suite.
     let core = empty();
-    let plain = core.provider.crypto().hpke_open(
-        HpkeConfig(
-            HpkeKemType::DhKem25519,
-            HpkeKdfType::HkdfSha256,
-            HpkeAeadType::ChaCha20Poly1305,
-        ),
-        &HpkeCiphertext {
-            kem_output: hex("1afa08d3dec047a643885163f1180476fa7ddb54c6a8029ea33f95796bf2ac4a")
-                .into(),
-            ciphertext: hex(
-                "1c5250d8034ec2b784ba2cfd69dbdb8af406cfe3ff938e131f0def8c8b60b4db21993c62ce81883d2dd1b51a28",
-            )
-            .into(),
-        },
-        &hex("8057991eef8f1f1af18f4a9491d16a1ce333f695d4db8e38da75975c4478e0fb"),
-        &hex("4f6465206f6e2061204772656369616e2055726e"),
-        &hex("436f756e742d30"),
+    let keys = core
+        .provider
+        .crypto()
+        .derive_hpke_keypair(
+            LINK_HPKE,
+            &hex("c8575d137deab99ac98fb0873048c83c3a1f47ef5b409f609c0ca652f58c83e0"),
+        )
+        .unwrap();
+    assert_eq!(
+        keys.private[..],
+        hex("b6bfa0299b955e85224df2e468f29eeab377ff3b96d4462b39447a22d32b91be")
     );
     assert_eq!(
-        plain.unwrap(),
-        hex("4265617574792069732074727574682c20747275746820626561757479")
+        Sha256::digest(&keys.public)[..],
+        hex("ad42b3d8669605eb351273b945e2f4bfe62986517b411e606c225d96d4de9099")
     );
 
     // What a signature covers: the context, a zero, then the parts.
@@ -454,6 +446,8 @@ fn linking_carries_the_account_and_the_known_keys() {
         (&read.org[..], &read.device_name[..], &read.device_id[..]),
         ("home", "Laptop", &start.device_id[..])
     );
+    // Still small enough for a QR picture, and for a pasted code.
+    assert!(start.code.len() <= 2000, "{}", start.code.len());
     let known = vec![KnownKey {
         user_id: vec![2; 16].into(),
         account_key: vec![5; 32].into(),
@@ -462,6 +456,8 @@ fn linking_carries_the_account_and_the_known_keys() {
     }];
     let (device, offered) = offer(&old, &start.code, known.clone());
     assert_eq!(offered.link_id[..], start.link_id);
+    // X-Wing's encapsulation: an ML-KEM-768 ciphertext and an X25519 key.
+    assert_eq!(offered.bundle.as_ref().unwrap().enc.len(), 1088 + 32);
     assert!(verify_device_cert(
         &me.account_key,
         &ORG,
@@ -550,7 +546,7 @@ fn link_codes_are_checked_and_cancelled_links_forgotten() {
 
     let good = LinkPayload {
         link_id: vec![1; 16].into(),
-        hpke_key: vec![2; 32].into(),
+        hpke_key: vec![2; 1216].into(),
         server_key: vec![3; 32].into(),
         device_id: device_id(&account("alice", 1)).into(),
         ..Default::default()
@@ -572,7 +568,9 @@ fn link_codes_are_checked_and_cancelled_links_forgotten() {
         "oniontato-link:AAAA".into(),
         format!("oniontato-link:{}", "A".repeat(5000)),
         code(|p| p.link_id = vec![1; 15].into()),
-        code(|p| p.hpke_key = vec![2; 31].into()),
+        code(|p| p.hpke_key = vec![2; 1215].into()),
+        // An X25519 key alone is not taken.
+        code(|p| p.hpke_key = vec![2; 32].into()),
         code(|p| p.server_key = vec![3; 31].into()),
         code(|p| p.device_id = vec![1; 33].into()),
     ] {

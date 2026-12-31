@@ -168,7 +168,7 @@ impl Scene {
             db: Db::in_memory(&[7; 32]).unwrap(),
             core: Arc::new(Mutex::new(mine)),
             emit: Emit(input),
-            http: reqwest::Client::new(),
+            http: crate::trust::http(),
             dir: std::path::PathBuf::new(),
             media: Arc::default(),
             states: seen,

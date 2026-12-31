@@ -166,7 +166,11 @@ enum Did {
     HangUp,
 }
 
+/// What [`CallMedia::set_key`] was told: whose frames (None: its own), from which epoch, under what.
+type FrameKey = (Option<Vec<u8>>, u64, [u8; 32]);
+
 struct Engine {
+    keys: Mutex<Vec<FrameKey>>,
     config: MediaConfig,
     events: MediaEvents,
     log: Mutex<Vec<Did>>,
@@ -181,6 +185,13 @@ impl Engine {
 
     fn has(&self, what: &Did) -> bool {
         self.log.lock().unwrap().contains(what)
+    }
+
+    /// The newest epoch and key it has for `sender`'s frames.
+    fn key(&self, sender: Option<&[u8]>) -> Option<(u64, [u8; 32])> {
+        let keys = self.keys.lock().unwrap();
+        let newest = keys.iter().rev().find(|key| key.0.as_deref() == sender);
+        newest.map(|(_, epoch, key)| (*epoch, *key))
     }
 
     fn peer(&self) -> Vec<u8> {
@@ -223,6 +234,12 @@ impl CallMedia for Engine {
     fn remove_peer(&self, peer: &[u8]) {
         self.peers.lock().unwrap().retain(|p| p != peer);
         self.did(Did::Remove);
+    }
+
+    fn set_key(&self, sender: Option<&[u8]>, epoch: u64, key: &[u8; 32]) -> Result<(), Error> {
+        let sender = sender.map(<[u8]>::to_vec);
+        self.keys.lock().unwrap().push((sender, epoch, *key));
+        Ok(())
     }
 
     fn signal(&self, peer: &[u8], signal: Signal) -> Result<(), Error> {
@@ -303,6 +320,7 @@ impl Engines {
         let engines = self.clone();
         Arc::new(move |config, events| {
             let engine = Arc::new(Engine {
+                keys: Mutex::default(),
                 config,
                 events,
                 log: Mutex::default(),
@@ -1065,6 +1083,23 @@ async fn a_group_call_follows_who_is_in_the_conversation() {
         assert!(one.engines.last().has(&Did::Remove));
     }
 
+    // Each device's frames are under a key of its own, which every other in the call was given.
+    let ann_id = ben.person.member(ben.account, "ann").await;
+    let ann_device = ben
+        .sees("ann's device", |c| {
+            let ann = c.peers.iter().find(|p| p.user == ann_id);
+            ann.map(|p| p.device.clone())
+        })
+        .await;
+    let before = ann.engines.last().key(None).unwrap();
+    for one in [&ben, &cat] {
+        wait("ann's key", || {
+            one.engines.last().key(Some(&ann_device)) == Some(before)
+        })
+        .await;
+    }
+    assert_ne!(ben.engines.last().key(None).unwrap().1, before.1);
+
     // Removed from the group, then from the org.
     let cat_id = ann.person.member(ann.account, "cat").await;
     ann.act(OrgAction::ChangeMembers {
@@ -1076,6 +1111,16 @@ async fn a_group_call_follows_who_is_in_the_conversation() {
     assert!(cat.engines.last().has(&Did::HangUp));
     ann.talking(1).await;
     ben.talking(1).await;
+    // Ann's frames move to a key of an epoch cat was never in, and ben's engine has it.
+    wait("the next key", || {
+        let next = ann.engines.last().key(None).unwrap();
+        next.0 > before.0 && ben.engines.last().key(Some(&ann_device)) == Some(next)
+    })
+    .await;
+    let next = ann.engines.last().key(None).unwrap();
+    assert_ne!(next.1, before.1);
+    let cats = cat.engines.last();
+    assert!(cats.keys.lock().unwrap().iter().all(|key| key.2 != next.1));
     // The two who stay hear each other in the epoch without cat.
     ben.act(OrgAction::SetCamera(true));
     ann.sees("ben's camera", |c| c.peers[0].camera.then_some(()))

@@ -1,0 +1,134 @@
+//! What the person should hear about: the core's notices as toasts, and new messages and calls as system
+//! notifications and the app's badge.
+
+use std::sync::Arc;
+
+use oniontato_client_core::{
+    AccountId, Action, Id,
+    state::{Account, AppState, CallPhase, Conversation, OrgPage, Privacy, Route},
+};
+use parallax::{
+    gpui::{App, TaskExt as _, Window},
+    widgets::{Status, Toast, Toasts},
+};
+use parallax_notifications::Notification;
+
+use crate::store;
+
+/// What has been told already.
+#[derive(Default)]
+pub struct Announcer {
+    seen: Arc<AppState>,
+    /// Notice ids only grow: everything up to here has been shown.
+    toasted: u64,
+}
+
+/// The id of a conversation's notification, which a tap hands back.
+fn tag(account: AccountId, conversation: Id) -> String {
+    format!("{:?}/{:?}", account.0, conversation.0)
+}
+
+/// Where a tapped notification leads.
+pub fn destination(state: &AppState, tapped: &str) -> Option<(AccountId, OrgPage)> {
+    state.accounts.iter().find_map(|account| {
+        let found = account
+            .conversations
+            .iter()
+            .find(|c| tag(account.id, c.id) == tapped)?;
+        Some((account.id, OrgPage::Conversation(found.id)))
+    })
+}
+
+fn unread(state: &AppState) -> u32 {
+    let conversations = state.accounts.iter().flat_map(|a| &a.conversations);
+    conversations
+        .map(|c| if c.muted { c.mentions } else { c.unread })
+        .sum()
+}
+
+/// Conversations with something new that the person isn't looking at. An org that just appeared is old news.
+fn arrivals<'a>(
+    before: &'a AppState,
+    now: &'a AppState,
+    watching: bool,
+) -> impl Iterator<Item = (&'a Account, &'a Conversation)> {
+    now.accounts.iter().flat_map(move |account| {
+        let old = before.accounts.iter().find(|a| a.id == account.id);
+        account.conversations.iter().filter_map(move |c| {
+            let had = old?
+                .conversations
+                .iter()
+                .find(|o| o.id == c.id)
+                .map_or((0, 0), |o| (o.unread, o.mentions));
+            let open = now.route
+                == Route::Org {
+                    account: account.id,
+                    page: OrgPage::Conversation(c.id),
+                };
+            let news = c.mentions > had.1 || (c.unread > had.0 && !c.muted);
+            (news && !(watching && open)).then_some((&**account, c))
+        })
+    })
+}
+
+impl Announcer {
+    pub fn on_change(&mut self, window: &mut Window, cx: &mut App) {
+        let now = store::state(cx);
+        for notice in now.notices.iter().filter(|n| n.id > self.toasted) {
+            let id = notice.id;
+            let status = if notice.problem {
+                Status::Danger
+            } else {
+                Status::Neutral
+            };
+            let toast = Toast::new(notice.text.clone())
+                .status(status)
+                .on_close(move |_, _, cx| store::send(Action::DismissNotice(id), cx));
+            if let Err(error) = Toasts::show(window, cx, toast) {
+                log::warn!("cannot show a notice: {error}");
+            }
+        }
+        self.toasted = now
+            .notices
+            .iter()
+            .map(|n| n.id)
+            .fold(self.toasted, u64::max);
+
+        let with_text =
+            now.settings.notifications_show_text && now.settings.privacy != Privacy::Private;
+        for (account, conversation) in arrivals(&self.seen, &now, window.is_window_active()) {
+            let text = conversation
+                .last_message
+                .as_ref()
+                .filter(|_| with_text)
+                .map(|m| m.text.clone());
+            let notification = Notification::new(
+                tag(account.id, conversation.id),
+                format!("{} · {}", conversation.title, account.org_name),
+            )
+            .body(text.unwrap_or_else(|| "New message".to_owned()));
+            parallax_notifications::show(notification, cx).detach_and_log_err(cx);
+        }
+        let ringing = now
+            .call
+            .as_ref()
+            .filter(|call| call.phase == CallPhase::RingingIn);
+        if let Some(call) = ringing
+            && self.seen.call.as_ref().is_none_or(|old| old.id != call.id)
+            && !window.is_window_active()
+        {
+            let notification =
+                Notification::new(tag(call.account, call.conversation), "Incoming call");
+            parallax_notifications::show(notification, cx).detach_and_log_err(cx);
+        }
+        let badge = unread(&now);
+        if badge != unread(&self.seen) {
+            parallax_notifications::set_badge(badge, cx).detach_and_log_err(cx);
+        }
+        // Asked for when there is first something to notify about, not on a bare first start.
+        if self.seen.accounts.is_empty() && !now.accounts.is_empty() {
+            parallax_notifications::ask_permission(window, cx).detach_and_log_err(cx);
+        }
+        self.seen = now;
+    }
+}

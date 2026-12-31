@@ -1,0 +1,125 @@
+//! What every effect gets, one for each signed-in account, and the errors effects return.
+
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use oniontato_crypto::Core;
+use oniontato_protocol as protocol;
+use tokio::sync::watch;
+
+use crate::{
+    AccountId, MediaFactory,
+    db::Db,
+    event::Emit,
+    net::Conn,
+    state::{Account, AppState},
+};
+
+/// `Display` is shown to the person, so it never holds keys, tokens or message text.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum Error {
+    #[error("Could not read or write local data: {0}")]
+    Storage(String),
+    #[error(transparent)]
+    Crypto(#[from] oniontato_crypto::Error),
+    #[error("{}", .0.message)]
+    Server(protocol::Error),
+    #[error("Not connected to the server.")]
+    Offline,
+    #[error("The server answered with something unexpected.")]
+    Protocol,
+    #[error("{0}")]
+    Invalid(&'static str),
+    #[error("The transfer failed.")]
+    Http(#[from] reqwest::Error),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Media(#[from] oniontato_media::Error),
+}
+
+impl Error {
+    /// The server's reason, when it gave one.
+    pub(crate) fn code(&self) -> Option<protocol::ErrorCode> {
+        match self {
+            Self::Server(error) => Some(error.code()),
+            _ => None,
+        }
+    }
+}
+
+/// The reply named beside a request: `reply!(ctx.conn.request(body).await?, Member)`.
+macro_rules! reply {
+    ($body:expr, $variant:ident) => {
+        match $body {
+            oniontato_protocol::server_frame::Body::$variant(value) => Ok(value),
+            _ => Err($crate::ctx::Error::Protocol),
+        }
+    };
+}
+pub(crate) use reply;
+
+/// Unix milliseconds.
+pub(crate) fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
+pub(crate) fn random<const N: usize>() -> Result<[u8; N], Error> {
+    let mut bytes = [0; N];
+    getrandom::getrandom(&mut bytes)
+        .map_err(|_| Error::Invalid("This system gives no random numbers."))?;
+    Ok(bytes)
+}
+
+pub(crate) struct Ctx {
+    pub account: AccountId,
+    pub conn: Conn,
+    pub db: Db,
+    pub core: Arc<Mutex<Core>>,
+    pub emit: Emit,
+    pub http: reqwest::Client,
+    /// The client's data folder.
+    pub dir: PathBuf,
+    /// Set by `Client::media`; calls need it.
+    pub media: Arc<Mutex<Option<MediaFactory>>>,
+    pub states: watch::Receiver<Arc<AppState>>,
+    /// One delivery at a time, so the outbox goes out in order.
+    pub sending: tokio::sync::Mutex<()>,
+    /// The call this account rings with or is in.
+    pub call: tokio::sync::Mutex<Option<crate::features::calls::Live>>,
+}
+
+impl Ctx {
+    /// Runs a crypto call and persists whatever it changed, also when it failed halfway.
+    pub(crate) fn crypto<T>(
+        &self,
+        f: impl FnOnce(&mut Core) -> oniontato_crypto::Result<T>,
+    ) -> Result<T, Error> {
+        let mut core = self.core();
+        let out = f(&mut core);
+        self.db.persist(&mut core)?;
+        Ok(out?)
+    }
+
+    pub(crate) fn core(&self) -> MutexGuard<'_, Core> {
+        self.core.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn state(&self) -> Arc<AppState> {
+        self.states.borrow().clone()
+    }
+
+    /// This account as the interface sees it.
+    pub(crate) fn me(&self) -> Option<Arc<Account>> {
+        self.state()
+            .accounts
+            .iter()
+            .find(|a| a.id == self.account)
+            .cloned()
+    }
+}

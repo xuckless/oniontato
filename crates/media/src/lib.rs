@@ -3,7 +3,12 @@
 //!
 //! No Parallax, no Oniontato types, no networking of its own: signals go out and come in as values.
 
+mod capture;
+mod engine;
+
 use std::sync::Arc;
+
+pub use engine::engine;
 
 /// BGRA, premultiplied, rows top down: what `LiveImageFrame::bgra8` takes.
 #[derive(Clone, Debug)]
@@ -27,18 +32,34 @@ pub enum Source {
 pub enum Signal {
     Offer(String),
     Answer(String),
-    Candidate { candidate: String, sdp_mid: String, sdp_m_line_index: i32 },
+    Candidate {
+        candidate: String,
+        sdp_mid: String,
+        sdp_m_line_index: i32,
+    },
 }
 
 #[derive(Clone, Debug)]
 pub enum MediaEvent {
     /// Send it to that device, sealed.
-    Signal { peer: Vec<u8>, signal: Signal },
-    Connected { peer: Vec<u8> },
-    Disconnected { peer: Vec<u8> },
+    Signal {
+        peer: Vec<u8>,
+        signal: Signal,
+    },
+    Connected {
+        peer: Vec<u8>,
+    },
+    Disconnected {
+        peer: Vec<u8>,
+    },
     /// 0 to 1.
-    Level { peer: Option<Vec<u8>>, level: f32 },
-    Problem { message: String },
+    Level {
+        peer: Option<Vec<u8>>,
+        level: f32,
+    },
+    Problem {
+        message: String,
+    },
 }
 
 #[derive(Clone, Debug, Default)]
@@ -77,6 +98,8 @@ pub trait CameraFrames: Send {
 
 /// One call. Mesh: a peer connection for each other device. Methods may be called from any thread and don't block.
 pub trait CallMedia: Send + Sync {
+    /// Where [`MediaEvent`]s go, on a thread of the media engine. Set it before the first peer.
+    fn events(&self, on_event: Box<dyn Fn(MediaEvent) + Send + Sync>);
     /// `offer`: this side makes the offer (the smaller device id does).
     fn add_peer(&self, peer: &[u8], offer: bool) -> Result<(), Error>;
     fn remove_peer(&self, peer: &[u8]);

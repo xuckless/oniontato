@@ -13,3 +13,11 @@ workspace = true
 
 [dependencies]
 thiserror.workspace = true
+futures.workspace = true
+libwebrtc.workspace = true
+nokhwa.workspace = true
+tokio.workspace = true
+
+# Screen capture on Wayland goes through a portal that needs a GLib main loop.
+[target.'cfg(target_os = "linux")'.dependencies]
+libwebrtc = { workspace = true, features = ["glib-main-loop"] }

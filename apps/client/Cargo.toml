@@ -15,3 +15,21 @@ workspace = true
 parallax.workspace = true
 oniontato-client-core.workspace = true
 oniontato-ui-kit.workspace = true
+oniontato-policy.workspace = true
+oniontato-media.workspace = true
+parallax-app-storage.workspace = true
+parallax-audio-playback.workspace = true
+parallax-command-palette.workspace = true
+parallax-desktop-app-lifecycle.workspace = true
+parallax-notifications.workspace = true
+parallax-rich-text.workspace = true
+parallax-system.workspace = true
+env_logger.workspace = true
+futures.workspace = true
+getrandom.workspace = true
+log.workspace = true
+qrcode.workspace = true
+
+[dev-dependencies]
+parallax = { workspace = true, features = ["test-support"] }
+oniontato-client-core = { workspace = true, features = ["fixtures"] }

@@ -13,3 +13,19 @@ workspace = true
 
 [dependencies]
 oniontato-tunnel.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+ed25519-dalek.workspace = true
+env_logger.workspace = true
+log.workspace = true
+rusqlite.workspace = true
+rustls.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tokio-util.workspace = true
+yamux.workspace = true
+
+[dev-dependencies]
+getrandom.workspace = true
+rcgen.workspace = true
+tempfile.workspace = true

@@ -1,0 +1,400 @@
+//! Files: made and finished over the socket, their bytes moved over HTTP, one file on disk for each chunk.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use oniontato_policy::{DAY_MS, Policy, keys};
+use oniontato_protocol::{self as protocol, ErrorCode, FILE_CHUNK, FILES_PATH, server_frame};
+use rusqlite::{Connection, OptionalExtension, params};
+
+use crate::app::{App, hex, random, unhex};
+use crate::conversations::{id16, joined};
+use crate::session::{self, Session};
+use crate::{Error, Reply, policy};
+
+/// A stored chunk: the plaintext chunk plus what encryption adds.
+const CHUNK_MAX: usize = FILE_CHUNK + 1024;
+
+#[derive(Clone, Copy)]
+enum Upload {
+    Uploading,
+    Ready,
+}
+
+#[derive(Clone, Copy)]
+enum Step {
+    Put,
+    Finish,
+    Get,
+}
+
+impl Upload {
+    /// Every transition of a file. Deleting one removes its row from any state.
+    fn on(self, step: Step) -> Result<Self, Error> {
+        use Upload::{Ready, Uploading};
+        match (self, step) {
+            (Uploading, Step::Put) => Ok(Uploading),
+            (Uploading | Ready, Step::Finish) | (Ready, Step::Get) => Ok(Ready),
+            (Ready, Step::Put) => Err(Error::conflict("This file is already complete.")),
+            (Uploading, Step::Get) => Err(missing()),
+        }
+    }
+}
+
+fn missing() -> Error {
+    Error::not_found("There is no such file.")
+}
+
+struct File {
+    state: Upload,
+    conversation: [u8; 16],
+    user: [u8; 16],
+    size: i64,
+    chunks: u32,
+}
+
+/// The file, for a member of its conversation.
+fn find(c: &Connection, id: [u8; 16], user: [u8; 16], now: i64) -> Result<File, Error> {
+    let file = c
+        .query_row(
+            "SELECT ready, conversation_id, user_id, size, chunks FROM files WHERE id = ?1 AND expires_at > ?2",
+            params![id, now],
+            |row| {
+                Ok(File {
+                    state: if row.get(0)? { Upload::Ready } else { Upload::Uploading },
+                    conversation: row.get(1)?,
+                    user: row.get(2)?,
+                    size: row.get(3)?,
+                    chunks: row.get(4)?,
+                })
+            },
+        )
+        .optional()?
+        .ok_or_else(missing)?;
+    joined(c, file.conversation, user).map_err(|_| missing())?;
+    Ok(file)
+}
+
+/// Bytes reserved by the org's files, or by one member's.
+pub(crate) fn storage_used(
+    c: &Connection,
+    org: [u8; 16],
+    user: Option<[u8; 16]>,
+) -> Result<u64, Error> {
+    let used: i64 = c.query_row(
+        "SELECT coalesce(sum(size), 0) FROM files WHERE org_id = ?1 AND (?2 IS NULL OR user_id = ?2)",
+        params![org, user],
+        |row| row.get(0),
+    )?;
+    Ok(used.cast_unsigned())
+}
+
+/// Counts bytes against the daily allowance that the setting `key` names.
+fn spend(
+    c: &Connection,
+    policy: &Policy,
+    key: &str,
+    user: [u8; 16],
+    bytes: i64,
+    now: i64,
+) -> Result<(), Error> {
+    let total: i64 = c.query_row(
+        "INSERT INTO file_usage (user_id, day, kind, bytes) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (user_id, day, kind) DO UPDATE SET bytes = bytes + excluded.bytes RETURNING bytes",
+        params![user, now / DAY_MS, key, bytes],
+        |row| row.get(0),
+    )?;
+    if total > policy.number(key) {
+        return Err(Error::policy(key, "You have reached today's limit."));
+    }
+    Ok(())
+}
+
+/// Makes room within the member's and the org's storage, by deleting the oldest files if the org says so.
+fn make_room(
+    c: &Connection,
+    policy: &Policy,
+    org: [u8; 16],
+    user: [u8; 16],
+    size: i64,
+) -> Result<(), Error> {
+    let limits = [
+        (keys::FILES_STORAGE_PER_MEMBER_BYTES, Some(user)),
+        (keys::FILES_STORAGE_PER_ORG_BYTES, None),
+    ];
+    for (key, owner) in limits {
+        let most = policy.number(key).cast_unsigned();
+        while storage_used(c, org, owner)?.saturating_add(size.cast_unsigned()) > most {
+            let deleted = policy.text(keys::FILES_WHEN_FULL) == "delete_oldest"
+                && c.execute(
+                    "DELETE FROM files WHERE id = (SELECT id FROM files WHERE org_id = ?1 AND ready = 1
+                     AND (?2 IS NULL OR user_id = ?2) ORDER BY created_at, id LIMIT 1)",
+                    params![org, owner],
+                )? > 0;
+            if !deleted {
+                return Err(Error::quota("There is no room for this file."));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub async fn create_file(app: &Arc<App>, s: &Session, req: protocol::CreateFile) -> Reply {
+    policy::require_on(app, s.org, keys::FILES_ENABLED).await?;
+    app.rate("uploads", &s.user, app.limits.rates.uploads)?;
+    let conversation = id16(&req.conversation_id)?;
+    let policy = policy::of(app, s.org).await?;
+    let chunk = FILE_CHUNK as u64;
+    let chunks = u64::from(req.chunks);
+    if chunks == 0
+        || chunks > req.size / chunk + 1
+        || req.size > chunks.saturating_mul(CHUNK_MAX as u64)
+    {
+        return Err(Error::bad_request(
+            "The size and the number of chunks do not fit.",
+        ));
+    }
+    // The setting is about the file itself; what encryption adds comes on top.
+    let most = policy.number(keys::FILES_MAX_BYTES).cast_unsigned();
+    if req.size > most.saturating_add(chunks * (CHUNK_MAX - FILE_CHUNK) as u64) {
+        return Err(Error::policy(
+            keys::FILES_MAX_BYTES,
+            "This file is too large.",
+        ));
+    }
+    let size = i64::try_from(req.size).map_err(|_| Error::too_large("This file is too large."))?;
+    let id: [u8; 16] = random()?;
+    let now = app.now();
+    let expires_at = policy
+        .limit(keys::FILES_EXPIRE_DAYS)
+        .map_or(i64::MAX, |days| {
+            now.saturating_add(
+                i64::try_from(days)
+                    .unwrap_or(i64::MAX)
+                    .saturating_mul(DAY_MS),
+            )
+        });
+    let (org, user, role) = (s.org, s.user, s.role);
+    app.db
+        .write(move |c| {
+            if !joined(c, conversation, user)?.may_post(user, role) {
+                return Err(Error::forbidden("Only moderators may post here."));
+            }
+            spend(c, &policy, keys::FILES_UPLOAD_PER_DAY_BYTES, user, size, now)?;
+            make_room(c, &policy, org, user, size)?;
+            c.execute(
+                "INSERT INTO files (id, org_id, conversation_id, user_id, size, chunks, created_at, expires_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![id, org, conversation, user, size, req.chunks, now, expires_at],
+            )?;
+            Ok(())
+        })
+        .await?;
+    Ok(server_frame::Body::FileCreated(protocol::FileCreated {
+        file_id: id.to_vec().into(),
+        expires_at,
+    }))
+}
+
+pub async fn finish_file(app: &Arc<App>, s: &Session, req: protocol::FinishFile) -> Reply {
+    let id = id16(&req.file_id)?;
+    let (user, now) = (s.user, app.now());
+    app.db
+        .write(move |c| {
+            let file = find(c, id, user, now)?;
+            if file.user != user {
+                return Err(missing());
+            }
+            let ready = matches!(file.state.on(Step::Finish)?, Upload::Ready);
+            let (count, size): (u32, i64) = c.query_row(
+                "SELECT count(*), coalesce(sum(size), 0) FROM file_chunks WHERE file_id = ?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            if count != file.chunks || size != file.size {
+                return Err(Error::conflict("Not every part of the file has arrived."));
+            }
+            c.execute(
+                "UPDATE files SET ready = ?2 WHERE id = ?1",
+                params![id, ready],
+            )?;
+            Ok(())
+        })
+        .await?;
+    Ok(server_frame::Body::Ack(protocol::Ack {}))
+}
+
+/// Removes the chunks of files that no longer have a row.
+pub(crate) async fn sweep(app: &App) -> Result<(), Error> {
+    // Listed before the rows are read: a file made meanwhile has no folder yet.
+    let mut folders = Vec::new();
+    let mut entries = tokio::fs::read_dir(&app.blobs).await?;
+    while let Some(entry) = entries.next_entry().await? {
+        if let Some(id) = entry.file_name().to_str().and_then(unhex::<16>) {
+            folders.push((id, entry.path()));
+        }
+    }
+    let kept: HashSet<[u8; 16]> = app
+        .db
+        .read(|c| {
+            Ok(c.prepare("SELECT id FROM files")?
+                .query_map([], |row| row.get(0))?
+                .collect::<Result<_, _>>()?)
+        })
+        .await?;
+    for (id, folder) in folders {
+        if !kept.contains(&id) {
+            tokio::fs::remove_dir_all(folder).await?;
+        }
+    }
+    Ok(())
+}
+
+pub fn routes() -> Router<Arc<App>> {
+    Router::new()
+        .route(
+            &format!("{FILES_PATH}/{{file}}/{{index}}"),
+            get(download).put(upload),
+        )
+        .layer(DefaultBodyLimit::max(CHUNK_MAX))
+}
+
+const STATUS: [(ErrorCode, StatusCode); 10] = [
+    (ErrorCode::BadRequest, StatusCode::BAD_REQUEST),
+    (ErrorCode::Unauthenticated, StatusCode::UNAUTHORIZED),
+    (ErrorCode::Expired, StatusCode::UNAUTHORIZED),
+    (ErrorCode::Forbidden, StatusCode::FORBIDDEN),
+    (ErrorCode::Policy, StatusCode::FORBIDDEN),
+    (ErrorCode::NotFound, StatusCode::NOT_FOUND),
+    (ErrorCode::Conflict, StatusCode::CONFLICT),
+    (ErrorCode::TooLarge, StatusCode::PAYLOAD_TOO_LARGE),
+    (ErrorCode::RateLimited, StatusCode::TOO_MANY_REQUESTS),
+    (ErrorCode::Quota, StatusCode::INSUFFICIENT_STORAGE),
+];
+
+struct Failed(Error);
+
+impl From<Error> for Failed {
+    fn from(error: Error) -> Self {
+        Self(error)
+    }
+}
+
+impl IntoResponse for Failed {
+    fn into_response(self) -> Response {
+        let code = self.0.code();
+        if !matches!(self.0, Error::Api { .. }) {
+            log::error!("{}", self.0);
+        }
+        let status = STATUS
+            .iter()
+            .find(|(known, _)| *known == code)
+            .map_or(StatusCode::INTERNAL_SERVER_ERROR, |(_, s)| *s);
+        (status, self.0.to_wire().message).into_response()
+    }
+}
+
+/// Who sends an HTTP request, and which chunk of which file it is about.
+async fn caller(app: &App, headers: &HeaderMap, file: &str) -> Result<(Session, [u8; 16]), Error> {
+    let token = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .ok_or_else(|| Error::unauthenticated("Sign in first."))?;
+    let s = session::current(app, session::hash_secret(token)).await?;
+    app.rate("requests", &s.user, app.limits.rates.requests)?;
+    policy::require_on(app, s.org, keys::FILES_ENABLED).await?;
+    Ok((s, unhex(file).ok_or_else(missing)?))
+}
+
+async fn upload(
+    State(app): State<Arc<App>>,
+    Path((file, index)): Path<(String, u32)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<StatusCode, Failed> {
+    let (s, id) = caller(&app, &headers, &file).await?;
+    let (user, now) = (s.user, app.now());
+    let size = i64::try_from(body.len()).map_err(Error::internal)?;
+    // Whether this member may still write this chunk; asked before the bytes are stored and again when recorded.
+    let check = move |c: &Connection| {
+        let file = find(c, id, user, now)?;
+        if file.user != user {
+            return Err(missing());
+        }
+        file.state.on(Step::Put)?;
+        let others: i64 = c.query_row(
+            "SELECT coalesce(sum(size), 0) FROM file_chunks WHERE file_id = ?1 AND idx <> ?2",
+            params![id, index],
+            |row| row.get(0),
+        )?;
+        if index >= file.chunks || others.saturating_add(size) > file.size {
+            return Err(Error::too_large("This part does not fit the file."));
+        }
+        Ok(())
+    };
+    app.db.read(check).await?;
+    let folder = app.blobs.join(hex(&id));
+    let partial = folder.join(format!("{index}.{}", hex(&random::<8>()?)));
+    tokio::fs::create_dir_all(&folder)
+        .await
+        .map_err(Error::from)?;
+    tokio::fs::write(&partial, &body)
+        .await
+        .map_err(Error::from)?;
+    tokio::fs::rename(&partial, folder.join(index.to_string()))
+        .await
+        .map_err(Error::from)?;
+    app.db
+        .write(move |c| {
+            check(c)?;
+            c.execute(
+                "INSERT OR REPLACE INTO file_chunks (file_id, idx, size) VALUES (?1, ?2, ?3)",
+                params![id, index, size],
+            )?;
+            Ok(())
+        })
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn download(
+    State(app): State<Arc<App>>,
+    Path((file, index)): Path<(String, u32)>,
+    headers: HeaderMap,
+) -> Result<Response, Failed> {
+    let (s, id) = caller(&app, &headers, &file).await?;
+    let policy = policy::of(&app, s.org).await?;
+    let (user, now) = (s.user, app.now());
+    app.db
+        .write(move |c| {
+            find(c, id, user, now)?.state.on(Step::Get)?;
+            let size: i64 = c
+                .query_row(
+                    "SELECT size FROM file_chunks WHERE file_id = ?1 AND idx = ?2",
+                    params![id, index],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .ok_or_else(missing)?;
+            spend(
+                c,
+                &policy,
+                keys::FILES_DOWNLOAD_PER_DAY_BYTES,
+                user,
+                size,
+                now,
+            )
+        })
+        .await?;
+    let bytes = tokio::fs::read(app.blobs.join(hex(&id)).join(index.to_string()))
+        .await
+        .map_err(Error::from)?;
+    Ok(([(header::CONTENT_TYPE, "application/octet-stream")], bytes).into_response())
+}

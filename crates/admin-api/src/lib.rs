@@ -55,7 +55,9 @@ pub enum Reach {
     Connecting,
     Online,
     /// With a cause and a next step, in plain words.
-    Problem { message: String },
+    Problem {
+        message: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,8 +84,13 @@ pub enum Certificate {
     /// Plain HTTP: for this computer, or behind a proxy that does TLS.
     None,
     /// Let's Encrypt.
-    Automatic { contact_email: Option<String> },
-    Files { cert: String, key: String },
+    Automatic {
+        contact_email: Option<String>,
+    },
+    Files {
+        cert: String,
+        key: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -1,0 +1,375 @@
+//! The dashboard's state: the link to the server, the page shown, what was loaded for it and what is typed.
+
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
+
+use oniontato_admin_api::{
+    AuditRow, BackupRow, ChannelRow, InviteRow, MemberRow, OrgSummary, PolicyValues, ServerConfig,
+};
+use oniontato_policy::{Policy, Value};
+use oniontato_ui_kit::policy_form::PolicyForm;
+use parallax::{gpui::Task, prelude::*};
+use parallax_app_storage::app_folders;
+use parallax_desktop_app_lifecycle::set_start_at_login;
+
+use crate::{
+    APP_ID, NAME,
+    api::{Answer, Api},
+    server::{self, Host, Link, LinkEvent},
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    Overview,
+    Orgs,
+    Members,
+    Invites,
+    Channels,
+    Settings,
+    Audit,
+    Backups,
+    Server,
+}
+
+/// What a page was loaded with.
+pub enum Data {
+    /// The page draws from the link alone.
+    Live,
+    Members(Vec<MemberRow>),
+    Invites(Vec<InviteRow>),
+    Channels(Vec<ChannelRow>),
+    Policy(PolicyValues),
+    Audit(Vec<AuditRow>),
+    Backups(Vec<BackupRow>),
+    /// Edited in place until saved.
+    Config(ServerConfig),
+}
+
+pub enum Load {
+    Loading,
+    Failed(String),
+    Ready(Data),
+}
+
+pub struct PageRow {
+    pub page: Page,
+    pub title: &'static str,
+    /// It shows one org's things.
+    pub of_org: bool,
+    /// Arguments: the org's slug and, for the audit log, the entry to go back from.
+    load: fn(&Api, &str, Option<u64>) -> Answer<Data>,
+}
+
+/// Every page, in the order of the sidebar, which is the order of [`Page`].
+pub static PAGES: [PageRow; 9] = [
+    PageRow {
+        page: Page::Overview,
+        title: "Overview",
+        of_org: false,
+        load: |_, _, _| Ok(Data::Live),
+    },
+    PageRow {
+        page: Page::Orgs,
+        title: "Orgs",
+        of_org: false,
+        load: |_, _, _| Ok(Data::Live),
+    },
+    PageRow {
+        page: Page::Members,
+        title: "Members",
+        of_org: true,
+        load: |api, org, _| api.get(&format!("orgs/{org}/members")).map(Data::Members),
+    },
+    PageRow {
+        page: Page::Invites,
+        title: "Invites",
+        of_org: true,
+        load: |api, org, _| api.get(&format!("orgs/{org}/invites")).map(Data::Invites),
+    },
+    PageRow {
+        page: Page::Channels,
+        title: "Channels",
+        of_org: true,
+        load: |api, org, _| api.get(&format!("orgs/{org}/channels")).map(Data::Channels),
+    },
+    PageRow {
+        page: Page::Settings,
+        title: "Org settings",
+        of_org: true,
+        load: |api, org, _| api.get(&format!("orgs/{org}/policy")).map(Data::Policy),
+    },
+    PageRow {
+        page: Page::Audit,
+        title: "Audit log",
+        of_org: true,
+        load: |api, org, before| {
+            let query = before.map_or(String::new(), |id| format!("?before={id}"));
+            api.get(&format!("orgs/{org}/audit{query}"))
+                .map(Data::Audit)
+        },
+    },
+    PageRow {
+        page: Page::Backups,
+        title: "Backups",
+        of_org: false,
+        load: |api, _, _| api.get("backups").map(Data::Backups),
+    },
+    PageRow {
+        page: Page::Server,
+        title: "Server settings",
+        of_org: false,
+        load: |api, _, _| api.get("config").map(Data::Config),
+    },
+];
+
+/// A change asked of the server. It answers with an invite link when it made one.
+pub type Job = Arc<dyn Fn(&Api) -> Answer<Option<String>> + Send + Sync>;
+
+pub struct Dashboard {
+    pub link: Link,
+    pub page: Page,
+    slug: Option<String>,
+    pub load: Load,
+    pub before: Option<u64>,
+    /// Text fields and choices of the page shown, by id.
+    pub drafts: BTreeMap<&'static str, SharedString>,
+    pub picks: BTreeMap<&'static str, usize>,
+    pub invite_link: Option<String>,
+    pub notice: Option<String>,
+    pub form: Option<Entity<PolicyForm>>,
+    /// Org settings changed and not yet saved.
+    pub changes: PolicyValues,
+    heartbeat: Task<()>,
+    loader: Task<()>,
+}
+
+fn data_dir() -> Answer<PathBuf> {
+    app_folders(APP_ID)
+        .map(|folders| folders.data.join("server"))
+        .map_err(|error| error.to_string())
+}
+
+impl Dashboard {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        cx.on_app_quit(|this: &mut Self, cx| {
+            this.send(LinkEvent::Stop, cx);
+            async {}
+        })
+        .detach();
+        let mut this = Self {
+            link: Link::default(),
+            page: Page::Overview,
+            slug: None,
+            load: Load::Loading,
+            before: None,
+            drafts: BTreeMap::new(),
+            picks: BTreeMap::new(),
+            invite_link: None,
+            notice: None,
+            form: None,
+            changes: PolicyValues::new(),
+            heartbeat: Task::ready(()),
+            loader: Task::ready(()),
+        };
+        // A server that was set up here before starts with the dashboard.
+        if data_dir().is_ok_and(|dir| dir.join("oniontato.db").exists()) {
+            this.run_here(cx);
+        }
+        this
+    }
+
+    pub fn run_here(&mut self, cx: &mut Context<Self>) {
+        match data_dir().and_then(server::start) {
+            Ok(host) => self.connect(host, cx),
+            Err(problem) => {
+                self.link = Link::Off {
+                    problem: Some(problem),
+                };
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn connect(&mut self, host: Host, cx: &mut Context<Self>) {
+        self.send(LinkEvent::Start(host), cx);
+        // Replacing the task ends the one for the previous host.
+        self.heartbeat = cx.spawn(async move |this, cx| {
+            loop {
+                let Ok(Some(probe)) = this.update(cx, |this, cx| {
+                    if let Some(problem) = this.link.exited() {
+                        this.send(LinkEvent::Exited(problem), cx);
+                    }
+                    this.link.probe()
+                }) else {
+                    break;
+                };
+                let seen = cx.background_executor().spawn(async move { probe() }).await;
+                let Ok(wait) = this.update(cx, |this, cx| {
+                    let (event, wait) = match seen {
+                        Ok(seen) => (LinkEvent::Reached(seen), 3000),
+                        Err(problem) => (LinkEvent::Missed(problem), 500),
+                    };
+                    this.send(event, cx);
+                    wait
+                }) else {
+                    break;
+                };
+                cx.background_executor()
+                    .timer(Duration::from_millis(wait))
+                    .await;
+            }
+        });
+    }
+
+    pub fn send(&mut self, event: LinkEvent, cx: &mut Context<Self>) {
+        let was_up = matches!(self.link, Link::Up { .. });
+        self.link = std::mem::take(&mut self.link).on(event);
+        if !was_up && matches!(self.link, Link::Up { .. }) {
+            self.reload(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn orgs(&self) -> &[OrgSummary] {
+        match &self.link {
+            Link::Up { seen, .. } => &seen.orgs,
+            _ => &[],
+        }
+    }
+
+    /// The org chosen, else the first.
+    pub fn org(&self) -> Option<&OrgSummary> {
+        let orgs = self.orgs();
+        orgs.iter()
+            .find(|org| Some(&org.slug) == self.slug.as_ref())
+            .or_else(|| orgs.first())
+    }
+
+    pub fn go(&mut self, page: Page, cx: &mut Context<Self>) {
+        self.page = page;
+        self.before = None;
+        self.notice = None;
+        self.invite_link = None;
+        self.reset(cx);
+    }
+
+    pub fn choose_org(&mut self, slug: String, cx: &mut Context<Self>) {
+        self.slug = Some(slug);
+        self.go(self.page, cx);
+    }
+
+    /// Forgets what was typed and loads the page again.
+    pub fn reset(&mut self, cx: &mut Context<Self>) {
+        self.drafts.clear();
+        self.picks.clear();
+        self.changes.clear();
+        self.reload(cx);
+    }
+
+    pub fn reload(&mut self, cx: &mut Context<Self>) {
+        let row = &PAGES[self.page as usize];
+        self.load = Load::Loading;
+        self.form = None;
+        cx.notify();
+        let Link::Up { seen, .. } = &self.link else {
+            return;
+        };
+        let slug = self.org().map(|org| org.slug.clone());
+        if row.of_org && slug.is_none() {
+            self.load = Load::Failed("Create an org first, on the Orgs page.".to_owned());
+            return;
+        }
+        let (api, load, before) = (seen.api.clone(), row.load, self.before);
+        let job = cx
+            .background_executor()
+            .spawn(async move { load(&api, &slug.unwrap_or_default(), before) });
+        self.loader = cx.spawn(async move |this, cx| {
+            let data = job.await;
+            // Fails only when the dashboard is gone.
+            let _ = this.update(cx, |this, cx| {
+                if let Ok(Data::Policy(values)) = &data {
+                    let values = values
+                        .iter()
+                        .filter_map(|(key, value)| {
+                            Some((key.clone(), Value::try_from(value).ok()?))
+                        })
+                        .collect();
+                    let dashboard = cx.weak_entity();
+                    this.form = Some(cx.new(|_| {
+                        PolicyForm::new(Policy { values }, move |key, value, _, cx| {
+                            // Fails only when the dashboard is gone.
+                            let _ = dashboard.update(cx, |this, cx| {
+                                this.changes.insert(key.to_owned(), value.into());
+                                cx.notify();
+                            });
+                        })
+                    }));
+                }
+                this.load = data.map_or_else(Load::Failed, Load::Ready);
+                cx.notify();
+            });
+        });
+    }
+
+    /// Asks the server for a change, then loads the page again.
+    pub fn act(&mut self, job: Job, cx: &mut Context<Self>) {
+        let Link::Up { seen, .. } = &self.link else {
+            return;
+        };
+        let api = seen.api.clone();
+        let work = cx.background_executor().spawn(async move {
+            let done = job(&api)?;
+            // So the org list is right at once, not at the next heartbeat.
+            Ok::<_, String>((done, api.get::<Vec<OrgSummary>>("orgs")?))
+        });
+        cx.spawn(async move |this, cx| {
+            let done = work.await;
+            // Fails only when the dashboard is gone.
+            let _ = this.update(cx, |this, cx| match done {
+                Ok((invite, orgs)) => {
+                    if let Link::Up { seen, .. } = &mut this.link {
+                        seen.orgs = orgs;
+                    }
+                    this.notice = None;
+                    this.invite_link = invite;
+                    this.reset(cx);
+                }
+                Err(problem) => {
+                    this.notice = Some(problem);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The server's own settings are saved, and starting at login, which is this app's to do, is set.
+    pub fn save_config(&mut self, config: ServerConfig, cx: &mut Context<Self>) {
+        let child = matches!(
+            &self.link,
+            Link::Up {
+                host: Host::Child { .. },
+                ..
+            }
+        );
+        if child {
+            let at_login = set_start_at_login(NAME, config.start_at_login, cx);
+            cx.spawn(async move |this, cx| {
+                if let Err(error) = at_login.await {
+                    // Fails only when the dashboard is gone.
+                    let _ = this.update(cx, |this, cx| {
+                        this.notice = Some(format!("Start at login can't be set: {error}"));
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
+        self.act(
+            Arc::new(move |api| {
+                api.call::<ServerConfig>(reqwest::Method::PUT, "config", Some(&config))?;
+                Ok(None)
+            }),
+            cx,
+        );
+    }
+}

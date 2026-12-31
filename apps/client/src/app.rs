@@ -1,0 +1,345 @@
+//! Start-up, and the window's one view: band, list and whatever the route shows.
+
+use oniontato_client_core::{
+    AccountId, Action, Client, ClientConfig,
+    action::OrgAction,
+    state::{OrgPage, Route},
+};
+use oniontato_ui_kit::{empty_state, theme};
+use parallax::{
+    AppOpened, OpenedBy,
+    gpui::{
+        AnyView, AsyncApp, Bounds, FocusHandle, Global, TaskExt as _, TitlebarOptions, WindowBounds,
+    },
+    prelude::*,
+    widgets::{button::elastic::Variant, generic::Button},
+};
+use parallax_app_storage::{app_folders, get_secret, set_secret};
+use parallax_desktop_app_lifecycle::{
+    Error as LifecycleError, SingleInstance, claim_single_instance, register_link_scheme,
+    remember_window_bounds, restored_window_bounds,
+};
+
+use crate::{
+    call::{self, CallBanner},
+    conversation::{self, ConversationPane},
+    shell::{
+        self, Announcer, ListPane, OpenPalette, Run, Welcome,
+        pages::{
+            AppSettingsPage, DevicesPage, InvitesPage, OrgSettingsPage, PeoplePage, ProfilePage,
+        },
+    },
+    store,
+};
+
+const APP_ID: &str = "com.oniontato.oniontato";
+const NAME: &str = "Oniontato";
+/// Invite links open the app by this.
+const SCHEME: &str = "oniontato";
+const STORAGE_KEY: &str = "storage-key";
+const LIST_WIDTH: f32 = 260.;
+/// Under this the window shows one pane.
+pub const ONE_PANE: f32 = 700.;
+
+/// Held for the process's life.
+struct Instance(#[allow(dead_code, reason = "dropping it gives up the claim")] SingleInstance);
+
+impl Global for Instance {}
+
+pub fn launch(cx: &mut App) {
+    parallax::widgets::init(cx);
+    parallax_command_palette::init(cx);
+    theme::install(cx);
+    shell::init(cx);
+    conversation::init(cx);
+    if let Err(error) = parallax_notifications::listen(cx) {
+        log::warn!("notifications can't be tapped: {error}");
+    }
+    let claim = claim_single_instance(
+        APP_ID,
+        |launch, cx| {
+            open_links(launch.arguments, cx);
+            match cx.windows().is_empty() {
+                true => open_window(None, cx),
+                false => cx.activate(true),
+            }
+        },
+        cx,
+    );
+    cx.spawn(async move |cx| {
+        match claim.await {
+            Ok(instance) => cx.update(|cx| cx.set_global(Instance(instance))),
+            Err(LifecycleError::AnotherCopyIsRunning) => return cx.update(|cx| cx.quit()),
+            Err(error) => log::warn!("cannot claim to be the only copy: {error}"),
+        }
+        let started = start(cx).await;
+        cx.update(|cx| {
+            let failure = match started {
+                Ok(client) => {
+                    store::init(client, cx);
+                    call::init(cx);
+                    parallax::on_app_opened(cx, opened);
+                    register_link_scheme(APP_ID, NAME, SCHEME, cx).detach_and_log_err(cx);
+                    open_links(std::env::args().collect(), cx);
+                    None
+                }
+                Err(error) => Some(SharedString::from(error)),
+            };
+            open_window(failure, cx);
+        });
+    })
+    .detach();
+}
+
+/// The data folder and the key that seals it, from the OS's secret store. A key that can't be read is never
+/// replaced: that would lose everything under it.
+async fn start(cx: &mut AsyncApp) -> Result<Client, String> {
+    let data_dir = app_folders(APP_ID).map_err(|e| e.to_string())?.data;
+    let stored = cx
+        .update(|cx| get_secret(APP_ID, STORAGE_KEY, cx))
+        .await
+        .map_err(|e| e.to_string())?;
+    let storage_key = match stored {
+        Some(hex) => {
+            let bytes: Option<Vec<u8>> = (0..hex.len())
+                .step_by(2)
+                .map(|at| u8::from_str_radix(hex.get(at..at + 2)?, 16).ok())
+                .collect();
+            bytes
+                .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+                .ok_or("The storage key in the system's keychain is damaged.")?
+        }
+        None => {
+            let mut key = [0; 32];
+            getrandom::getrandom(&mut key).map_err(|e| e.to_string())?;
+            let hex: String = key.iter().map(|byte| format!("{byte:02x}")).collect();
+            cx.update(|cx| set_secret(APP_ID, STORAGE_KEY, &hex, cx))
+                .await
+                .map_err(|e| e.to_string())?;
+            key
+        }
+    };
+    Ok(Client::start(ClientConfig {
+        data_dir,
+        storage_key,
+        device_name: "Desktop".into(),
+    }))
+}
+
+/// Links among a launch's arguments go the same way as links the OS delivers.
+fn open_links(arguments: Vec<String>, cx: &mut App) {
+    for link in arguments
+        .into_iter()
+        .filter(|a| a.starts_with(SCHEME) && a.contains(':'))
+    {
+        parallax::deliver_app_opened(cx, AppOpened::new(OpenedBy::Link).page(link));
+    }
+}
+
+fn opened(opened: AppOpened, cx: &mut App) {
+    let Some(page) = opened.page else { return };
+    match opened.by {
+        OpenedBy::Link => {
+            store::send(Action::Go(Route::Welcome), cx);
+            store::send(Action::OpenInvite { link: page }, cx);
+        }
+        OpenedBy::Notification => {
+            if let Some((account, page)) = shell::destination(&store::state(cx), &page) {
+                store::send(Action::Org(account, OrgAction::Open(page)), cx);
+            }
+        }
+        _ => return,
+    }
+    cx.activate(true);
+}
+
+fn open_window(failure: Option<SharedString>, cx: &mut App) {
+    let bounds = restored_window_bounds(APP_ID, "main")
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| {
+            WindowBounds::Windowed(Bounds::centered(None, size(px(1100.), px(720.)), cx))
+        });
+    let options = WindowOptions {
+        window_bounds: Some(bounds),
+        titlebar: Some(TitlebarOptions {
+            title: Some(NAME.into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    cx.open_window(options, move |window, cx| {
+        let view: AnyView = match failure {
+            Some(message) => cx.new(|_| Failed(message)).into(),
+            None => cx.new(|cx| Main::new(window, cx)).into(),
+        };
+        cx.new(|cx| Root::new(view, window, cx))
+    })
+    .detach_and_log_err(cx);
+}
+
+/// The app could not start.
+struct Failed(SharedString);
+
+impl Render for Failed {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        empty_state("Oniontato can't start", self.0.clone(), window, cx)
+    }
+}
+
+struct Main {
+    focus: FocusHandle,
+    announcer: Announcer,
+    welcome: Entity<Welcome>,
+    list: Entity<ListPane>,
+    settings: Entity<AppSettingsPage>,
+    /// The open page's view, kept while it stays open.
+    page: Option<((AccountId, OrgPage), AnyView)>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl Main {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut subscriptions = vec![store::observe(window, cx, |this: &mut Self, window, cx| {
+            this.announcer.on_change(window, cx);
+            cx.notify();
+        })];
+        subscriptions.extend(theme::follow(window, cx));
+        match remember_window_bounds(APP_ID, "main", window, cx) {
+            Ok(subscription) => subscriptions.push(subscription),
+            Err(error) => log::warn!("the window's place won't be remembered: {error}"),
+        }
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        Self {
+            focus,
+            announcer: Announcer::default(),
+            welcome: cx.new(|_| Welcome::default()),
+            list: cx.new(|_| ListPane::new(AccountId::default())),
+            settings: cx.new(|cx| AppSettingsPage::new(window, cx)),
+            page: None,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    fn page(
+        &mut self,
+        account: AccountId,
+        page: &OrgPage,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let key = (account, page.clone());
+        if self.page.as_ref().is_none_or(|(shown, _)| *shown != key) {
+            let view: AnyView = match *page {
+                OrgPage::Home => {
+                    self.page = None;
+                    return empty_state(
+                        "Choose a conversation",
+                        "Or press Cmd/Ctrl+K.",
+                        window,
+                        cx,
+                    )
+                    .into_any_element();
+                }
+                OrgPage::Conversation(id) => cx
+                    .new(|cx| ConversationPane::new(account, id, window, cx))
+                    .into(),
+                OrgPage::Profile(member) => cx
+                    .new(|cx| ProfilePage::new(account, member, window, cx))
+                    .into(),
+                OrgPage::People => cx.new(|cx| PeoplePage::new(account, window, cx)).into(),
+                OrgPage::Devices => cx.new(|cx| DevicesPage::new(account, window, cx)).into(),
+                OrgPage::Invites => cx.new(|cx| InvitesPage::new(account, window, cx)).into(),
+                OrgPage::OrgSettings => cx
+                    .new(|cx| OrgSettingsPage::new(account, window, cx))
+                    .into(),
+            };
+            self.page = Some((key, view));
+        }
+        div()
+            .size_full()
+            .children(self.page.as_ref().map(|(_, view)| view.clone()))
+            .into_any_element()
+    }
+}
+
+impl Render for Main {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let state = store::state(cx);
+        let narrow = window.viewport_size().width < px(ONE_PANE);
+        let org = match &state.route {
+            Route::Org { account, page } => Some((*account, page)),
+            _ => None,
+        };
+        let (list, content) = match org {
+            Some((account, page)) => {
+                self.list.update(cx, |list, cx| list.show(account, cx));
+                let home = *page == OrgPage::Home;
+                let list = (!narrow || home).then(|| {
+                    div()
+                        .flex_none()
+                        .h_full()
+                        .when(narrow, |d| d.flex_1())
+                        .when(!narrow, |d| {
+                            d.w(px(LIST_WIDTH))
+                                .border_r_1()
+                                .border_color(cx.theme().colors.border)
+                        })
+                        .child(self.list.clone())
+                });
+                let back = (narrow && !home).then(|| {
+                    Button::new("back", "Back")
+                        .variant(Variant::Ghost)
+                        .on_click(move |_, window, cx| {
+                            Run::open(account, OrgPage::Home).invoke(window, cx)
+                        })
+                });
+                let content = (!narrow || !home).then(|| {
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .flex()
+                        .flex_col()
+                        .children(back)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_h_0()
+                                .child(self.page(account, page, window, cx)),
+                        )
+                });
+                (list, content)
+            }
+            None => {
+                let shown = match state.route {
+                    Route::AppSettings => self.settings.clone().into_any_element(),
+                    _ => self.welcome.clone().into_any_element(),
+                };
+                (None, Some(div().flex_1().min_w_0().h_full().child(shown)))
+            }
+        };
+        // In one pane the band goes with the list.
+        let band = (!state.accounts.is_empty() && (!narrow || content.is_none() || org.is_none()))
+            .then(|| shell::band(&state, window, cx));
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(cx.theme().colors.background)
+            .text_color(cx.theme().colors.foreground)
+            .track_focus(&self.focus)
+            .on_action(|_: &OpenPalette, window, cx| shell::open_palette(window, cx))
+            .child(CallBanner)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .children(band)
+                    .children(list)
+                    .children(content),
+            )
+    }
+}

@@ -15,4 +15,26 @@ workspace = true
 oniontato-protocol.workspace = true
 oniontato-crypto.workspace = true
 oniontato-policy.workspace = true
+oniontato-media.workspace = true
+base64.workspace = true
+chacha20poly1305.workspace = true
+futures.workspace = true
+getrandom.workspace = true
+log.workspace = true
+reqwest.workspace = true
+rusqlite.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+zeroize.workspace = true
+
+[features]
+# `fixtures::demo()`: a rich `AppState` for interface tests.
+fixtures = []
+
+[dev-dependencies]
+tempfile.workspace = true

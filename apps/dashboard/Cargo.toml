@@ -14,4 +14,14 @@ workspace = true
 [dependencies]
 parallax.workspace = true
 oniontato-admin-api.workspace = true
+oniontato-policy.workspace = true
 oniontato-ui-kit.workspace = true
+parallax-app-storage.workspace = true
+parallax-desktop-app-lifecycle.workspace = true
+parallax-system.workspace = true
+parallax-tray-icon.workspace = true
+env_logger.workspace = true
+log.workspace = true
+reqwest = { workspace = true, features = ["blocking"] }
+serde.workspace = true
+serde_json.workspace = true

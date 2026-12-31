@@ -1,0 +1,416 @@
+//! The WebSocket to one server: the handshake, requests and their replies, pushes, and reconnecting.
+
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
+
+use futures::{SinkExt, StreamExt};
+use oniontato_crypto::Core;
+use oniontato_protocol::{
+    self as protocol, ErrorCode, client_frame, prost::Message as _, server_frame,
+};
+use sha2::{Digest, Sha256};
+use tokio::{
+    net::TcpStream,
+    sync::{Notify, mpsc, oneshot, watch},
+    time::{Instant, timeout},
+};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
+
+use crate::{
+    AccountId,
+    client::Job,
+    ctx::{Error, random, reply},
+    event::{Change, Emit},
+    join::Facts,
+    state::Connection,
+};
+
+const CONNECT: Duration = Duration::from_secs(10);
+const REQUEST: Duration = Duration::from_secs(30);
+pub(crate) const PING: Duration = Duration::from_secs(20);
+const SILENCE: Duration = Duration::from_secs(30);
+const MAX_BACKOFF: u64 = 30;
+/// Trying again by itself can't help with these.
+const FINAL: [ErrorCode; 4] = [
+    ErrorCode::Unauthenticated,
+    ErrorCode::Forbidden,
+    ErrorCode::Version,
+    ErrorCode::BadSignature,
+];
+
+/// One socket, before or after signing in.
+pub(crate) struct Socket {
+    ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    last_id: u64,
+}
+
+/// A socket that has said `Hello` and whose server proved who it is.
+pub(crate) struct Greeted {
+    pub socket: Socket,
+    pub address: String,
+    pub challenge: protocol::Challenge,
+    pub client_nonce: [u8; 32],
+}
+
+fn offline<E>(_: E) -> Error {
+    Error::Offline
+}
+
+/// The addresses in order, until one answers as the pinned server.
+pub(crate) async fn greet(
+    addresses: &[String],
+    org: &str,
+    server_key: &[u8],
+) -> Result<Greeted, Error> {
+    let mut last = Error::Offline;
+    for address in addresses {
+        let attempt = async {
+            // "https://" becomes "wss://" and "http://" becomes "ws://".
+            let url = format!("{}{}", address.replacen("http", "ws", 1), protocol::WS_PATH);
+            let (ws, _) = tokio_tungstenite::connect_async(url)
+                .await
+                .map_err(offline)?;
+            let certificate: Option<[u8; 32]> = match ws.get_ref() {
+                MaybeTlsStream::Rustls(tls) => tls
+                    .get_ref()
+                    .1
+                    .peer_certificates()
+                    .and_then(|c| c.first())
+                    .map(|c| Sha256::digest(c).into()),
+                _ => None,
+            };
+            let mut socket = Socket { ws, last_id: 0 };
+            let client_nonce = random::<32>()?;
+            let hello = protocol::Hello {
+                protocol_version: protocol::PROTOCOL_VERSION,
+                org: org.to_owned(),
+                client_nonce: client_nonce.to_vec().into(),
+            };
+            let challenge = reply!(
+                socket.call(client_frame::Body::Hello(hello)).await?,
+                Challenge
+            )?;
+            oniontato_crypto::verify_server_hello(&challenge, &client_nonce, server_key)?;
+            if let Some(served) = certificate
+                && !challenge.tls_cert_sha256.is_empty()
+                && served[..] != challenge.tls_cert_sha256[..]
+            {
+                return Err(Error::Invalid(
+                    "The server's certificate is not the one it signed.",
+                ));
+            }
+            Ok(Greeted {
+                socket,
+                address: address.clone(),
+                challenge,
+                client_nonce,
+            })
+        };
+        match timeout(CONNECT, attempt)
+            .await
+            .unwrap_or(Err(Error::Offline))
+        {
+            Ok(greeted) => return Ok(greeted),
+            Err(error) => last = error,
+        }
+    }
+    Err(last)
+}
+
+impl Socket {
+    pub(crate) async fn send(&mut self, body: client_frame::Body) -> Result<u64, Error> {
+        self.last_id += 1;
+        let frame = protocol::ClientFrame {
+            request_id: self.last_id,
+            body: Some(body),
+        };
+        self.ws
+            .send(Message::Binary(frame.encode_to_vec().into()))
+            .await
+            .map_err(offline)?;
+        Ok(self.last_id)
+    }
+
+    /// The next frame. Safe to drop while waiting.
+    pub(crate) async fn receive(&mut self) -> Result<protocol::ServerFrame, Error> {
+        loop {
+            match self.ws.next().await {
+                Some(Ok(Message::Binary(bytes))) => {
+                    return protocol::ServerFrame::decode(bytes).map_err(|_| Error::Protocol);
+                }
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return Err(Error::Offline),
+                Some(Ok(_)) => {}
+            }
+        }
+    }
+
+    /// One request and its reply, for the handshake. Pushes in between are dropped; there are none before sign-in.
+    pub(crate) async fn call(
+        &mut self,
+        body: client_frame::Body,
+    ) -> Result<server_frame::Body, Error> {
+        let id = self.send(body).await?;
+        timeout(REQUEST, async {
+            loop {
+                let frame = self.receive().await?;
+                if frame.request_id == id {
+                    return answer(frame.body);
+                }
+            }
+        })
+        .await
+        .map_err(offline)?
+    }
+}
+
+fn answer(body: Option<server_frame::Body>) -> Result<server_frame::Body, Error> {
+    match body {
+        Some(server_frame::Body::Error(error)) => Err(Error::Server(error)),
+        Some(body) => Ok(body),
+        None => Err(Error::Protocol),
+    }
+}
+
+type Answer = oneshot::Sender<Result<server_frame::Body, Error>>;
+
+pub(crate) struct Request {
+    body: client_frame::Body,
+    /// None: nothing comes back.
+    answer: Option<Answer>,
+}
+
+/// Where we are signed in.
+#[derive(Clone)]
+pub(crate) struct Live {
+    address: String,
+    token: String,
+}
+
+/// The effects' side of the connection. Clones share it.
+#[derive(Clone)]
+pub(crate) struct Conn {
+    requests: mpsc::UnboundedSender<Request>,
+    live: watch::Receiver<Option<Live>>,
+    retry: Arc<Notify>,
+}
+
+/// The socket task's side.
+pub(crate) struct Wire {
+    requests: mpsc::UnboundedReceiver<Request>,
+    live: watch::Sender<Option<Live>>,
+    retry: Arc<Notify>,
+}
+
+impl Conn {
+    pub(crate) fn new() -> (Self, Wire) {
+        let (requests, receiver) = mpsc::unbounded_channel();
+        let (sender, live) = watch::channel(None);
+        let retry = Arc::new(Notify::new());
+        (
+            Self {
+                requests,
+                live,
+                retry: retry.clone(),
+            },
+            Wire {
+                requests: receiver,
+                live: sender,
+                retry,
+            },
+        )
+    }
+
+    /// Waits for a signed-in socket, then for the reply.
+    pub(crate) async fn request(
+        &self,
+        body: client_frame::Body,
+    ) -> Result<server_frame::Body, Error> {
+        let (answer, reply) = oneshot::channel();
+        self.requests
+            .send(Request {
+                body,
+                answer: Some(answer),
+            })
+            .map_err(offline)?;
+        timeout(REQUEST, reply)
+            .await
+            .map_err(offline)?
+            .map_err(offline)?
+    }
+
+    /// For frames without a reply. Dropped when offline.
+    pub(crate) fn notify(&self, body: client_frame::Body) {
+        if self.online() {
+            let _ = self.requests.send(Request { body, answer: None });
+        }
+    }
+
+    pub(crate) fn online(&self) -> bool {
+        self.live.borrow().is_some()
+    }
+
+    /// Empty when offline.
+    pub(crate) fn address(&self) -> String {
+        self.live
+            .borrow()
+            .as_ref()
+            .map(|l| l.address.clone())
+            .unwrap_or_default()
+    }
+
+    /// Empty when offline.
+    pub(crate) fn token(&self) -> String {
+        self.live
+            .borrow()
+            .as_ref()
+            .map(|l| l.token.clone())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn reconnect(&self) {
+        self.retry.notify_one();
+    }
+}
+
+/// What the socket task needs to sign in and report.
+pub(crate) struct Link {
+    pub account: AccountId,
+    pub facts: Facts,
+    pub core: Arc<Mutex<Core>>,
+    pub emit: Emit,
+    pub jobs: mpsc::UnboundedSender<Job>,
+}
+
+impl Link {
+    /// Connection lifecycle: Connecting -> Online -> Offline -> (after a backoff) Connecting, or
+    /// Connecting -> Refused -> (only when asked) Connecting.
+    pub(crate) async fn run(mut self, mut wire: Wire) {
+        let mut backoff = 1;
+        loop {
+            self.report(Connection::Connecting);
+            let Err(error) = self.session(&mut wire).await;
+            if wire.live.send_replace(None).is_some() {
+                backoff = 1;
+            }
+            let refused = matches!(error, Error::Crypto(_) | Error::Invalid(_))
+                || error.code().is_some_and(|code| FINAL.contains(&code));
+            if refused {
+                self.report(Connection::Refused {
+                    message: error.to_string(),
+                });
+                wire.retry.notified().await;
+                backoff = 1;
+                continue;
+            }
+            self.report(Connection::Offline);
+            let jitter = random::<2>().map_or(0, |b| u64::from(u16::from_le_bytes(b)) % 1000);
+            tokio::select! {
+                () = tokio::time::sleep(Duration::from_millis(backoff * 1000 + jitter)) => {}
+                () = wire.retry.notified() => {}
+            }
+            backoff = (backoff * 2).min(MAX_BACKOFF);
+        }
+    }
+
+    fn report(&self, connection: Connection) {
+        self.emit
+            .change(self.account, Change::Connection(connection));
+    }
+
+    /// Resumes with the saved token, else signs the challenge.
+    async fn sign_in(&self, greeted: &mut Greeted) -> Result<protocol::Session, Error> {
+        if !self.facts.token.is_empty() {
+            let resume = protocol::ResumeSession {
+                token: self.facts.token.clone(),
+            };
+            match greeted
+                .socket
+                .call(client_frame::Body::Resume(resume))
+                .await
+            {
+                Ok(body) => return reply!(body, Session),
+                Err(error)
+                    if matches!(
+                        error.code(),
+                        Some(ErrorCode::Unauthenticated | ErrorCode::Expired)
+                    ) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let signature = self
+            .core
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .sign_challenge(&greeted.challenge, &greeted.client_nonce)?;
+        let authenticate = protocol::Authenticate {
+            device_id: self.facts.device_id.clone().into(),
+            signature: signature.into(),
+        };
+        reply!(
+            greeted
+                .socket
+                .call(client_frame::Body::Authenticate(authenticate))
+                .await?,
+            Session
+        )
+    }
+
+    async fn session(&mut self, wire: &mut Wire) -> Result<std::convert::Infallible, Error> {
+        let mut greeted = greet(
+            &self.facts.addresses,
+            &self.facts.org,
+            &self.facts.server_key,
+        )
+        .await?;
+        let session = self.sign_in(&mut greeted).await?;
+        self.facts.token.clone_from(&session.token);
+        wire.live.send_replace(Some(Live {
+            address: greeted.address.clone(),
+            token: session.token.clone(),
+        }));
+        self.report(Connection::Online);
+        let _ = self.jobs.send(Job::Connected(
+            Box::new(greeted.challenge),
+            Box::new(session),
+        ));
+
+        let mut socket = greeted.socket;
+        let mut waiting: HashMap<u64, Answer> = HashMap::new();
+        let mut ping = tokio::time::interval(PING);
+        let mut heard = Instant::now();
+        loop {
+            tokio::select! {
+                Some(Request { body, answer }) = wire.requests.recv() => {
+                    // The caller may have given up while we were offline.
+                    if answer.as_ref().is_some_and(Answer::is_closed) {
+                        continue;
+                    }
+                    let id = socket.send(body).await?;
+                    waiting.extend(answer.map(|answer| (id, answer)));
+                }
+                frame = socket.receive() => {
+                    let frame = frame?;
+                    heard = Instant::now();
+                    if let Some(to) = waiting.remove(&frame.request_id) {
+                        let _ = to.send(answer(frame.body));
+                    } else if let Some(body) = frame.body.filter(|_| frame.request_id == 0) {
+                        if matches!(body, server_frame::Body::DeviceRevoked(_)) {
+                            return Err(Error::Invalid("This device was signed out of the org."));
+                        }
+                        let _ = self.jobs.send(Job::Push(Box::new(body)));
+                    }
+                }
+                _ = ping.tick() => {
+                    if heard.elapsed() > PING + SILENCE {
+                        return Err(Error::Offline);
+                    }
+                    socket.send(client_frame::Body::Ping(protocol::Ping {})).await?;
+                }
+                () = wire.retry.notified() => return Err(Error::Offline),
+            }
+        }
+    }
+}

@@ -1,0 +1,22 @@
+[package]
+name = "oniontato-e2e"
+description = "Real clients against a real server on loopback. Links the AGPL server; never shipped."
+license = "AGPL-3.0-only"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints.rust]
+unsafe_code = "deny"
+
+[dev-dependencies]
+oniontato-client-core.workspace = true
+oniontato-server.workspace = true
+env_logger.workspace = true
+futures.workspace = true
+reqwest.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio.workspace = true

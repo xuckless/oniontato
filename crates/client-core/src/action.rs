@@ -16,12 +16,23 @@ pub enum Action {
     ChangeSettings(LocalSettings),
 
     // Joining
-    OpenInvite { link: String },
-    Join { link: String, username: String, display_name: String },
+    OpenInvite {
+        link: String,
+    },
+    Join {
+        link: String,
+        username: String,
+        display_name: String,
+    },
     CancelJoin,
     /// This device wants into an existing account; `invite` is any link of the org or its address and slug.
-    StartLink { invite: String },
-    ReadLinkCode { account: AccountId, code: String },
+    StartLink {
+        invite: String,
+    },
+    ReadLinkCode {
+        account: AccountId,
+        code: String,
+    },
     ApproveLink,
     CancelLink,
 
@@ -55,44 +66,101 @@ pub enum OrgAction {
         announcement: Option<bool>,
         disappear_after_ms: Option<i64>,
     },
-    ChangeMembers { conversation: Id, add: Vec<Id>, remove: Vec<Id> },
+    ChangeMembers {
+        conversation: Id,
+        add: Vec<Id>,
+        remove: Vec<Id>,
+    },
     JoinChannel(Id),
     Leave(Id),
     DeleteConversation(Id),
-    Mute { conversation: Id, muted: bool },
+    Mute {
+        conversation: Id,
+        muted: bool,
+    },
 
     // Messages. A message is named by its `key`.
-    SetDraft { conversation: Id, text: String },
-    Send { conversation: Id, text: String, reply_to: Option<u64>, files: Vec<PathBuf> },
-    Retry { conversation: Id, message: Id },
-    Edit { conversation: Id, message: Id, text: String },
-    Delete { conversation: Id, message: Id },
+    SetDraft {
+        conversation: Id,
+        text: String,
+    },
+    Send {
+        conversation: Id,
+        text: String,
+        reply_to: Option<u64>,
+        files: Vec<PathBuf>,
+    },
+    Retry {
+        conversation: Id,
+        message: Id,
+    },
+    Edit {
+        conversation: Id,
+        message: Id,
+        text: String,
+    },
+    Delete {
+        conversation: Id,
+        message: Id,
+    },
     /// Moderators: takes someone else's message away.
-    Remove { conversation: Id, message: Id },
-    React { conversation: Id, message: Id, emoji: String },
+    Remove {
+        conversation: Id,
+        message: Id,
+    },
+    React {
+        conversation: Id,
+        message: Id,
+        emoji: String,
+    },
     LoadOlder(Id),
     /// The person saw the newest message.
     MarkRead(Id),
-    Download { conversation: Id, message: Id, file: Id },
+    Download {
+        conversation: Id,
+        message: Id,
+        file: Id,
+    },
 
     // People
-    UpdateProfile { display_name: Option<String>, avatar: Option<Vec<u8>> },
-    SetVerified { member: Id, verified: bool },
-    SetRole { member: Id, role: Role },
-    Suspend { member: Id, suspended: bool },
+    UpdateProfile {
+        display_name: Option<String>,
+        avatar: Option<Vec<u8>>,
+    },
+    SetVerified {
+        member: Id,
+        verified: bool,
+    },
+    SetRole {
+        member: Id,
+        role: Role,
+    },
+    Suspend {
+        member: Id,
+        suspended: bool,
+    },
     Kick(Id),
     Ban(Id),
 
     // Org
-    CreateInvite { ttl_hours: Option<u32>, uses: Option<u32>, role: Option<Role> },
+    CreateInvite {
+        ttl_hours: Option<u32>,
+        uses: Option<u32>,
+        role: Option<Role>,
+    },
     ForgetInviteLink,
     RevokeInvite(Id),
     ChangePolicy(Vec<(String, Value)>),
     RevokeDevice(Vec<u8>),
 
     // Calls
-    StartCall { conversation: Id, video: bool },
-    AnswerCall { video: bool },
+    StartCall {
+        conversation: Id,
+        video: bool,
+    },
+    AnswerCall {
+        video: bool,
+    },
     /// Declines, leaves or cancels.
     EndCall,
     SetMicrophone(bool),

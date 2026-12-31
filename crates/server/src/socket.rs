@@ -1,0 +1,261 @@
+//! One WebSocket: its states, and where each `ClientFrame` goes.
+
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Router;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{ConnectInfo, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use oniontato_protocol::prost::Message as _;
+use oniontato_protocol::{self as protocol, MAX_FRAME, WS_PATH, client_frame, server_frame};
+use tokio::sync::mpsc;
+use tokio::time::{Instant, sleep_until};
+
+use crate::app::{App, Outbound, QUEUE};
+use crate::session::{self, Greeting, Session, SignedIn};
+use crate::{
+    Error, Reply, calls, conversations, delivery, devices, files, history, invites, keys, linking,
+    mailbox, members, policy,
+};
+
+pub fn routes() -> Router<Arc<App>> {
+    Router::new().route(WS_PATH, get(upgrade))
+}
+
+async fn upgrade(
+    State(app): State<Arc<App>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let text = |name| {
+        headers
+            .get(name)
+            .and_then(|value: &axum::http::HeaderValue| value.to_str().ok())
+    };
+    let origin = text(header::ORIGIN);
+    // A browser may only use the server that served its page.
+    if origin
+        .is_some_and(|origin| origin.split_once("://").map(|(_, host)| host) != text(header::HOST))
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let web = origin.is_some();
+    let slot = match app.limits.connect(peer.ip()) {
+        Ok(slot) => slot,
+        Err(_) => return StatusCode::TOO_MANY_REQUESTS.into_response(),
+    };
+    ws.max_message_size(MAX_FRAME)
+        .max_frame_size(MAX_FRAME)
+        .on_upgrade(move |socket| async move {
+            serve(app, socket, peer.ip(), web).await;
+            drop(slot);
+        })
+}
+
+/// The socket's lifecycle. A state that others can push to owns the receiving end.
+enum Conn {
+    New,
+    Greeted(Greeting),
+    Linking(Greeting, [u8; 16], mpsc::Receiver<Outbound>),
+    SignedIn(Box<SignedIn>, u64, mpsc::Receiver<Outbound>),
+}
+
+impl Conn {
+    /// How long the client may stay silent.
+    fn patience(&self) -> Duration {
+        Duration::from_secs(match self {
+            Self::New | Self::Greeted(_) => 30,
+            Self::Linking(..) => linking::TTL_MS as u64 / 1000,
+            Self::SignedIn(..) => 300,
+        })
+    }
+
+    async fn pushed(&mut self) -> Option<Outbound> {
+        match self {
+            Self::Linking(_, _, rx) | Self::SignedIn(_, _, rx) => rx.recv().await,
+            Self::New | Self::Greeted(_) => std::future::pending().await,
+        }
+    }
+}
+
+async fn serve(app: Arc<App>, mut socket: WebSocket, address: IpAddr, web: bool) {
+    let mut conn = Conn::New;
+    let mut deadline = Instant::now() + conn.patience();
+    loop {
+        let frame = tokio::select! {
+            () = sleep_until(deadline) => break,
+            pushed = conn.pushed() => match (pushed, &conn) {
+                (Some(Outbound::Frame(frame)), _) => *frame,
+                // The offer was delivered and the link is gone; the new device now signs in.
+                (None, Conn::Linking(greeting, ..)) => {
+                    conn = Conn::Greeted(greeting.clone());
+                    continue;
+                }
+                (Some(Outbound::Close) | None, _) => break,
+            },
+            incoming = socket.recv() => {
+                let bytes = match incoming {
+                    Some(Ok(Message::Binary(bytes))) => Some(bytes),
+                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => None,
+                    _ => break,
+                };
+                deadline = Instant::now() + conn.patience();
+                let Some(bytes) = bytes else { continue };
+                let Ok(frame) = protocol::ClientFrame::decode(bytes) else { break };
+                let Some(body) = frame.body else { break };
+                // Typing is never answered.
+                let silent = matches!(body, client_frame::Body::Typing(_));
+                let reply = handle(&app, &mut conn, body, address, web).await;
+                deadline = Instant::now() + conn.patience();
+                if silent {
+                    continue;
+                }
+                let body = reply.unwrap_or_else(|error| {
+                    if !matches!(error, Error::Api { .. }) {
+                        log::error!("{error}");
+                    }
+                    server_frame::Body::Error(error.to_wire())
+                });
+                protocol::ServerFrame { request_id: frame.request_id, body: Some(body) }
+            }
+        };
+        if socket
+            .send(Message::Binary(frame.encode_to_vec().into()))
+            .await
+            .is_err()
+        {
+            break;
+        }
+    }
+    close(&app, conn).await;
+}
+
+async fn close(app: &Arc<App>, conn: Conn) {
+    match conn {
+        Conn::New | Conn::Greeted(_) => {}
+        Conn::Linking(_, link, _) => app.links.close(&link),
+        Conn::SignedIn(signed, id, _) => {
+            let session = signed.session;
+            app.registry.remove(id);
+            if !app.registry.device_online(&session.device) {
+                calls::device_left(app, &session.device).await;
+            }
+            if !app.registry.online(&session.user)
+                && let Err(error) = members::announce(app, session.org, session.user).await
+            {
+                log::error!("{error}");
+            }
+        }
+    }
+}
+
+/// Every transition of [`Conn`] is an arm here.
+async fn handle(
+    app: &Arc<App>,
+    conn: &mut Conn,
+    body: client_frame::Body,
+    address: IpAddr,
+    web: bool,
+) -> Reply {
+    use client_frame::Body as B;
+    match (&*conn, body) {
+        (_, B::Ping(_)) => Ok(server_frame::Body::Pong(protocol::Pong {
+            server_time: app.now(),
+        })),
+        (Conn::New, B::Hello(req)) => {
+            let (greeting, challenge) = session::hello(app, req, address, web).await?;
+            *conn = Conn::Greeted(greeting);
+            Ok(server_frame::Body::Challenge(challenge))
+        }
+        (Conn::Greeted(greeting), body @ (B::Authenticate(_) | B::Resume(_) | B::Register(_))) => {
+            let joined = matches!(body, B::Register(_));
+            let (signed, reply) = match body {
+                B::Authenticate(req) => session::authenticate(app, greeting, req, address).await?,
+                B::Resume(req) => session::resume(app, greeting, req, address).await?,
+                B::Register(req) => session::register(app, greeting, req, address).await?,
+                _ => return Err(Error::internal("not a sign-in")),
+            };
+            let Session {
+                org, user, device, ..
+            } = signed.session;
+            let was_online = app.registry.online(&user);
+            let (tx, rx) = mpsc::channel(QUEUE);
+            let id = mailbox::connect(app, org, user, device, tx).await;
+            *conn = Conn::SignedIn(Box::new(signed), id, rx);
+            // The sign-in has happened; what follows may fail without undoing it.
+            if joined && let Err(error) = conversations::member_joined(app, org, user).await {
+                log::error!("{error}");
+            }
+            if !was_online && let Err(error) = members::announce(app, org, user).await {
+                log::error!("{error}");
+            }
+            Ok(server_frame::Body::Session(reply))
+        }
+        (Conn::Greeted(greeting), B::LinkOpen(req)) => {
+            let (tx, rx) = mpsc::channel(QUEUE);
+            let (link, opened) = linking::link_open(app, greeting.org, req, address, tx)?;
+            *conn = Conn::Linking(greeting.clone(), link, rx);
+            Ok(server_frame::Body::LinkOpened(opened))
+        }
+        (
+            Conn::SignedIn(..),
+            B::Hello(_) | B::Authenticate(_) | B::Resume(_) | B::Register(_) | B::LinkOpen(_),
+        ) => Err(Error::bad_request("This connection is already signed in.")),
+        (Conn::SignedIn(signed, ..), body) => {
+            let s = session::current(app, signed.token_hash).await?;
+            app.rate("requests", &s.user, app.limits.rates.requests)?;
+            match body {
+                B::ListMembers(r) => members::list_members(app, &s, r).await,
+                B::GetAvatar(r) => members::get_avatar(app, &s, r).await,
+                B::UpdateProfile(r) => members::update_profile(app, &s, r).await,
+                B::SetRole(r) => members::set_role(app, &s, r).await,
+                B::Moderate(r) => members::moderate(app, &s, r).await,
+                B::CreateInvite(r) => invites::create_invite(app, &s, r).await,
+                B::ListInvites(r) => invites::list_invites(app, &s, r).await,
+                B::RevokeInvite(r) => invites::revoke_invite(app, &s, r).await,
+                B::SetPolicy(r) => policy::set_policy(app, &s, r).await,
+                B::ListDevices(r) => devices::list_devices(app, &s, r).await,
+                B::RevokeDevice(r) => devices::revoke_device(app, &s, r).await,
+                B::SignOut(r) => devices::sign_out(app, &s, r).await,
+                B::LinkOffer(r) => linking::link_offer(app, &s, r).await,
+                B::UploadKeyPackages(r) => keys::upload_key_packages(app, &s, r).await,
+                B::ClaimKeyPackages(r) => keys::claim_key_packages(app, &s, r).await,
+                B::ListConversations(r) => conversations::list_conversations(app, &s, r).await,
+                B::CreateConversation(r) => conversations::create_conversation(app, &s, r).await,
+                B::UpdateConversation(r) => conversations::update_conversation(app, &s, r).await,
+                B::ChangeMembers(r) => conversations::change_members(app, &s, r).await,
+                B::JoinChannel(r) => conversations::join_channel(app, &s, r).await,
+                B::LeaveConversation(r) => conversations::leave_conversation(app, &s, r).await,
+                B::DeleteConversation(r) => conversations::delete_conversation(app, &s, r).await,
+                B::GetConversationDevices(r) => {
+                    conversations::get_conversation_devices(app, &s, r).await
+                }
+                B::SendCommit(r) => delivery::send_commit(app, &s, r).await,
+                B::SendMessage(r) => delivery::send_message(app, &s, r).await,
+                B::RemoveMessage(r) => delivery::remove_message(app, &s, r).await,
+                B::Typing(r) => delivery::typing(app, &s, r).await,
+                B::GetHistory(r) => history::get_history(app, &s, r).await,
+                B::SearchHistory(r) => history::search_history(app, &s, r).await,
+                B::AckEvents(r) => mailbox::ack_events(app, &s, r).await,
+                B::CreateFile(r) => files::create_file(app, &s, r).await,
+                B::FinishFile(r) => files::finish_file(app, &s, r).await,
+                B::StartCall(r) => calls::start_call(app, &s, r).await,
+                B::JoinCall(r) => calls::join_call(app, &s, r).await,
+                B::LeaveCall(r) => calls::leave_call(app, &s, r).await,
+                B::CallSignal(r) => calls::call_signal(app, &s, r).await,
+                B::Ping(_)
+                | B::Hello(_)
+                | B::Authenticate(_)
+                | B::Resume(_)
+                | B::Register(_)
+                | B::LinkOpen(_) => Err(Error::internal("handled before signing in")),
+            }
+        }
+        _ => Err(Error::unauthenticated("Sign in first.")),
+    }
+}

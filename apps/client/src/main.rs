@@ -1,1 +1,14 @@
-fn main() {}
+mod app;
+mod call;
+mod conversation;
+mod shell;
+mod store;
+
+fn main() -> Result<(), parallax::Error> {
+    let logger = env_logger::Builder::from_default_env().build();
+    let level = logger.filter();
+    if let Err(error) = parallax::set_logger(Box::new(logger), level) {
+        eprintln!("no logging: {error}");
+    }
+    parallax::run(app::launch)
+}

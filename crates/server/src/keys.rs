@@ -1,0 +1,110 @@
+//! MLS KeyPackages: each device keeps a pool, each package is handed out once.
+
+use std::sync::Arc;
+
+use oniontato_protocol::{self as protocol, claimed_key_packages, server_frame};
+use rusqlite::{Connection, OptionalExtension, params};
+
+use crate::app::App;
+use crate::session::Session;
+use crate::{Error, Reply, conversations};
+
+const MOST: usize = 100;
+const MAX_BYTES: usize = 16 * 1024;
+/// Below this many left, the device is asked for more.
+const FEW: u32 = 10;
+
+fn count(c: &Connection, device: [u8; 32]) -> Result<u32, Error> {
+    Ok(c.query_row(
+        "SELECT count(*) FROM key_packages WHERE device_id = ?1",
+        [device],
+        |row| row.get(0),
+    )?)
+}
+
+pub async fn upload_key_packages(
+    app: &Arc<App>,
+    s: &Session,
+    req: protocol::UploadKeyPackages,
+) -> Reply {
+    app.rate("uploads", &s.user, app.limits.rates.uploads)?;
+    if req.key_packages.len() > MOST
+        || req
+            .key_packages
+            .iter()
+            .any(|package| package.len() > MAX_BYTES)
+    {
+        return Err(Error::too_large("At most 100 key packages of 16 KiB each."));
+    }
+    let (device, now) = (s.device, app.now());
+    let count = app
+        .db
+        .write(move |c| {
+            for package in &req.key_packages {
+                c.execute(
+                    "INSERT INTO key_packages (device_id, data, created_at) VALUES (?1, ?2, ?3)",
+                    params![device, package.as_ref(), now],
+                )?;
+            }
+            // The pool keeps the newest.
+            c.execute(
+                "DELETE FROM key_packages WHERE device_id = ?1 AND id NOT IN
+                 (SELECT id FROM key_packages WHERE device_id = ?1 ORDER BY id DESC LIMIT ?2)",
+                params![device, MOST as i64],
+            )?;
+            count(c, device)
+        })
+        .await?;
+    Ok(server_frame::Body::KeyPackageCount(
+        protocol::KeyPackageCount { count },
+    ))
+}
+
+pub async fn claim_key_packages(
+    app: &Arc<App>,
+    s: &Session,
+    req: protocol::ClaimKeyPackages,
+) -> Reply {
+    app.rate("key-claims", &s.user, app.limits.rates.key_claims)?;
+    let conversation: [u8; 16] = req
+        .conversation_id
+        .as_ref()
+        .try_into()
+        .map_err(|_| Error::bad_request("The conversation id must be 16 bytes."))?;
+    let user = s.user;
+    let (packages, left) = app
+        .db
+        .write(move |c| {
+            let members = conversations::member_devices(c, conversation, user)?;
+            let mut packages = Vec::new();
+            let mut left = Vec::new();
+            for device in members.into_iter().filter(|device| req.device_ids.iter().any(|id| id.as_ref() == device)) {
+                let claimed: Option<Vec<u8>> = c
+                    .query_row(
+                        "DELETE FROM key_packages WHERE id =
+                         (SELECT id FROM key_packages WHERE device_id = ?1 ORDER BY id LIMIT 1) RETURNING data",
+                        [device],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if let Some(data) = claimed {
+                    packages.push(claimed_key_packages::One {
+                        device_id: device.to_vec().into(),
+                        key_package: data.into(),
+                    });
+                    left.push((device, count(c, device)?));
+                }
+            }
+            Ok((packages, left))
+        })
+        .await?;
+    for (device, count) in left.into_iter().filter(|(_, count)| *count < FEW) {
+        app.registry.push_device(
+            &device,
+            server_frame::Body::KeyPackageCount(protocol::KeyPackageCount { count }),
+        );
+    }
+    Ok(server_frame::Body::ClaimedKeyPackages(
+        protocol::ClaimedKeyPackages { packages },
+    ))
+}

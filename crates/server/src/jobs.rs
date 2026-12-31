@@ -1,0 +1,68 @@
+//! What runs by the clock: retention, expiry and backups.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use oniontato_policy::{DAY_MS, keys};
+use rusqlite::params;
+
+use crate::app::App;
+use crate::{Error, audit, backup, files, policy};
+
+const EVERY: Duration = Duration::from_secs(60);
+
+/// What each retention setting, in days, deletes from one org (`?1`) once older than the cutoff (`?2`).
+const RETENTION: [(&str, &str); 3] = [
+    (
+        keys::RETENTION_UNDELIVERED_DAYS,
+        "DELETE FROM mailbox WHERE created_at < ?2 AND device_id IN (SELECT id FROM devices WHERE org_id = ?1)",
+    ),
+    (
+        keys::RETENTION_UNDELIVERED_DAYS,
+        "DELETE FROM sent WHERE sent_at < ?2 AND device_id IN (SELECT id FROM devices WHERE org_id = ?1)",
+    ),
+    (
+        keys::RETENTION_READABLE_HISTORY_DAYS,
+        "DELETE FROM history WHERE sent_at < ?2 AND conversation_id IN (SELECT id FROM conversations WHERE org_id = ?1)",
+    ),
+];
+
+/// One round of everything.
+pub async fn once(app: &App) -> Result<(), Error> {
+    let now = app.now();
+    app.db
+        .write(move |c| {
+            let orgs: Vec<[u8; 16]> = c
+                .prepare("SELECT id FROM orgs")?
+                .query_map([], |row| row.get(0))?
+                .collect::<Result<_, _>>()?;
+            for org in orgs {
+                let policy = policy::load(c, org)?;
+                for (key, delete) in RETENTION {
+                    c.execute(delete, params![org, now - policy.number(key) * DAY_MS])?;
+                }
+            }
+            // An upload that was never finished is given up after a day.
+            c.execute(
+                "DELETE FROM files WHERE expires_at <= ?1 OR (ready = 0 AND created_at <= ?2)",
+                [now, now - DAY_MS],
+            )?;
+            c.execute("DELETE FROM file_usage WHERE day < ?1", [now / DAY_MS])?;
+            Ok(())
+        })
+        .await?;
+    files::sweep(app).await?;
+    audit::prune(app).await?;
+    backup::run_if_due(app).await
+}
+
+/// Runs [`once`] now and then every minute, for as long as the server runs.
+pub async fn run(app: Arc<App>) {
+    let mut tick = tokio::time::interval(EVERY);
+    loop {
+        tick.tick().await;
+        if let Err(error) = once(&app).await {
+            log::error!("{error}");
+        }
+    }
+}

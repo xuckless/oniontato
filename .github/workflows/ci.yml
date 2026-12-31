@@ -1,9 +1,8 @@
 name: CI
 
+# By hand only: no runners on the private repo (the owner's decision).
 on:
-  push:
-    branches: [main]
-  pull_request:
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}

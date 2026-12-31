@@ -1,0 +1,74 @@
+//! Linking, files, search, calls, people and the org's administration: each module's effects, events and reducer.
+
+use std::sync::Arc;
+
+use oniontato_protocol::server_frame;
+
+use crate::{
+    AccountId,
+    action::OrgAction,
+    ctx::{Ctx, Error},
+    event::Event,
+    state::{AppState, OrgPage},
+};
+
+pub(crate) mod calls;
+pub(crate) mod files;
+pub(crate) mod linking;
+mod org;
+mod people;
+mod search;
+
+pub(crate) enum FeatureEvent {
+    Calls(calls::Event),
+    Files(files::Event),
+    Org(org::Event),
+    People(people::Event),
+    Search(search::Event),
+}
+
+fn tell(ctx: &Ctx, event: FeatureEvent) {
+    ctx.emit.send(Event::Feature(ctx.account, event));
+}
+
+pub(crate) async fn handle(ctx: Arc<Ctx>, action: OrgAction) -> Result<(), Error> {
+    use OrgAction as A;
+    match action {
+        A::Search(_) => search::handle(ctx, action).await,
+        A::Download { .. } => files::handle(ctx, action).await,
+        A::StartCall { .. }
+        | A::AnswerCall { .. }
+        | A::EndCall
+        | A::SetMicrophone(_)
+        | A::SetCamera(_)
+        | A::SetScreen(_) => calls::handle(ctx, action).await,
+        A::Open(OrgPage::Home | OrgPage::People | OrgPage::Profile(_))
+        | A::UpdateProfile { .. }
+        | A::SetVerified { .. }
+        | A::SetRole { .. }
+        | A::Suspend { .. }
+        | A::Kick(_)
+        | A::Ban(_) => people::handle(ctx, action).await,
+        A::Open(OrgPage::Devices | OrgPage::Invites)
+        | A::CreateInvite { .. }
+        | A::RevokeInvite(_)
+        | A::ChangePolicy(_)
+        | A::RevokeDevice(_) => org::handle(ctx, action).await,
+        _ => Ok(()),
+    }
+}
+
+/// Only calls have pushes of their own. True: it was one of them.
+pub(crate) async fn on_push(ctx: Arc<Ctx>, body: &server_frame::Body) -> Result<bool, Error> {
+    calls::on_push(ctx, body).await
+}
+
+pub(crate) fn reduce(state: &mut AppState, account: AccountId, event: FeatureEvent) {
+    match event {
+        FeatureEvent::Calls(event) => calls::reduce(state, account, event),
+        FeatureEvent::Files(event) => files::reduce(state, account, event),
+        FeatureEvent::Org(event) => org::reduce(state, account, event),
+        FeatureEvent::People(event) => people::reduce(state, account, event),
+        FeatureEvent::Search(event) => search::reduce(state, account, event),
+    }
+}

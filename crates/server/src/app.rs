@@ -1,0 +1,305 @@
+//! Everything a request needs: the database, the server's identity, who is connected.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use ed25519_dalek::{Signer, SigningKey};
+use oniontato_policy::Policy;
+use oniontato_protocol::{self as protocol, server_frame};
+use rusqlite::OptionalExtension;
+use tokio::sync::mpsc;
+
+use crate::calls::Calls;
+use crate::config::Config;
+use crate::limits::{Limits, Rate};
+use crate::linking::Links;
+use crate::reach::Reachability;
+use crate::{Db, Error};
+
+pub struct App {
+    pub cfg: Config,
+    pub db: Db,
+    pub key: ServerKey,
+    pub registry: Registry,
+    pub limits: Limits,
+    /// The folder of file chunks.
+    pub blobs: PathBuf,
+    pub started_at: i64,
+    pub calls: Calls,
+    pub reach: RwLock<Reachability>,
+    pub(crate) links: Links,
+    pub(crate) policies: RwLock<HashMap<[u8; 16], Arc<Policy>>>,
+    tls_cert_sha256: RwLock<[u8; 32]>,
+    clock_offset_ms: AtomicI64,
+}
+
+impl App {
+    /// Opens (or makes) the database and blob folder in `data_dir`.
+    pub async fn open(cfg: Config, data_dir: &Path) -> Result<Arc<Self>, Error> {
+        std::fs::create_dir_all(data_dir)?;
+        let db = Db::open(&data_dir.join("oniontato.db"))?;
+        Self::new(cfg, db, data_dir.join("blobs"), Limits::default()).await
+    }
+
+    /// The server's identity key is made on the first start and kept in the database, so a backup holds it.
+    pub async fn new(
+        cfg: Config,
+        db: Db,
+        blobs: PathBuf,
+        limits: Limits,
+    ) -> Result<Arc<Self>, Error> {
+        std::fs::create_dir_all(&blobs)?;
+        let key = ServerKey::load(&db).await?;
+        Ok(Arc::new(Self {
+            cfg,
+            db,
+            key,
+            registry: Registry::default(),
+            limits,
+            blobs,
+            started_at: system_ms(),
+            calls: Calls::default(),
+            reach: RwLock::default(),
+            links: Links::default(),
+            policies: RwLock::default(),
+            tls_cert_sha256: RwLock::new([0; 32]),
+            clock_offset_ms: AtomicI64::new(0),
+        }))
+    }
+
+    /// Unix milliseconds. Everything that expires uses this, so tests can move it.
+    pub fn now(&self) -> i64 {
+        system_ms() + self.clock_offset_ms.load(Ordering::Relaxed)
+    }
+
+    /// Moves this server's clock, for tests of expiry.
+    pub fn advance_clock(&self, ms: i64) {
+        self.clock_offset_ms.fetch_add(ms, Ordering::Relaxed);
+    }
+
+    pub fn rate(&self, name: &'static str, key: &[u8], rate: Rate) -> Result<(), Error> {
+        self.limits.check(name, key, rate, self.now())
+    }
+
+    /// The hash of the certificate this process serves; all zeros when TLS ends elsewhere.
+    pub fn tls_cert_sha256(&self) -> [u8; 32] {
+        *self
+            .tls_cert_sha256
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn set_tls_cert_sha256(&self, hash: [u8; 32]) {
+        *self
+            .tls_cert_sha256
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = hash;
+    }
+}
+
+pub fn system_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| {
+            i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
+        })
+}
+
+pub fn random<const N: usize>() -> Result<[u8; N], Error> {
+    let mut bytes = [0; N];
+    getrandom::getrandom(&mut bytes).map_err(Error::internal)?;
+    Ok(bytes)
+}
+
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+pub fn unhex<const N: usize>(text: &str) -> Option<[u8; N]> {
+    let mut bytes = [0; N];
+    if text.len() != 2 * N || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    for (i, byte) in bytes.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&text[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(bytes)
+}
+
+/// The server's Ed25519 identity: invites pin its public half.
+pub struct ServerKey {
+    signing: SigningKey,
+}
+
+impl ServerKey {
+    async fn load(db: &Db) -> Result<Self, Error> {
+        let fresh: [u8; 32] = random()?;
+        let secret = db
+            .write(move |c| {
+                c.execute(
+                    "INSERT OR IGNORE INTO meta (key, value) VALUES ('server_key', ?1)",
+                    [&fresh[..]],
+                )?;
+                let secret: Option<[u8; 32]> = c
+                    .query_row(
+                        "SELECT value FROM meta WHERE key = 'server_key'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                secret.ok_or_else(|| Error::internal("the server key is missing"))
+            })
+            .await?;
+        Ok(Self {
+            signing: SigningKey::from_bytes(&secret),
+        })
+    }
+
+    pub fn public(&self) -> [u8; 32] {
+        self.signing.verifying_key().to_bytes()
+    }
+
+    /// The private half, for the tunnel to a relay.
+    pub fn signing_key(&self) -> &SigningKey {
+        &self.signing
+    }
+
+    pub fn sign(&self, message: &[u8]) -> [u8; 64] {
+        self.signing.sign(message).to_bytes()
+    }
+}
+
+/// What a socket's writer is asked to do.
+pub enum Outbound {
+    Frame(Box<protocol::ServerFrame>),
+    Close,
+}
+
+/// Frames waiting for one slow socket before it is dropped; the mailbox sends events again.
+pub const QUEUE: usize = 256;
+
+struct Peer {
+    org: [u8; 16],
+    user: [u8; 16],
+    device: [u8; 32],
+    tx: mpsc::Sender<Outbound>,
+}
+
+/// The signed-in sockets.
+#[derive(Default)]
+pub struct Registry {
+    peers: Mutex<HashMap<u64, Peer>>,
+    next: AtomicU64,
+}
+
+impl Registry {
+    fn peers(&self) -> std::sync::MutexGuard<'_, HashMap<u64, Peer>> {
+        self.peers.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Registers a signed-in socket; the id takes it out again.
+    pub fn add(
+        &self,
+        org: [u8; 16],
+        user: [u8; 16],
+        device: [u8; 32],
+        tx: mpsc::Sender<Outbound>,
+    ) -> u64 {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        self.peers().insert(
+            id,
+            Peer {
+                org,
+                user,
+                device,
+                tx,
+            },
+        );
+        id
+    }
+
+    pub fn remove(&self, id: u64) {
+        self.peers().remove(&id);
+    }
+
+    fn push_where(&self, body: &server_frame::Body, matches: impl Fn(&Peer) -> bool) {
+        // A full or closed queue drops the peer: its socket ends and the client reconnects.
+        self.peers().retain(|_, peer| {
+            !matches(peer)
+                || peer
+                    .tx
+                    .try_send(Outbound::Frame(Box::new(protocol::ServerFrame {
+                        request_id: 0,
+                        body: Some(body.clone()),
+                    })))
+                    .is_ok()
+        });
+    }
+
+    pub fn push_device(&self, device: &[u8; 32], body: server_frame::Body) {
+        self.push_where(&body, |peer| peer.device == *device);
+    }
+
+    pub fn push_user(&self, user: &[u8; 16], body: server_frame::Body) {
+        self.push_where(&body, |peer| peer.user == *user);
+    }
+
+    pub fn push_org(&self, org: &[u8; 16], body: server_frame::Body) {
+        self.push_where(&body, |peer| peer.org == *org);
+    }
+
+    /// Whether any device of the user is connected.
+    pub fn online(&self, user: &[u8; 16]) -> bool {
+        self.peers().values().any(|peer| peer.user == *user)
+    }
+
+    pub fn device_online(&self, device: &[u8; 32]) -> bool {
+        self.peers().values().any(|peer| peer.device == *device)
+    }
+
+    pub fn online_users(&self, org: &[u8; 16]) -> u32 {
+        let mut users: Vec<[u8; 16]> = self
+            .peers()
+            .values()
+            .filter(|p| p.org == *org)
+            .map(|p| p.user)
+            .collect();
+        users.sort_unstable();
+        users.dedup();
+        u32::try_from(users.len()).unwrap_or(u32::MAX)
+    }
+
+    pub fn online_devices(&self) -> u32 {
+        let mut devices: Vec<[u8; 32]> = self.peers().values().map(|p| p.device).collect();
+        devices.sort_unstable();
+        devices.dedup();
+        u32::try_from(devices.len()).unwrap_or(u32::MAX)
+    }
+
+    fn close_where(&self, matches: impl Fn(&Peer) -> bool) {
+        self.peers().retain(|_, peer| {
+            if !matches(peer) {
+                return true;
+            }
+            // If the queue is full, dropping the sender ends the socket anyway.
+            let _ = peer.tx.try_send(Outbound::Close);
+            false
+        });
+    }
+
+    /// Closes the device's sockets after what is already queued for them.
+    pub fn close_device(&self, device: &[u8; 32]) {
+        self.close_where(|peer| peer.device == *device);
+    }
+
+    pub fn close_user(&self, user: &[u8; 16]) {
+        self.close_where(|peer| peer.user == *user);
+    }
+
+    pub fn close_org(&self, org: &[u8; 16]) {
+        self.close_where(|peer| peer.org == *org);
+    }
+}

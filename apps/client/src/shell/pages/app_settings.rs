@@ -1,0 +1,132 @@
+//! What is set for this app on this device, and leaving orgs.
+
+use oniontato_client_core::{
+    Action,
+    action::OrgAction,
+    state::{LocalSettings, Privacy},
+};
+use oniontato_ui_kit::section_label;
+use parallax::{
+    prelude::*,
+    widgets::{
+        Space, Text,
+        generic::{Switch, TextField},
+    },
+};
+
+use super::{confirmed_button, follow, page};
+use crate::store;
+
+/// An on-off setting: id, label, how it reads and how it is written. A new one is a row.
+type Toggle = (
+    &'static str,
+    &'static str,
+    fn(&LocalSettings) -> bool,
+    fn(&mut LocalSettings, bool),
+);
+
+const TOGGLES: [Toggle; 3] = [
+    (
+        "private",
+        "Private mode: calls go through the server, no previews, no automatic downloads",
+        |s| s.privacy == Privacy::Private,
+        |s, on| {
+            s.privacy = if on {
+                Privacy::Private
+            } else {
+                Privacy::Standard
+            }
+        },
+    ),
+    (
+        "notification-text",
+        "Show message text in notifications",
+        |s| s.notifications_show_text,
+        |s, on| s.notifications_show_text = on,
+    ),
+    (
+        "read-receipts",
+        "Send read receipts",
+        |s| s.read_receipts,
+        |s, on| s.read_receipts = on,
+    ),
+];
+
+pub struct AppSettingsPage {
+    /// What is typed; `None` until it is edited, so the field never waits for the store.
+    device_name: Option<SharedString>,
+    _state: Subscription,
+}
+
+impl AppSettingsPage {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self {
+            device_name: None,
+            _state: follow(window, cx),
+        }
+    }
+}
+
+impl Render for AppSettingsPage {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let state = store::state(cx);
+        let settings = &state.settings;
+        let mut body: Vec<AnyElement> = TOGGLES
+            .into_iter()
+            .map(|(id, label, read, write)| {
+                let settings = settings.clone();
+                Switch::new(id, read(&settings))
+                    .label(label)
+                    .on_change(move |on, _, cx| {
+                        let mut changed = settings.clone();
+                        write(&mut changed, *on);
+                        store::send(Action::ChangeSettings(changed), cx);
+                    })
+                    .into_any_element()
+            })
+            .collect();
+        let name = self
+            .device_name
+            .clone()
+            .unwrap_or_else(|| settings.device_name.clone().into());
+        body.push(
+            TextField::new("device-name", name)
+                .label("This device's name")
+                .on_change(cx.listener(|this, text: &SharedString, _, cx| {
+                    this.device_name = Some(text.clone());
+                    let settings = LocalSettings {
+                        device_name: text.to_string(),
+                        ..store::state(cx).settings.clone()
+                    };
+                    store::send(Action::ChangeSettings(settings), cx);
+                    cx.notify();
+                }))
+                .into_any_element(),
+        );
+        body.push(section_label("Orgs on this device", window, cx).into_any_element());
+        if state.accounts.is_empty() {
+            body.push(Text::muted("None.").into_any_element());
+        }
+        body.extend(state.accounts.iter().map(|account| {
+            div()
+                .flex()
+                .items_center()
+                .gap(Space::Related.px(window, cx))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(Text::body(account.org_name.clone())),
+                )
+                .child(confirmed_button(
+                    SharedString::from(format!("leave-{:?}", account.id.0)),
+                    "Sign out",
+                    format!("Sign out of {} and delete its data here?", account.org_name),
+                    account.id,
+                    OrgAction::SignOut,
+                ))
+                .into_any_element()
+        }));
+        page("Settings", body, window, cx)
+    }
+}

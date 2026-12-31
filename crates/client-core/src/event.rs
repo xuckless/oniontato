@@ -1,0 +1,99 @@
+//! What effects tell the reducer. Private: the interface only sends `Action`s.
+
+use std::sync::Arc;
+
+use oniontato_policy::Policy;
+use tokio::sync::mpsc;
+
+use crate::{
+    AccountId, Action, Id,
+    features::FeatureEvent,
+    state::{Account, Connection, Conversation, Join, Link, LocalSettings, Member, Message, Older},
+};
+
+/// Everything the engine takes in, in one queue.
+pub(crate) enum Input {
+    Action(Action),
+    Event(Event),
+    /// An account is on disk and ready to run.
+    Start(AccountId),
+    /// The interface let go of the client.
+    Stop,
+}
+
+pub(crate) enum Event {
+    Settings(LocalSettings),
+    Notice {
+        text: String,
+        problem: bool,
+    },
+    Join(Join),
+    Link(Link),
+    /// An account as loaded from disk.
+    Account(Box<Account>),
+    Change(AccountId, Change),
+    Feature(AccountId, FeatureEvent),
+}
+
+/// One change inside one account.
+pub(crate) enum Change {
+    Removed,
+    Connection(Connection),
+    Org {
+        name: String,
+        icon: Option<Arc<[u8]>>,
+        me: Id,
+    },
+    Policy(Arc<Policy>),
+    Members(Vec<Member>),
+    MemberRemoved(Id),
+    Conversation(Box<Conversation>),
+    ConversationRemoved(Id),
+    Open(Id),
+    /// The newest page, replacing what was loaded.
+    Timeline {
+        conversation: Id,
+        messages: Vec<Message>,
+        older: Older,
+    },
+    /// A page before what is loaded.
+    Older {
+        conversation: Id,
+        messages: Vec<Message>,
+        older: Older,
+    },
+    Message {
+        conversation: Id,
+        message: Box<Message>,
+    },
+    MessageRemoved {
+        conversation: Id,
+        message: Id,
+    },
+    Typing {
+        conversation: Id,
+        user: Id,
+        on: bool,
+    },
+}
+
+#[derive(Clone)]
+pub(crate) struct Emit(pub mpsc::UnboundedSender<Input>);
+
+impl Emit {
+    pub(crate) fn send(&self, event: Event) {
+        // Fails only when the client is shutting down.
+        let _ = self.0.send(Input::Event(event));
+    }
+
+    pub(crate) fn change(&self, account: AccountId, change: Change) {
+        self.send(Event::Change(account, change));
+    }
+
+    pub(crate) fn problem(&self, error: impl std::fmt::Display) {
+        self.send(Event::Notice {
+            text: error.to_string(),
+            problem: true,
+        });
+    }
+}

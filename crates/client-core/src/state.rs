@@ -22,7 +22,10 @@ pub enum Route {
     /// Nothing joined yet, or "+" in the band.
     #[default]
     Welcome,
-    Org { account: AccountId, page: OrgPage },
+    Org {
+        account: AccountId,
+        page: OrgPage,
+    },
     AppSettings,
 }
 
@@ -45,9 +48,15 @@ pub enum Join {
     #[default]
     Idle,
     /// A link was read: what it leads to.
-    Preview { link: String, org_name: String, address: String },
+    Preview {
+        link: String,
+        org_name: String,
+        address: String,
+    },
     Working,
-    Failed { message: String },
+    Failed {
+        message: String,
+    },
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -55,12 +64,21 @@ pub enum Link {
     #[default]
     Idle,
     /// This new device waits: show `code` as a QR and as text.
-    Showing { code: String, expires_at: i64 },
+    Showing {
+        code: String,
+        expires_at: i64,
+    },
     /// This device was given a code: ask before approving.
-    Confirm { account: AccountId, code: String, device_name: String },
+    Confirm {
+        account: AccountId,
+        code: String,
+        device_name: String,
+    },
     Working,
     Done,
-    Failed { message: String },
+    Failed {
+        message: String,
+    },
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -92,7 +110,9 @@ pub enum Connection {
     Connecting,
     Online,
     /// Won't be tried again by itself: signed out elsewhere, suspended, too old, or the server's key changed.
-    Refused { message: String },
+    Refused {
+        message: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -115,12 +135,19 @@ pub struct Member {
     pub last_seen_at: i64,
     pub avatar: Option<Arc<[u8]>>,
     pub suspended: bool,
-    /// Compared by the person, out of band.
-    pub verified: bool,
-    /// Their account key is not the one we knew.
-    pub key_changed: bool,
+    pub trust: Trust,
     /// 60 digits; filled when their profile is open.
     pub safety_number: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Trust {
+    #[default]
+    Unverified,
+    /// The person compared the safety number, out of band.
+    Verified,
+    /// Their account key is not the one we knew.
+    KeyChanged,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -143,7 +170,7 @@ pub struct Conversation {
     pub private: bool,
     pub announcement: bool,
     pub members: Vec<Id>,
-    pub joined: bool,
+    pub membership: Membership,
     pub my_role: Role,
     pub unread: u32,
     pub mentions: u32,
@@ -151,10 +178,18 @@ pub struct Conversation {
     pub last_message: Option<Preview>,
     pub typing: Vec<Id>,
     pub disappear_after_ms: i64,
-    /// E2EE, but nobody has added this device to the group yet: sending waits.
-    pub waiting_for_keys: bool,
     pub active_call: Option<Id>,
     pub draft: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Membership {
+    /// A public channel that can be joined.
+    NotJoined,
+    /// E2EE, but nobody has added this device to the group yet: sending waits.
+    WaitingForKeys,
+    #[default]
+    Joined,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -168,8 +203,15 @@ pub struct Preview {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Timeline {
     pub messages: Vec<Message>,
-    pub has_older: bool,
-    pub loading_older: bool,
+    pub older: Older,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Older {
+    #[default]
+    None,
+    Available,
+    Loading,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -193,18 +235,33 @@ pub struct Message {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Body {
     /// Markdown, and files.
-    Text { text: String, files: Vec<File> },
+    Text {
+        text: String,
+        files: Vec<File>,
+    },
     Deleted,
-    Call { video: bool, duration_ms: i64, missed: bool },
+    Call {
+        video: bool,
+        outcome: CallOutcome,
+    },
     /// "Ana joined"
     Note(String),
     /// Could not be decrypted.
     Unreadable,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallOutcome {
+    Missed,
+    Ended { duration_ms: i64 },
+}
+
 impl Default for Body {
     fn default() -> Self {
-        Self::Text { text: String::new(), files: Vec::new() }
+        Self::Text {
+            text: String::new(),
+            files: Vec::new(),
+        }
     }
 }
 
@@ -280,7 +337,6 @@ pub struct Call {
     pub camera: bool,
     pub screen: bool,
     pub peers: Vec<CallPeer>,
-    pub started_at: i64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -288,7 +344,7 @@ pub enum CallPhase {
     RingingIn,
     RingingOut,
     Connecting,
-    Active,
+    Active { since: i64 },
     Failed(String),
 }
 

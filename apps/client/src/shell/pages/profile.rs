@@ -6,7 +6,10 @@ use oniontato_client_core::{
     state::{Account, Member, Role, Trust},
 };
 use oniontato_policy::keys;
-use oniontato_ui_kit::{avatar, choice, empty_state, note, section_label, text::safety_lines};
+use oniontato_ui_kit::{
+    avatar, choice, empty_state, note, section_label,
+    text::{BLOCK, safety_lines},
+};
 use parallax::{
     prelude::*,
     widgets::{
@@ -17,7 +20,8 @@ use parallax::{
 };
 
 use super::{
-    ROLES, account, action_button, confirmed_button, follow, my_role, page, pick_picture, standing,
+    ROLES, account, action_button, confirmed_button, explained_button, follow, my_role, page,
+    pick_picture, standing,
 };
 use crate::store;
 
@@ -214,6 +218,25 @@ impl Render for ProfilePage {
                 }
                 None => body.push(Text::muted("Not available yet.").into_any_element()),
             }
+            let block = OrgAction::Block {
+                member: who,
+                blocked: !member.blocked,
+            };
+            body.push(match member.blocked {
+                true => action_button("unblock", "Unblock", id, block)
+                    .variant(Variant::Secondary)
+                    .into_any_element(),
+                false => explained_button(
+                    "block",
+                    "Block",
+                    format!("Block {}?", member.display_name),
+                    BLOCK,
+                    id,
+                    block,
+                )
+                .variant(Variant::Secondary)
+                .into_any_element(),
+            });
             if mine >= Role::Moderator && mine > member.role {
                 body.push(section_label("Moderation", window, cx).into_any_element());
                 if mine >= Role::Admin {

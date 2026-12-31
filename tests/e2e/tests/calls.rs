@@ -624,6 +624,45 @@ async fn a_direct_call_rings_and_ends_in_every_way_with_one_note() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn someone_blocked_cannot_ring() {
+    let host = Host::start().await;
+    let (ann, ben, direct) = pair(&host).await;
+    let ann_id = ben.person.member(ben.account, "ann").await;
+    let block = |blocked| {
+        ben.act(OrgAction::Block {
+            member: ann_id,
+            blocked,
+        });
+        ben.person.until("the block", move |s| {
+            let member = in_account(s, ben.account)?.members.get(&ann_id)?;
+            (member.blocked == blocked).then_some(())
+        })
+    };
+    block(true).await;
+    // Nothing is said to them either.
+    ben.call(direct);
+    ben.told("You blocked this person.").await;
+    assert_eq!(ben.engines.count(), 0, "no call was started");
+
+    ann.call(direct);
+    ann.phase("ringing out", |p| *p == CallPhase::RingingOut)
+        .await;
+    // The server sends in order: what ann says now reaches ben after the call did.
+    ann.person.say(ann.account, direct, "are you there");
+    ben.open(direct);
+    ben.person.reads(ben.account, direct, "are you there").await;
+    assert!(ben.person.client.state().call.is_none(), "it didn't ring");
+    ann.hang_up();
+    ann.over().await;
+
+    block(false).await;
+    ann.call(direct);
+    ben.ringing().await;
+    ann.hang_up();
+    ann.over().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn tracks_devices_reactions_and_pictures() {
     let host = Host::start().await;
     let (ann, ben, direct) = pair(&host).await;

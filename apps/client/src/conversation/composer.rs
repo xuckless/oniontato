@@ -2,7 +2,7 @@
 
 use oniontato_client_core::{
     action::OrgAction,
-    state::{Account, Connection, Conversation, Membership, Role},
+    state::{Account, Connection, Conversation, ConversationKind, Membership, Role},
 };
 use oniontato_policy::keys;
 use oniontato_ui_kit::{
@@ -15,12 +15,16 @@ use parallax::{
     widgets::{Space, Text, button::elastic::Variant, generic::Button},
 };
 
-use super::{Composing, ConversationPane, header::key_changed, name_of, send};
+use super::{Composing, ConversationPane, blocked_direct, header::key_changed, name_of, send};
 use crate::store;
 
 /// Why this person can't write here, if they can't.
-fn blocked(account: &Account, conversation: &Conversation) -> Option<&'static str> {
+pub(super) fn blocked(account: &Account, conversation: &Conversation) -> Option<&'static str> {
     let rules = [
+        (
+            blocked_direct(account, conversation),
+            "You blocked this person. Unblock them in their profile to write.",
+        ),
         (
             matches!(account.connection, Connection::Refused { .. }),
             "This org refused the connection, so nothing can be sent.",
@@ -164,11 +168,13 @@ impl ConversationPane {
             );
         }
         if let Some(why) = blocked(account, conversation) {
-            return frame.child(Text::muted(why));
+            return frame.child(note(why));
         }
+        let shows_typing = account.policy.flag(keys::MESSAGES_TYPING_INDICATORS);
         let typing: Vec<_> = conversation
             .typing
             .iter()
+            .filter(|_| shows_typing)
             .map(|user| name_of(account, *user))
             .collect();
         let typing = match typing.as_slice() {
@@ -216,8 +222,21 @@ impl ConversationPane {
                 .variant(Variant::Ghost)
                 .on_click(cx.listener(|this, _, _, cx| this.attach(cx)))
         });
+        let unreached = conversation.unreached.then(|| {
+            let other = conversation
+                .members
+                .iter()
+                .find(|member| **member != account.me)
+                .filter(|_| conversation.kind == ConversationKind::Direct)
+                .map(|member| name_of(account, *member));
+            note(match other {
+                Some(name) => format!("Messages wait until {name} has been online once."),
+                None => "Messages wait until another member has been online once.".to_owned(),
+            })
+        });
         frame
             .children(conversation.server_readable.then(|| note(READABLE_WARNING)))
+            .children(unreached)
             .children(typing.map(Text::caption))
             .children(mode)
             .child(

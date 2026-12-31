@@ -9,6 +9,8 @@ use parallax::gpui::{App, Context, Global, Subscription, Window};
 /// Where actions go.
 enum Core {
     Client(Client),
+    /// The app is quitting.
+    Stopped,
     /// Tests have no core: they set the state themselves and read back what was asked.
     #[cfg(test)]
     Recorded(std::cell::RefCell<Vec<Action>>),
@@ -60,7 +62,7 @@ pub fn show(state: AppState, cx: &mut App) {
 pub fn taken(cx: &App) -> Vec<Action> {
     match &cx.global::<Store>().core {
         Core::Recorded(sent) => sent.take(),
-        Core::Client(_) => Vec::new(),
+        Core::Client(_) | Core::Stopped => Vec::new(),
     }
 }
 
@@ -68,15 +70,26 @@ pub fn state(cx: &App) -> Arc<AppState> {
     cx.global::<Store>().state.clone()
 }
 
-/// For what isn't an action: the call engine hooks in here.
 /// Runs `on_change` after every change of state, for what belongs to the app and to no window.
-pub fn observe_app(cx: &mut App, on_change: impl Fn() + 'static) {
-    cx.observe_global::<Store>(move |_| on_change()).detach();
+pub fn observe_app(cx: &mut App, on_change: impl Fn(&mut App) + 'static) {
+    cx.observe_global::<Store>(on_change).detach();
 }
 
+/// Ends the engine, which signs out what must not outlive the app. Nothing is sent after this.
+pub fn stop(cx: &mut App) {
+    if cx.has_global::<Store>() {
+        drop(std::mem::replace(
+            &mut cx.global_mut::<Store>().core,
+            Core::Stopped,
+        ));
+    }
+}
+
+/// For what isn't an action: the call engine hooks in here.
 pub fn client_of(cx: &App) -> Option<&Client> {
     match &cx.global::<Store>().core {
         Core::Client(client) => Some(client),
+        Core::Stopped => None,
         #[cfg(test)]
         Core::Recorded(_) => None,
     }
@@ -85,6 +98,7 @@ pub fn client_of(cx: &App) -> Option<&Client> {
 pub fn send(action: Action, cx: &mut App) {
     match &cx.global::<Store>().core {
         Core::Client(client) => client.send(action),
+        Core::Stopped => {}
         #[cfg(test)]
         Core::Recorded(sent) => sent.borrow_mut().push(action),
     }

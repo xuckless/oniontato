@@ -458,6 +458,7 @@ fn linking_carries_the_account_and_the_known_keys() {
         user_id: vec![2; 16].into(),
         account_key: vec![5; 32].into(),
         verified: true,
+        blocked: false,
     }];
     let (device, offered) = offer(&old, &start.code, known.clone());
     assert_eq!(offered.link_id[..], start.link_id);

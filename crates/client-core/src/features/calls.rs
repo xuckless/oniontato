@@ -25,7 +25,7 @@ use super::{FeatureEvent, tell};
 use crate::{
     AccountId, Id, MediaEvents,
     action::OrgAction,
-    conversations::Chat,
+    conversations::{self, Chat},
     ctx::{Ctx, Error, now, random, reply},
     messages,
     state::{
@@ -829,7 +829,14 @@ async fn follow(
     match slot {
         // This device was in it when the app ended.
         None if listed => leave(ctx, id).await?,
-        None if call.ringing && !ours && !elsewhere && call.started_by[..] != me.0 => {
+        // Someone blocked here doesn't ring; nothing is sent, so they can't tell it from nobody answering.
+        None if call.ringing
+            && !ours
+            && !elsewhere
+            && call.started_by[..] != me.0
+            && !Id::from_slice(&call.started_by)
+                .map_or(Ok(false), |by| conversations::blocked(&ctx.db, by))? =>
+        {
             let live = Live {
                 id,
                 conversation,

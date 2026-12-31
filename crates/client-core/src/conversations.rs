@@ -72,6 +72,8 @@ pub(crate) struct StoredMember {
     pub verified: bool,
     /// Not in the org any more. Kept, or the server could bring them back with another key.
     pub removed: bool,
+    /// The person here blocked them. Only this device and those linked from it afterwards know.
+    pub blocked: bool,
 }
 
 impl StoredMember {
@@ -92,6 +94,7 @@ impl StoredMember {
             suspended: wire.suspended,
             custom_role: Id::from_slice(&wire.custom_role_id),
             leaves_at: (wire.leaves_at > 0).then_some(wire.leaves_at),
+            blocked: self.blocked,
             ..Member::default()
         })
     }
@@ -113,15 +116,16 @@ pub(crate) fn stored_member(db: &Db, user: &[u8]) -> Result<Option<StoredMember>
 /// Stores a member as the server now describes them, held to the key they were first seen with.
 pub(crate) fn keep_member(db: &Db, member: &protocol::Member) -> Result<Option<Member>, Error> {
     let old = stored_member(db, &member.user_id)?;
-    let (key, verified) = old.map_or_else(
-        || (member.account_key.to_vec(), false),
-        |old| (old.key, old.verified),
+    let (key, verified, blocked) = old.map_or_else(
+        || (member.account_key.to_vec(), false, false),
+        |old| (old.key, old.verified, old.blocked),
     );
     let stored = StoredMember {
         wire: member.encode_to_vec(),
         key,
         verified,
         removed: false,
+        blocked,
     };
     stored.save(db, &member.user_id)?;
     Ok(stored.view())
@@ -138,6 +142,7 @@ pub(crate) fn known_keys(db: &Db) -> Result<Vec<protocol::KnownKey>, Error> {
                 user_id: row.key.into(),
                 account_key: stored.key.into(),
                 verified: stored.verified,
+                blocked: stored.blocked,
             })
         })
         .collect()
@@ -156,15 +161,60 @@ pub(crate) fn keep_known(db: &Db, known: Vec<protocol::KnownKey>) -> Result<(), 
             key: one.account_key.to_vec(),
             verified: one.verified,
             removed: true,
+            blocked: one.blocked,
         };
         stored.save(db, &one.user_id)?;
     }
     Ok(())
 }
 
-/// With `security.key_change` on "block", nothing more is said where someone's key is in doubt.
+pub(crate) fn blocked(db: &Db, user: Id) -> Result<bool, Error> {
+    Ok(stored_member(db, &user.0)?.is_some_and(|stored| stored.blocked))
+}
+
+/// The other person of a direct conversation with someone blocked here.
+pub(crate) fn blocked_direct(ctx: &Ctx, chat: &Chat) -> Result<bool, Error> {
+    let wire = chat.wire();
+    if wire.kind() != protocol::ConversationKind::Direct {
+        return Ok(false);
+    }
+    for member in wire.member_ids.iter().filter_map(|m| Id::from_slice(m)) {
+        if blocked(&ctx.db, member)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Takes what waits unread from someone just blocked out of their direct conversation's count.
+pub(crate) fn quieten(ctx: &Ctx, member: Id) -> Result<(), Error> {
+    for row in ctx.db.scan(Table::Conversations)? {
+        let mut chat: Chat = json(&row.value)?;
+        if let Some(id) = Id::from_slice(&row.key)
+            && chat.wire().member_ids.iter().any(|m| m[..] == member.0)
+            && blocked_direct(ctx, &chat)?
+        {
+            (chat.unread, chat.mentions) = (0, 0);
+            chat.save(ctx, id)?;
+        }
+    }
+    Ok(())
+}
+
+/// Nothing is said to someone blocked here; and with `security.key_change` on "block", nothing more where someone's
+/// key is in doubt.
 pub(crate) fn may_speak(ctx: &Ctx, conversation: Id) -> Result<(), Error> {
     let Some(me) = ctx.me() else { return Ok(()) };
+    match Chat::load(&ctx.db, conversation) {
+        Ok(chat) if blocked_direct(ctx, &chat)? => {
+            return Err(Error::Invalid(
+                "You blocked this person. Unblock them to write or call.",
+            ));
+        }
+        // Nothing known of it yet, so nobody in it can have been blocked.
+        Ok(_) | Err(Error::Invalid(_)) => {}
+        Err(error) => return Err(error),
+    }
     let doubted = || {
         let members = me.conversations.iter().find(|c| c.id == conversation);
         members.is_some_and(|c| {
@@ -295,6 +345,9 @@ pub(crate) struct Chat {
     pub draft: String,
     /// An encrypted one with other members, none of whom has a device in the group yet: what is said waits.
     pub unreached: bool,
+    /// The newest number there was when this device first heard of an encrypted conversation; 0 once something from
+    /// before then turns out to be readable after all, or when there was nothing.
+    pub before: u64,
 }
 
 impl Chat {
@@ -366,6 +419,7 @@ impl Chat {
             pinned: wire.pinned_seqs,
             draft: self.draft.clone(),
             unreached: self.unreached,
+            missed_history: self.before > 0 && wire.joined,
             ..Conversation::default()
         }
     }
@@ -409,11 +463,20 @@ pub(crate) async fn upsert(ctx: &Ctx, wire: protocol::Conversation) -> Result<Id
             "The server tried to change what a conversation is. Nothing was sent.",
         ));
     }
+    let came = match &old {
+        Some(old) => newcomers(ctx, &old.wire(), &wire),
+        None => Vec::new(),
+    };
+    let first = old.is_none();
     let mut chat = old.unwrap_or_default();
+    if first && wire.protection() == protocol::Protection::E2ee {
+        chat.before = wire.last_seq;
+    }
     let repinned = chat.wire().pinned_seqs != wire.pinned_seqs;
     chat.wire = wire.encode_to_vec();
     messages::settle_reads(ctx, id, &mut chat)?;
     chat.save(ctx, id)?;
+    note_joined(ctx, id, came).await?;
     if !wire.joined {
         ctx.crypto(|core| core.forget_group(id.0))?;
     } else if !chat.server_readable() {
@@ -424,6 +487,41 @@ pub(crate) async fn upsert(ctx: &Ctx, wire: protocol::Conversation) -> Result<Id
         messages::aside(ctx, id, AsideKind::Pins).await?;
     }
     Ok(id)
+}
+
+/// Who a group or a channel now has that it didn't, while this person was in it to see them come.
+fn newcomers(ctx: &Ctx, old: &protocol::Conversation, new: &protocol::Conversation) -> Vec<Bytes> {
+    if !old.joined || !new.joined || new.kind() == protocol::ConversationKind::Direct {
+        return Vec::new();
+    }
+    let me = ctx.me().map(|me| me.me);
+    new.member_ids
+        .iter()
+        .filter(|m| !old.member_ids.contains(m) && Id::from_slice(m) != me)
+        .cloned()
+        .collect()
+}
+
+/// Says in the conversation who came, by the server's word.
+async fn note_joined(ctx: &Ctx, id: Id, came: Vec<Bytes>) -> Result<(), Error> {
+    let mut unknown = Vec::new();
+    for user in &came {
+        if stored_member(&ctx.db, user)?.is_none() {
+            unknown.push(user.clone());
+        }
+    }
+    if !unknown.is_empty() {
+        fetch_these(ctx, &unknown).await?;
+    }
+    for user in came.iter().filter_map(|user| Id::from_slice(user)) {
+        let name = stored_member(&ctx.db, &user.0)?
+            .and_then(|stored| stored.view())
+            .map(|member| member.display_name);
+        if let Some(name) = name {
+            messages::note(ctx, id, user, format!("{name} joined"))?;
+        }
+    }
+    Ok(())
 }
 
 /// This device's moment within a span that grows with the conversation.

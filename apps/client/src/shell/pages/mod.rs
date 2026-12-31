@@ -7,6 +7,7 @@ mod linking;
 mod org_settings;
 mod people;
 mod profile;
+mod reports;
 
 use std::sync::Arc;
 
@@ -32,6 +33,7 @@ pub use linking::{LinkingPage, progress as link_progress};
 pub use org_settings::OrgSettingsPage;
 pub use people::PeoplePage;
 pub use profile::ProfilePage;
+pub use reports::ReportsPage;
 
 /// Lowest first, so a role's place here is `role as usize`.
 const ROLES: [(Role, &str); 5] = [

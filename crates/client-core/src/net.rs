@@ -476,11 +476,14 @@ impl Farewell {
             let facts = &self.facts;
             let told = async {
                 let mut greeted = greet(&facts.addresses, &facts.org, &facts.server_key).await?;
-                if sign_in(facts, &core, &mut greeted).await?.is_none() {
-                    return Ok(None);
-                }
-                let sign_out = client_frame::Body::SignOut(protocol::SignOut {});
-                greeted.socket.call(sign_out).await.map(Some)
+                // Still waiting for an admin: the request is what there is to take back.
+                let goodbye = match sign_in(facts, &core, &mut greeted).await? {
+                    Some(_) => client_frame::Body::SignOut(protocol::SignOut {}),
+                    None => {
+                        client_frame::Body::WithdrawJoinRequest(protocol::WithdrawJoinRequest {})
+                    }
+                };
+                greeted.socket.call(goodbye).await
             };
             match told.await {
                 Err(error) if error.code().is_none_or(|code| !GONE.contains(&code)) => {

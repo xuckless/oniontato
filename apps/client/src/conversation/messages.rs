@@ -6,8 +6,8 @@ use oniontato_client_core::{
     AccountId, Id,
     action::OrgAction,
     state::{
-        Account, Body, CallOutcome, Connection, Conversation, Delivery, File, Membership, Message,
-        Older, Role, Transfer,
+        Account, AsideKind, Body, CallOutcome, Connection, Conversation, Delivery, File,
+        Membership, Message, Older, Role, Transfer,
     },
 };
 use oniontato_policy::keys;
@@ -26,10 +26,12 @@ use parallax::{
 };
 use parallax_rich_text::text::TextView;
 
-use super::{Composing, ConversationPane, name_of, send, timeline::HEAD};
+use super::{Composing, ConversationPane, Rights, dialogs, name_of, send, timeline::HEAD};
 use crate::store;
 
 pub const REACTIONS: [&str; 6] = ["👍", "❤️", "😂", "🎉", "😮", "😢"];
+/// Said where an encrypted conversation went on before this device could read it.
+const MISSED: &str = "Messages from before you joined can't be read on this device.";
 /// Messages of one person this close together share a name line.
 const SAME_RUN_MS: i64 = 5 * 60_000;
 
@@ -61,8 +63,13 @@ pub(super) fn may_edit(account: &Account, message: &Message, now: i64) -> bool {
         )
 }
 
+/// Whose messages are hidden until asked for.
+pub(super) fn hidden(account: &Account, sender: Id) -> bool {
+    account.members.get(&sender).is_some_and(|m| m.blocked)
+}
+
 /// A body as one line, for quotes.
-fn line(body: &Body) -> String {
+pub(super) fn line(body: &Body) -> String {
     match body {
         Body::Text { text, files } if text.is_empty() => files
             .iter()
@@ -177,8 +184,10 @@ fn menu(
         MenuItem::new(label).on_select(move |_, cx| send(id, action.clone(), cx))
     };
     let mut items = Vec::new();
-    // Only what the server has numbered can be answered.
-    if alive && message.seq != 0 {
+    let policy = &account.policy;
+    // Only what the server has numbered can be answered, pinned, sent on or reported.
+    let numbered = alive && message.seq != 0;
+    if numbered && policy.flag(keys::MESSAGES_REPLIES) {
         let (pane, seq, to) = (pane.clone(), message.seq, name_of(account, message.sender));
         items.push(MenuItem::new("Reply").on_select(move |window, cx| {
             let next = Composing::Reply {
@@ -189,7 +198,17 @@ fn menu(
                 .ok();
         }));
     }
-    if alive {
+    if numbered && policy.flag(keys::MESSAGES_THREADS) {
+        let root = message.thread.unwrap_or(message.seq);
+        items.push(does(
+            "Reply in thread",
+            OrgAction::OpenAside {
+                conversation: c,
+                kind: AsideKind::Thread(root),
+            },
+        ));
+    }
+    if alive && policy.flag(keys::MESSAGES_REACTIONS) {
         items.push(MenuItem::submenu(
             "React",
             REACTIONS.map(|emoji| {
@@ -204,13 +223,42 @@ fn menu(
             }),
         ));
     }
-    if let Body::Text { text, .. } = &message.body {
+    if let Body::Text { text, .. } = &message.body
+        && policy.flag(keys::MESSAGES_COPYING)
+    {
         let text = text.clone();
         items.push(MenuItem::new("Copy text").on_select(move |_, cx| {
             cx.write_clipboard(
                 parallax::gpui::ClipboardKind::Standard,
                 ClipboardItem::new_string(text.clone()),
             );
+        }));
+    }
+    if numbered
+        && Rights::of(conversation).pin
+        && policy.number(keys::MESSAGES_PINS_PER_CHANNEL) > 0
+    {
+        let pinned = conversation.pinned.contains(&message.seq);
+        items.push(does(
+            if pinned { "Unpin" } else { "Pin" },
+            OrgAction::Pin {
+                conversation: c,
+                message: key,
+                pinned: !pinned,
+            },
+        ));
+    }
+    if numbered
+        && matches!(message.body, Body::Text { .. })
+        && policy.flag(keys::MESSAGES_FORWARDING)
+    {
+        items.push(MenuItem::new("Forward").on_select(move |window, cx| {
+            dialogs::forward(id, c, key, window, cx);
+        }));
+    }
+    if numbered && message.sender != account.me {
+        items.push(MenuItem::new("Report").on_select(move |window, cx| {
+            dialogs::report(id, c, key, window, cx);
         }));
     }
     if may_edit(account, message, now) {
@@ -257,7 +305,7 @@ fn menu(
 }
 
 impl ConversationPane {
-    fn message(
+    pub(super) fn message(
         &self,
         account: &Account,
         conversation: &Conversation,
@@ -290,12 +338,39 @@ impl ConversationPane {
                 )
                 .into_any_element();
         }
+        if hidden(account, message.sender) && !self.revealed.contains(&key) {
+            let show = Button::new(SharedString::from(format!("reveal-{:?}", key.0)), "Show")
+                .variant(Variant::Ghost)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.revealed.insert(key);
+                    // The row is another height now.
+                    this.feed
+                        .list
+                        .remeasure_items(0..this.feed.list.item_count());
+                    cx.notify();
+                }));
+            return div()
+                .children(separator)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(Space::Tight.px(window, cx))
+                        .child(note("Message from someone you blocked."))
+                        .child(show),
+                )
+                .into_any_element();
+        }
         let sender = account.members.get(&message.sender);
         let name = name_of(account, message.sender);
         let quote = message.reply_to.map(|seq| {
             let quoted = all.iter().find(|m| m.seq == seq).map_or_else(
                 || "a message that isn't loaded".to_owned(),
-                |m| format!("{}: {}", name_of(account, m.sender), line(&m.body)),
+                |m| match hidden(account, m.sender) {
+                    true => "a message from someone you blocked".to_owned(),
+                    false => format!("{}: {}", name_of(account, m.sender), line(&m.body)),
+                },
             );
             div()
                 .truncate()
@@ -308,7 +383,7 @@ impl ConversationPane {
                 .gap(Space::Tight.px(window, cx))
                 .children((!text.is_empty()).then(|| {
                     TextView::markdown(SharedString::from(format!("md-{:?}", key.0)), text.clone())
-                        .selectable(true)
+                        .selectable(account.policy.flag(keys::MESSAGES_COPYING))
                         // A message must not make this device fetch anything: that would tell a stranger who read it.
                         .image_source(|_| ImageSource::Custom(Arc::new(|_, _| None)))
                 }))
@@ -335,15 +410,25 @@ impl ConversationPane {
                     } else {
                         Variant::Ghost
                     };
+                    let reacts = account.policy.flag(keys::MESSAGES_REACTIONS);
                     Button::new(
                         SharedString::from(format!("r-{:?}-{emoji}", key.0)),
                         format!("{emoji} {}", who.len()),
                     )
                     .variant(variant)
+                    // Taking one's own back is always fine.
+                    .disabled(!reacts && !who.contains(&account.me))
                     .on_click(move |_, _, cx| send(id, action.clone(), cx))
                 }))
         });
         let mut marks: Vec<&str> = Vec::new();
+        marks.extend(message.forwarded.then_some("Forwarded"));
+        marks.extend(
+            conversation
+                .pinned
+                .contains(&message.seq)
+                .then_some("Pinned"),
+        );
         marks.extend(message.edited.then_some("Edited"));
         marks.extend(message.disappears_at.is_some().then_some("Disappears"));
         let failed = match &message.delivery {
@@ -400,6 +485,33 @@ impl ConversationPane {
                     ),
             ),
         };
+        let replies = all
+            .iter()
+            .filter(|m| message.seq != 0 && m.thread == Some(message.seq))
+            .count();
+        let thread = match (message.thread, replies) {
+            (Some(root), _) => Some((root, "In a thread".to_owned())),
+            (None, 0) => None,
+            (None, 1) => Some((message.seq, "1 reply in thread".to_owned())),
+            (None, count) => Some((message.seq, format!("{count} replies in thread"))),
+        };
+        let thread = thread.map(|(root, words)| {
+            if !account.policy.flag(keys::MESSAGES_THREADS) {
+                return Text::caption(words).into_any_element();
+            }
+            let open = OrgAction::OpenAside {
+                conversation: c,
+                kind: AsideKind::Thread(root),
+            };
+            div()
+                .flex()
+                .child(
+                    Button::new(SharedString::from(format!("thread-{:?}", key.0)), words)
+                        .variant(Variant::Ghost)
+                        .on_click(move |_, _, cx| send(id, open.clone(), cx)),
+                )
+                .into_any_element()
+        });
         let heading = (!continues).then(|| {
             div()
                 .flex()
@@ -438,6 +550,7 @@ impl ConversationPane {
                     .children(quote)
                     .child(body)
                     .children(reactions)
+                    .children(thread)
                     .children((!marks.is_empty()).then(|| Text::caption(marks.join(" · "))))
                     .children(failed),
             );
@@ -475,10 +588,13 @@ impl ConversationPane {
                             .into_any_element(),
                     ),
                 };
+                let missed = (timeline.older == Older::None && conversation.missed_history)
+                    .then(|| note(MISSED));
                 div()
                     .flex()
                     .justify_center()
                     .children(older)
+                    .children(missed)
                     .into_any_element()
             }
             Some(at) if at < timeline.messages.len() => {
@@ -520,7 +636,10 @@ impl ConversationPane {
             };
         };
         if timeline.messages.is_empty() && timeline.older == Older::None {
-            return empty("No messages yet", "Say something.");
+            return match conversation.missed_history {
+                true => empty(MISSED, "What is said from now on shows here."),
+                false => empty("No messages yet", "Say something."),
+            };
         }
         let below = (!self.feed.list.is_following_tail()).then(|| {
             let words = match self.feed.unseen {

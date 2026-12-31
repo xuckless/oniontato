@@ -169,7 +169,7 @@ message LinkBundle {
   bytes org_id = 4;
   repeated KnownKey known = 5;  // so the server can't introduce the new device to other keys
 }
-message KnownKey { bytes user_id = 1; bytes account_key = 2; bool verified = 3; }
+message KnownKey { bytes user_id = 1; bytes account_key = 2; bool verified = 3; bool blocked = 4; }
 message LinkOffer { bytes link_id = 1; DeviceCert device = 2; SealedBox bundle = 3; }  // reply: Device
 message LinkOffered { bytes link_id = 1; SealedBox bundle = 2; }                      // push to the new device
 

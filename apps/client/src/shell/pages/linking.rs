@@ -44,7 +44,7 @@ fn cancel(label: &'static str) -> Button {
 }
 
 /// The code as a QR picture, black on white in every theme or cameras won't read it. `None` if it is too long for one.
-fn picture(code: &str) -> Option<AnyElement> {
+pub(super) fn picture(code: &str) -> Option<AnyElement> {
     let qr = QrCode::new(code.as_bytes()).ok()?;
     let (width, colors) = (qr.width(), qr.to_colors());
     let paint = move |bounds: Bounds<Pixels>, (), window: &mut Window, _: &mut App| {
@@ -80,8 +80,7 @@ pub fn progress(link: &Link) -> Option<(&'static str, Vec<AnyElement>)> {
         Link::Showing { code, expires_at } => {
             let copy = code.clone();
             let mut body = vec![
-                note("On a signed-in device, open Devices and scan or paste this code.")
-                    .into_any_element(),
+                note("On a signed-in device, open Devices and paste this code.").into_any_element(),
             ];
             body.extend(picture(code));
             body.extend([

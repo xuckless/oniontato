@@ -51,6 +51,8 @@ pub(crate) struct Stored {
     reactions: Vec<(String, Vec<[u8; 16]>)>,
     status: Status,
     disappears_at: Option<i64>,
+    /// Something this device noted itself, such as who joined; it is no message and has no number.
+    note: Option<String>,
 }
 
 /// What waits in the outbox.
@@ -67,6 +69,10 @@ impl Stored {
         self.seq
     }
 
+    pub(crate) fn sender(&self) -> Id {
+        Id(self.sender)
+    }
+
     fn new(sender: Id, seq: u64, sent_at: i64, content: Vec<u8>) -> Self {
         Self {
             seq,
@@ -78,6 +84,7 @@ impl Stored {
             reactions: Vec::new(),
             status: Status::Sent,
             disappears_at: None,
+            note: None,
         }
     }
 
@@ -90,6 +97,7 @@ impl Stored {
         let (mut reply_to, mut thread) = (None, None);
         let (mut mentions_me, mut forwarded) = (false, false);
         let body = match content.body {
+            _ if let Some(note) = &self.note => Body::Note(note.clone()),
             _ if self.deleted => Body::Deleted,
             Some(content::Body::Text(text)) => {
                 (reply_to, thread, forwarded) =
@@ -147,7 +155,8 @@ impl Stored {
         let row = place(conversation, key);
         let bytes = serde_json::to_vec(self).map_err(|e| Error::Storage(e.to_string()))?;
         // Pages are read by this; what the server hasn't accepted is after all it has.
-        let order = self.sent_at + if self.seq == 0 { UNSENT } else { 0 };
+        let unsent = self.seq == 0 && self.note.is_none();
+        let order = self.sent_at + if unsent { UNSENT } else { 0 };
         ctx.db.write(Table::Messages, &row, order, &bytes)?;
         if self.seq > 0 {
             ctx.db
@@ -321,6 +330,13 @@ fn decoded(rows: Vec<Row>) -> impl Iterator<Item = (Id, Stored)> {
             serde_json::from_slice(&row.value).ok()?,
         ))
     })
+}
+
+/// Writes down something this device noticed about a conversation, where it stands in time.
+pub(crate) fn note(ctx: &Ctx, conversation: Id, about: Id, words: String) -> Result<(), Error> {
+    let mut stored = Stored::new(about, 0, ctx.server_now(), Vec::new());
+    stored.note = Some(words);
+    stored.put(ctx, conversation, Id(random()?))
 }
 
 /// Removes the keys and the downloaded copies of a message's files.
@@ -528,14 +544,21 @@ fn absorb(
         message.disappears_at = Some(now() + content.disappear_after_ms);
     }
     message.put(ctx, conversation, key)?;
-    if chat
-        .last
-        .as_ref()
-        .is_none_or(|last| last.2 <= message.sent_at)
+    // Something from before this device first heard of the conversation reached it after all.
+    if (1..=chat.before).contains(&message.seq) {
+        chat.before = 0;
+    }
+    // What someone blocked here says is kept, and shows only on request: it moves and counts nothing.
+    let blocked = conversations::blocked(&ctx.db, sender)?;
+    if !blocked
+        && chat
+            .last
+            .as_ref()
+            .is_none_or(|last| last.2 <= message.sent_at)
     {
         chat.last = Some((sender.0, shown, message.sent_at));
     }
-    if source == Source::Live && sender != me {
+    if source == Source::Live && sender != me && !blocked {
         if let Some(content::Body::Text(text)) = &content.body {
             files::auto_download(ctx, conversation, key, &text.attachments);
         }
@@ -1022,6 +1045,11 @@ pub(crate) fn open(ctx: &Ctx, conversation: Id) -> Result<(), Error> {
 /// Where a page ends: the time and number of its oldest message.
 type Cursor = (i64, u64);
 
+fn cursor(messages: &[Message]) -> Option<Cursor> {
+    let said = messages.iter().find(|m| !matches!(m.body, Body::Note(_)));
+    said.map(|m| (m.sent_at, m.seq))
+}
+
 /// Shows the page before `oldest`. Returns the new oldest and whether there is more.
 async fn older(
     ctx: &Ctx,
@@ -1053,7 +1081,7 @@ async fn older(
             Err(error) => failed = Some(error),
         }
     }
-    let cursor = messages.first().map(|m| (m.sent_at, m.seq)).or(oldest);
+    let cursor = cursor(&messages).or(oldest);
     ctx.emit.change(
         ctx.account,
         Change::Older {
@@ -1148,10 +1176,7 @@ pub(crate) async fn fetch_missed(ctx: &Ctx, conversation: Id, last: u64) -> Resu
 /// Loads older pages until the message is shown, or there are no more.
 async fn show(ctx: &Ctx, conversation: Id, seq: u64) -> Result<(), Error> {
     open(ctx, conversation)?;
-    let mut oldest = page(ctx, conversation, i64::MAX)?
-        .0
-        .first()
-        .map(|m| (m.sent_at, m.seq));
+    let mut oldest = cursor(&page(ctx, conversation, i64::MAX)?.0);
     // Numbers grow with time; 0 is one that isn't sent yet.
     while oldest.is_none_or(|(_, reached)| reached == 0 || reached > seq) {
         let (next, more) = older(ctx, conversation, oldest).await?;
@@ -1399,6 +1424,7 @@ fn keep(ctx: &Ctx, key: Id, action: OrgAction) -> Result<bool, Error> {
         OrgAction::SetDraft { conversation, text } => {
             let mut chat = Chat::load(&ctx.db, conversation)?;
             let typing = !text.is_empty()
+                && !conversations::blocked_direct(ctx, &chat)?
                 && now() - chat.typed_at >= TYPING_EVERY_MS
                 && policy(ctx).flag(keys::MESSAGES_TYPING_INDICATORS);
             if typing {
@@ -1515,8 +1541,8 @@ pub(crate) async fn handle(ctx: &Ctx, action: OrgAction) -> Result<(), Error> {
             let timeline = account
                 .as_ref()
                 .and_then(|a| a.timelines.get(&conversation));
-            let oldest = timeline.and_then(|t| t.messages.first());
-            older(ctx, conversation, oldest.map(|m| (m.sent_at, m.seq))).await?;
+            let oldest = timeline.and_then(|t| cursor(&t.messages));
+            older(ctx, conversation, oldest).await?;
         }
         OrgAction::MarkRead(conversation) => mark_read(ctx, conversation).await?,
         _ => {}

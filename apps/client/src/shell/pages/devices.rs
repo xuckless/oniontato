@@ -1,13 +1,14 @@
 //! The devices signed in to this account, and adding one.
 
 use oniontato_client_core::{AccountId, action::OrgAction};
-use oniontato_ui_kit::{empty_state, note, text::date};
+use oniontato_ui_kit::{empty_state, note, section_label, text::date};
 use parallax::{
+    gpui::ClipboardItem,
     prelude::*,
-    widgets::{Space, Text},
+    widgets::{Space, Text, generic::Button},
 };
 
-use super::{LinkingPage, account, confirmed_button, follow, page};
+use super::{LinkingPage, account, confirmed_button, follow, linking::picture, page};
 
 pub struct DevicesPage {
     account: AccountId,
@@ -74,6 +75,29 @@ impl Render for DevicesPage {
             body.push(Text::muted("The list isn't loaded yet.").into_any_element());
         }
         body.push(self.linking.clone().into_any_element());
+        if !account.own_link.is_empty() {
+            let copy = account.own_link.clone();
+            body.push(
+                section_label("This org's link, for your own devices", window, cx)
+                    .into_any_element(),
+            );
+            body.push(
+                note("On the new device, paste it and choose “Link to my account”. It holds no invite.")
+                    .into_any_element(),
+            );
+            body.extend(picture(&account.own_link));
+            body.extend([
+                Text::mono(account.own_link.clone()).into_any_element(),
+                Button::new("copy-own-link", "Copy link")
+                    .on_click(move |_, _, cx| {
+                        cx.write_clipboard(
+                            parallax::gpui::ClipboardKind::Standard,
+                            ClipboardItem::new_string(copy.clone()),
+                        )
+                    })
+                    .into_any_element(),
+            ]);
+        }
         page("Devices", body, window, cx)
     }
 }

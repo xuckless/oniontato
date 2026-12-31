@@ -5,7 +5,10 @@ use oniontato_client_core::{
     state::{Account, Connection, Conversation, ConversationKind, OrgPage, Trust},
 };
 use oniontato_policy::keys;
-use oniontato_ui_kit::{page_header, text::encryption_words};
+use oniontato_ui_kit::{
+    page_header,
+    text::{encryption_words, meaning},
+};
 use parallax::{
     prelude::*,
     widgets::{Space, Text, button::elastic::Variant, generic::Button},
@@ -115,14 +118,10 @@ impl ConversationPane {
             .iter()
             .find(|m| **m != account.me && !group)
             .copied();
-        let meaning = match conversation.server_readable {
-            true => "the server and its admins can read these messages",
-            false => "only the people here can read these messages",
-        };
-        let mut facts = vec![format!(
-            "{}: {meaning}.",
-            encryption_words(conversation.server_readable)
-        )];
+        let mut facts = vec![
+            encryption_words(conversation.server_readable).to_owned(),
+            meaning(conversation.server_readable).to_owned(),
+        ];
         facts.extend(conversation.private.then(|| "Private.".to_owned()));
         facts.extend(
             conversation
@@ -140,7 +139,7 @@ impl ConversationPane {
                     .children(calls)
                     .child(button("mute", mute, OrgAction::Mute { conversation: c, muted: !conversation.muted }))
                     .children(other.map(|other| button("profile", "Profile", OrgAction::Open(OrgPage::Profile(other)))))
-                    .child(Button::new("members", "Members").variant(Variant::Ghost).on_click(cx.listener(|this, _, _, cx| {
+                    .child(Button::new("members", "Details").variant(Variant::Ghost).on_click(cx.listener(|this, _, _, cx| {
                         this.members_open = !this.members_open;
                         cx.notify();
                     })))

@@ -1,7 +1,7 @@
 //! Invites: make one, see the link once, revoke the old ones.
 
 use oniontato_client_core::{AccountId, Action, action::OrgAction};
-use oniontato_ui_kit::{empty_state, section_label, text::date};
+use oniontato_ui_kit::{choice, empty_state, section_label, text::date};
 use parallax::{
     gpui::ClipboardItem,
     prelude::*,
@@ -74,31 +74,37 @@ impl Render for InvitesPage {
             .into_iter()
             .chain(ROLES[..my_role(&account) as usize].iter().map(|r| r.1));
         let mut body = vec![
-            Select::new(
-                "lifetime",
-                Some(self.lifetime),
-                LIFETIMES.iter().map(|row| row.0),
+            choice(
+                Select::new(
+                    "lifetime",
+                    Some(self.lifetime),
+                    LIFETIMES.iter().map(|row| row.0),
+                )
+                .label("Expires after")
+                .on_change(cx.listener(|this, chosen: &Option<usize>, _, cx| {
+                    this.lifetime = chosen.unwrap_or(0);
+                    cx.notify();
+                })),
             )
-            .label("Expires after")
-            .on_change(cx.listener(|this, chosen: &Option<usize>, _, cx| {
-                this.lifetime = chosen.unwrap_or(0);
-                cx.notify();
-            }))
             .into_any_element(),
-            Select::new("uses", Some(self.uses), USES.iter().map(|row| row.0))
-                .label("Can be used")
-                .on_change(cx.listener(|this, chosen: &Option<usize>, _, cx| {
-                    this.uses = chosen.unwrap_or(0);
-                    cx.notify();
-                }))
-                .into_any_element(),
-            Select::new("invite-role", Some(self.role), roles)
-                .label("Joins as")
-                .on_change(cx.listener(|this, chosen: &Option<usize>, _, cx| {
-                    this.role = chosen.unwrap_or(0);
-                    cx.notify();
-                }))
-                .into_any_element(),
+            choice(
+                Select::new("uses", Some(self.uses), USES.iter().map(|row| row.0))
+                    .label("Can be used")
+                    .on_change(cx.listener(|this, chosen: &Option<usize>, _, cx| {
+                        this.uses = chosen.unwrap_or(0);
+                        cx.notify();
+                    })),
+            )
+            .into_any_element(),
+            choice(
+                Select::new("invite-role", Some(self.role), roles)
+                    .label("Joins as")
+                    .on_change(cx.listener(|this, chosen: &Option<usize>, _, cx| {
+                        this.role = chosen.unwrap_or(0);
+                        cx.notify();
+                    })),
+            )
+            .into_any_element(),
             action_button("create-invite", "Create invite", id, create).into_any_element(),
         ];
         if let Some(link) = &account.new_invite_link {

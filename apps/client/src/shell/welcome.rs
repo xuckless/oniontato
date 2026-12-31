@@ -1,12 +1,13 @@
-//! Joining an org by invite, and linking this device to an account or approving another.
+//! Joining an org by invite, and linking this device to an account.
 
+use super::pages::{device_name_field, link_progress};
+use crate::store;
 use oniontato_client_core::{
     Action,
-    state::{AppState, Join, Link},
+    state::{AppState, Join},
 };
-use oniontato_ui_kit::text::clock;
+use oniontato_ui_kit::note;
 use parallax::{
-    gpui::{ClipboardItem, black, white},
     prelude::*,
     widgets::{
         Heading, Space, Spinner, Text,
@@ -14,9 +15,6 @@ use parallax::{
         generic::{Button, TextField},
     },
 };
-use qrcode::{Color, QrCode};
-
-use crate::store;
 
 /// What has been typed; everything else is in the store.
 #[derive(Default)]
@@ -24,6 +22,7 @@ pub struct Welcome {
     link: SharedString,
     username: SharedString,
     display_name: SharedString,
+    device_name: Option<SharedString>,
 }
 
 fn button(label: &'static str, variant: Variant, action: Action) -> Button {
@@ -48,81 +47,33 @@ impl Welcome {
             }))
     }
 
+    /// What other devices will call this one, asked before there is an account to name.
+    fn device_name(&self, cx: &mut Context<Self>) -> AnyElement {
+        device_name_field(
+            &self.device_name,
+            |this: &mut Self, v| this.device_name = Some(v),
+            cx,
+        )
+    }
+
     /// The linking in progress, else the joining.
     fn step(&self, state: &AppState, cx: &mut Context<Self>) -> (&'static str, Vec<AnyElement>) {
-        let cancel_link =
-            || button("Cancel", Variant::Ghost, Action::CancelLink).into_any_element();
+        if let Some(linking) = link_progress(&state.link) {
+            return linking;
+        }
         let cancel_join =
             || button("Cancel", Variant::Ghost, Action::CancelJoin).into_any_element();
         let waiting = || Spinner::new("waiting").into_any_element();
-        match (&state.link, &state.join) {
-            (Link::Showing { code, expires_at }, _) => {
-                let text = code.clone();
-                // Black on white whatever the theme: scanners expect it.
-                let picture = match QrCode::new(code) {
-                    Ok(picture) => div()
-                        .flex()
-                        .flex_col()
-                        .flex_none()
-                        .p(rems(1.))
-                        .bg(white())
-                        .children(picture.to_colors().chunks(picture.width()).map(|line| {
-                            div().flex().children(line.iter().map(|cell| {
-                                div()
-                                    .size(rems(0.25))
-                                    .when(*cell == Color::Dark, |d| d.bg(black()))
-                            }))
-                        }))
-                        .into_any_element(),
-                    Err(_) => Text::muted("This code is too long for a picture; copy it instead.")
-                        .into_any_element(),
-                };
-                (
-                    "Link this device",
-                    vec![
-                        Text::muted("On a device that is signed in, open Devices and scan or paste this code.").into_any_element(),
-                        picture,
-                        Text::mono(code.clone()).into_any_element(),
-                        Text::caption(format!("Valid until {} UTC", clock(*expires_at))).into_any_element(),
-                        Button::new("copy", "Copy code")
-                            .on_click(move |_, _, cx| cx.write_clipboard(parallax::gpui::ClipboardKind::Standard, ClipboardItem::new_string(text.clone())))
-                            .into_any_element(),
-                        cancel_link(),
-                    ],
-                )
-            }
-            (Link::Confirm { device_name, .. }, _) => (
-                "Approve this device?",
-                vec![
-                    Text::body(format!(
-                        "{device_name} will be able to read new messages as you."
-                    ))
-                    .into_any_element(),
-                    button("Approve", Variant::Primary, Action::ApproveLink).into_any_element(),
-                    cancel_link(),
-                ],
-            ),
-            (Link::Working, _) => ("Linking…", vec![waiting(), cancel_link()]),
-            (Link::Done, _) => (
-                "Device linked",
-                vec![button("Done", Variant::Primary, Action::CancelLink).into_any_element()],
-            ),
-            (Link::Failed { message }, _) => (
-                "Linking failed",
-                vec![
-                    Text::body(message.clone()).into_any_element(),
-                    button("Back", Variant::Primary, Action::CancelLink).into_any_element(),
-                ],
-            ),
-            (Link::Idle, Join::Idle) => {
+        match &state.join {
+            Join::Idle => {
                 let link = self.link.trim().to_owned();
                 (
                     "Join an org",
                     vec![
-                        Text::muted("Paste an invite link from someone in the org.")
-                            .into_any_element(),
+                        note("Paste an invite link from someone in the org.").into_any_element(),
                         self.field("Invite link", &self.link, |this, v| this.link = v, cx)
                             .into_any_element(),
+                        self.device_name(cx),
                         button(
                             "Open invite",
                             Variant::Primary,
@@ -143,18 +94,15 @@ impl Welcome {
                     ],
                 )
             }
-            (
-                Link::Idle,
-                Join::Preview {
-                    link,
-                    org_name,
-                    address,
-                    rules,
-                    welcome,
-                    waits,
-                    problem,
-                },
-            ) => {
+            Join::Preview {
+                link,
+                org_name,
+                address,
+                rules,
+                welcome,
+                waits,
+                problem,
+            } => {
                 let (username, display_name) = (
                     self.username.trim().to_owned(),
                     self.display_name.trim().to_owned(),
@@ -197,6 +145,7 @@ impl Welcome {
                                 cx,
                             )
                             .into_any_element(),
+                            self.device_name(cx),
                             button(label, Variant::Primary, join)
                                 .disabled(username.is_empty() || display_name.is_empty())
                                 .into_any_element(),
@@ -205,11 +154,11 @@ impl Welcome {
                         .collect(),
                 )
             }
-            (Link::Idle, Join::Working) => ("Joining…", vec![waiting(), cancel_join()]),
-            (Link::Idle, Join::Failed { message }) => (
+            Join::Working => ("Joining…", vec![waiting(), cancel_join()]),
+            Join::Failed { message } => (
                 "Could not join",
                 vec![
-                    Text::body(message.clone()).into_any_element(),
+                    note(message.clone()).into_any_element(),
                     button("Back", Variant::Primary, Action::CancelJoin).into_any_element(),
                 ],
             ),

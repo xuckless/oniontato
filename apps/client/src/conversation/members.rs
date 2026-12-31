@@ -2,7 +2,7 @@
 
 use oniontato_client_core::{
     action::OrgAction,
-    state::{Account, Conversation, ConversationKind, Member, OrgPage, Role, Trust},
+    state::{Account, Conversation, Member, OrgPage, Role, Trust},
 };
 use oniontato_ui_kit::{avatar, row, section_label};
 use parallax::{
@@ -11,7 +11,8 @@ use parallax::{
     widgets::{AvatarSize, Space, Text, button::elastic::Variant, generic::Button},
 };
 
-use super::{ConversationPane, send};
+use super::{ConversationPane, Rights, send};
+use crate::shell::pages::confirmed_button;
 
 const WIDTH: f32 = 260.;
 
@@ -46,10 +47,8 @@ impl ConversationPane {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let (id, c) = (account.id, conversation.id);
-        let group = conversation.kind != ConversationKind::Direct;
-        let moderator = conversation.my_role >= Role::Moderator;
-        // Anyone in a group may add; in a channel, moderators.
-        let may_add = group && (moderator || conversation.kind == ConversationKind::Group);
+        let rights = Rights::of(conversation);
+        let settings = self.settings(account, conversation, window, cx);
         let person = |member: &Member, change: Option<(&'static str, OrgAction)>| {
             let user = member.id;
             let change = change.map(|(label, action)| {
@@ -93,10 +92,7 @@ impl ConversationPane {
             .iter()
             .filter_map(|user| account.members.get(user))
             .map(|member| {
-                let may_remove = group
-                    && moderator
-                    && member.id != account.me
-                    && member.role < conversation.my_role;
+                let may_remove = rights.remove && member.id != account.me;
                 let remove = may_remove.then(|| {
                     (
                         "Remove",
@@ -113,7 +109,7 @@ impl ConversationPane {
         let others: Vec<_> = account
             .members
             .values()
-            .filter(|m| may_add && !m.suspended && !conversation.members.contains(&m.id))
+            .filter(|m| rights.add && !m.suspended && !conversation.members.contains(&m.id))
             .map(|member| {
                 let add = OrgAction::ChangeMembers {
                     conversation: c,
@@ -123,10 +119,15 @@ impl ConversationPane {
                 person(member, Some(("Add", add)))
             })
             .collect();
-        let delete = (group && conversation.my_role >= Role::Admin).then(|| {
-            Button::new("delete-conversation", "Delete conversation")
-                .variant(Variant::Ghost)
-                .on_click(move |_, _, cx| send(id, OrgAction::DeleteConversation(c), cx))
+        let delete = rights.delete.then(|| {
+            confirmed_button(
+                "delete-conversation",
+                "Delete conversation",
+                format!("Delete {} for everyone?", conversation.title),
+                id,
+                OrgAction::DeleteConversation(c),
+            )
+            .variant(Variant::Ghost)
         });
         div()
             .id("member-panel")
@@ -137,6 +138,7 @@ impl ConversationPane {
             .p(Space::Tight.px(window, cx))
             .border_l_1()
             .border_color(cx.theme().colors.border)
+            .children(settings)
             .child(section_label(
                 format!("Members ({})", here.len()),
                 window,

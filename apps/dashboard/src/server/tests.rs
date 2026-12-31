@@ -1,0 +1,312 @@
+//! The link's transitions, the child's end, and the dashboard keeping a real server on loopback.
+
+use std::{
+    net::{TcpListener, TcpStream, UdpSocket},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use oniontato_admin_api::{Reach, Status};
+use parallax::{
+    gpui::{self, Entity, TestAppContext},
+    prelude::*,
+};
+use tempfile::TempDir;
+
+use super::{Here, Host, Link, LinkEvent, Seen, program, start};
+use crate::{api::Api, dashboard::Dashboard};
+
+/// Long enough for a build machine that is busy; reaching it is a failure.
+const PATIENCE: Duration = Duration::from_secs(60);
+
+fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let end = Instant::now() + PATIENCE;
+    while !done() {
+        assert!(Instant::now() < end, "gave up waiting: {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn the_program_is_looked_for_beside_the_dashboard_first() {
+    let folder = TempDir::new().expect("a folder");
+    let name = format!("oniontato-server{}", std::env::consts::EXE_SUFFIX);
+    let dashboard = folder.path().join("oniontato-dashboard");
+    // Nothing beside it: the path is searched.
+    assert_eq!(program(Some(&dashboard)), PathBuf::from(&name));
+    assert_eq!(program(None), PathBuf::from(&name));
+    std::fs::write(folder.path().join(&name), "").expect("written");
+    assert_eq!(program(Some(&dashboard)), folder.path().join(&name));
+}
+
+fn attached(url: &str) -> Host {
+    Host::Attached {
+        url: url.into(),
+        token: "t".into(),
+    }
+}
+
+fn seen() -> Seen {
+    Seen {
+        api: Arc::new(Api::new("http://127.0.0.1:1", "t").expect("an address")),
+        status: Status {
+            version: "1".into(),
+            started_at: 0,
+            server_key: String::new(),
+            addresses: Vec::new(),
+            reach: Reach::LocalOnly,
+            online_devices: 0,
+            active_calls: 0,
+            storage_used: 0,
+            disk_free: 0,
+        },
+        orgs: Vec::new(),
+    }
+}
+
+/// A link as its state, the host it keeps and what went wrong.
+fn told(link: &Link) -> (&'static str, &str, Option<&str>) {
+    let url = |host: &Host| match host {
+        Host::Attached { url, .. } => url.clone(),
+        Host::Child { .. } => String::new(),
+    };
+    match link {
+        Link::Off { problem } => ("off", "", problem.as_deref()),
+        Link::Connecting { host, problem } => (
+            "connecting",
+            if url(host) == "a" { "a" } else { "b" },
+            problem.as_deref(),
+        ),
+        Link::Up { host, .. } => ("up", if url(host) == "a" { "a" } else { "b" }, None),
+    }
+}
+
+#[test]
+fn every_event_has_its_next_state() {
+    type From = fn() -> Link;
+    type Event = fn() -> LinkEvent;
+    let off: From = || Link::Off {
+        problem: Some("before".into()),
+    };
+    let connecting: From = || Link::Connecting {
+        host: attached("a"),
+        problem: None,
+    };
+    let up: From = || Link::Up {
+        host: attached("a"),
+        seen: seen(),
+    };
+    let begin: Event = || LinkEvent::Start(attached("b"));
+    let reached: Event = || LinkEvent::Reached(seen());
+    let missed: Event = || LinkEvent::Missed("no answer".into());
+    let exited: Event = || LinkEvent::Exited("it ended".into());
+    let stop: Event = || LinkEvent::Stop;
+    let stopped = ("off", "", None);
+    let kept = ("off", "", Some("before"));
+    let started = ("connecting", "b", None);
+    let answered = ("up", "a", None);
+    let retrying = ("connecting", "a", Some("no answer"));
+    let ended = ("off", "", Some("it ended"));
+    let rows = [
+        (off, begin, started),
+        (off, reached, kept),
+        (off, missed, kept),
+        (off, exited, kept),
+        (off, stop, stopped),
+        (connecting, begin, started),
+        (connecting, reached, answered),
+        (connecting, missed, retrying),
+        (connecting, exited, ended),
+        (connecting, stop, stopped),
+        (up, begin, started),
+        (up, reached, answered),
+        (up, missed, retrying),
+        (up, exited, ended),
+        (up, stop, stopped),
+    ];
+    for (row, (from, event, next)) in rows.into_iter().enumerate() {
+        assert_eq!(told(&from().on(event())), next, "row {row}");
+    }
+}
+
+/// A shell script standing in for the server: `$3` is the data folder.
+#[cfg(unix)]
+fn scripted(folder: &Path, body: &str) -> Here {
+    use std::os::unix::fs::PermissionsExt as _;
+    let program = folder.join("server.sh");
+    std::fs::write(&program, format!("#!/bin/sh\n{body}\n")).expect("written");
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).expect("runnable");
+    Here {
+        program,
+        data: folder.join("data"),
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_child_is_asked_to_stop_and_killed_if_it_will_not() {
+    // What it does about SIGTERM, and whether it got to say it was asked.
+    let rows = [("echo asked > \"$3/asked\"; exit 0", true), ("", false)];
+    for (on_term, asked) in rows {
+        let folder = TempDir::new().expect("a folder");
+        let body =
+            format!("trap '{on_term}' TERM\necho $$ > \"$3/pid\"\nwhile :; do sleep 0.05; done");
+        let here = scripted(folder.path(), &body);
+        let data = here.data.clone();
+        let host = start(here).expect("started");
+        let pid = || std::fs::read_to_string(data.join("pid")).unwrap_or_default();
+        until("the script is up", || pid().ends_with('\n'));
+        drop(host);
+        assert_eq!(data.join("asked").exists(), asked, "{on_term:?}");
+        // Gone, and collected: no process by that number is left of it.
+        assert!(
+            !Path::new("/proc").join(pid().trim()).exists(),
+            "{on_term:?}"
+        );
+    }
+}
+
+/// The server, built by the cargo that built this test.
+fn built_server() -> PathBuf {
+    let built = Command::new(env!("CARGO"))
+        .args([
+            "build",
+            "-p",
+            "oniontato-server",
+            "--bin",
+            "oniontato-server",
+        ])
+        .arg("--message-format=json")
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .stderr(Stdio::inherit())
+        .output()
+        .expect("cargo runs");
+    assert!(built.status.success(), "the server builds");
+    String::from_utf8_lossy(&built.stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|message| message["target"]["name"] == "oniontato-server")
+        .find_map(|message| message["executable"].as_str().map(PathBuf::from))
+        .expect("a program")
+}
+
+/// A server's data folder that listens on ports of its own, on this computer only.
+fn own_folder() -> (TempDir, Here, u16) {
+    let folder = TempDir::new().expect("a folder");
+    let port = TcpListener::bind("127.0.0.1:0")
+        .and_then(|free| free.local_addr())
+        .expect("a port")
+        .port();
+    let call_port = UdpSocket::bind("127.0.0.1:0")
+        .and_then(|free| free.local_addr())
+        .expect("a port")
+        .port();
+    let data = folder.path().join("data");
+    std::fs::create_dir(&data).expect("made");
+    let config = serde_json::json!({
+        "listen": format!("127.0.0.1:{port}"),
+        "domain": null,
+        "certificate": { "kind": "none" },
+        "relay": null,
+        "call_port": call_port,
+        "max_orgs": 1,
+        "data_dir": "",
+        "keep_disk_free": 0,
+        "backups": { "folder": null, "every_hours": 24, "keep": 7 },
+        "start_at_login": false,
+        "log_level": "warn",
+    });
+    std::fs::write(data.join("server.json"), config.to_string()).expect("written");
+    let here = Here {
+        program: built_server(),
+        data,
+    };
+    (folder, here, port)
+}
+
+fn listening(port: u16) -> bool {
+    TcpStream::connect(("127.0.0.1", port)).is_ok()
+}
+
+/// Lets the dashboard's heartbeat go round until `done`.
+fn wait(
+    cx: &mut TestAppContext,
+    dashboard: &Entity<Dashboard>,
+    what: &str,
+    done: impl Fn(&Dashboard) -> bool,
+) {
+    until(what, || {
+        cx.advance_clock(Duration::from_millis(500));
+        cx.run_until_parked();
+        dashboard.read_with(cx, |dashboard, _| done(dashboard))
+    });
+}
+
+fn up(dashboard: &Dashboard) -> bool {
+    matches!(dashboard.link, Link::Up { .. })
+}
+
+#[gpui::test]
+fn the_dashboard_keeps_a_real_server(cx: &mut TestAppContext) {
+    let (_folder, here, port) = own_folder();
+    let kept = here.clone();
+    let dashboard = cx.new(|cx| Dashboard::new(Ok(kept), cx));
+    assert!(!listening(port), "nothing runs before it was ever set up");
+    dashboard.update(cx, |dashboard, cx| dashboard.run_here(cx));
+    wait(cx, &dashboard, "the server answers", up);
+    assert!(listening(port));
+    dashboard.update(cx, |dashboard, cx| dashboard.send(LinkEvent::Stop, cx));
+    assert!(!listening(port), "stopping waits for the server to be gone");
+
+    // Set up before: the next dashboard starts it by itself.
+    let again = cx.new(|cx| Dashboard::new(Ok(here), cx));
+    wait(cx, &again, "the server answers again", up);
+    again.update(cx, |dashboard, cx| dashboard.send(LinkEvent::Stop, cx));
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn a_server_that_ends_by_itself_is_told_with_the_end_of_its_log(cx: &mut TestAppContext) {
+    let folder = TempDir::new().expect("a folder");
+    let here = scripted(folder.path(), "echo the port is taken; exit 3");
+    let dashboard = cx.new(|cx| Dashboard::new(Ok(here), cx));
+    dashboard.update(cx, |dashboard, cx| dashboard.run_here(cx));
+    let ended = |dashboard: &Dashboard| {
+        matches!(&dashboard.link, Link::Off { problem: Some(problem) }
+            if problem.contains("the port is taken"))
+    };
+    wait(cx, &dashboard, "the end is told", ended);
+}
+
+/// A dashboard that dies can't stop anything: the server notices that the pipe to it has closed.
+#[test]
+fn a_server_kept_as_a_child_does_not_outlive_its_keeper() {
+    // The flag, and whether closing the server's input ends it.
+    for (flag, ends) in [(Some("--until-stdin-closes"), true), (None, false)] {
+        let (_folder, here, port) = own_folder();
+        let mut child = here
+            .command("serve")
+            .args(flag)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("started");
+        until("the server listens", || listening(port));
+        drop(child.stdin.take());
+        if ends {
+            let mut status = None;
+            until("the server ends", || {
+                status = child.try_wait().expect("asked");
+                status.is_some()
+            });
+            assert!(status.is_some_and(|status| status.success()), "{status:?}");
+        } else {
+            std::thread::sleep(Duration::from_millis(500));
+            assert!(child.try_wait().expect("asked").is_none(), "still running");
+            child.kill().expect("killed");
+            child.wait().expect("collected");
+        }
+    }
+}

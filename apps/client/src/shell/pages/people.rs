@@ -44,7 +44,7 @@ impl Render for PeoplePage {
         let query = self.query.to_lowercase();
         let mut body = vec![
             TextField::search("people-search", self.query.clone())
-                .placeholder("Search by name or username")
+                .label("Search by name or username")
                 .on_change(cx.listener(|this, text: &SharedString, _, cx| {
                     this.query = text.clone();
                     cx.notify();

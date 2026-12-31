@@ -1,5 +1,8 @@
 //! A server with its admin API, and people with real clients. Everything waits on conditions, never on time.
 
+// Each test file uses its part of these helpers.
+#![allow(dead_code)]
+
 use std::{path::Path, sync::Arc, time::Duration};
 
 use futures::StreamExt as _;
@@ -39,14 +42,23 @@ impl Server {
     /// A server whose configuration `configure` may change (it gets the data folder), dialling its relay as `options`
     /// say.
     pub async fn start_with(configure: impl FnOnce(&mut Config, &Path), options: Options) -> Self {
-        // `RUST_LOG=warn` shows what both sides say; a second start keeps the first logger.
-        let _ = env_logger::builder().is_test(true).try_init();
-        let dir = tempfile::tempdir().unwrap();
         let port = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
             .unwrap()
             .port();
+        Self::start_in(tempfile::tempdir().unwrap(), port, configure, options).await
+    }
+
+    /// A server over a data folder that may hold one already.
+    pub async fn start_in(
+        dir: TempDir,
+        port: u16,
+        configure: impl FnOnce(&mut Config, &Path),
+        options: Options,
+    ) -> Self {
+        // `RUST_LOG=warn` shows what both sides say; a second start keeps the first logger.
+        let _ = env_logger::builder().is_test(true).try_init();
         let mut config = Config::default();
         config.0.listen = format!("127.0.0.1:{port}");
         config.0.data_dir = dir.path().to_string_lossy().into_owned();
@@ -73,6 +85,20 @@ impl Server {
         .await
         .expect("the server answers");
         server
+    }
+
+    /// Ends the server: nobody new gets in. Sockets that are open have to be closed by the caller.
+    pub async fn stop(&mut self) {
+        self.task.abort();
+        let _ = (&mut self.task).await;
+        let listen = self.app.cfg.listen.clone();
+        tokio::time::timeout(PATIENCE, async {
+            while tokio::net::TcpStream::connect(&listen).await.is_ok() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the port closes");
     }
 
     fn url(&self, path: &str) -> String {
@@ -129,6 +155,11 @@ pub struct Person {
 }
 
 impl Person {
+    /// Where the client keeps its databases and downloads.
+    pub fn dir(&self) -> &Path {
+        self._dir.path()
+    }
+
     pub fn new(name: &'static str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         Self {

@@ -253,6 +253,7 @@ async fn handle(
                 B::CreateFile(r) => files::create_file(app, &s, r).await,
                 B::FinishFile(r) => files::finish_file(app, &s, r).await,
                 B::AbandonFile(r) => files::abandon_file(app, &s, r).await,
+                B::TransferTicket(r) => files::transfer_ticket(app, &s, r).await,
                 B::ExportAccount(r) => account::export_account(app, &s, r).await,
                 B::DeleteAccount(r) => account::delete_account(app, &s, r).await,
                 B::StartCall(r) => calls::start_call(app, &s, r).await,

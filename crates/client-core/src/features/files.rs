@@ -18,7 +18,8 @@ use std::{
 use oniontato_crypto::{CHUNK_OVERHEAD, FileKey};
 use oniontato_policy::keys;
 use oniontato_protocol::{
-    self as protocol, ErrorCode, FILE_CHUNK, FILES_PATH, client_frame, prost::Message as _,
+    self as protocol, ErrorCode, FILE_CHUNK, FILES_PATH, TransferDirection, client_frame,
+    prost::Message as _,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -428,6 +429,7 @@ async fn upload(
     let file = Id::from_slice(&created.file_id).ok_or(Error::Protocol)?;
     upload.files[at].open = Some(file.0);
     save(ctx, message, upload)?;
+    let mut ticket = created.ticket.to_vec();
     let mut hash = Sha256::new();
     let mut offset = 0;
     for index in 0..count {
@@ -440,12 +442,9 @@ async fn upload(
             Some(key) => key.seal(index, count, &chunk)?,
             None => chunk,
         };
-        let put = ctx
-            .http
-            .put(url(ctx, file, index)?)
-            .bearer_auth(ctx.conn.token())
-            .body(body);
-        accepted(put.send().await?).await?;
+        let address = url(ctx, file, index)?;
+        let put = || ctx.http.put(address.clone()).body(body.clone());
+        with_ticket(ctx, file, TransferDirection::Up, &mut ticket, put).await?;
         show((index + 1) as f32 / count as f32);
     }
     let finish = protocol::FinishFile {
@@ -538,6 +537,39 @@ fn url(ctx: &Ctx, file: Id, index: u32) -> Result<String, Error> {
         "{address}{FILES_PATH}/{:032x}/{index}",
         u128::from_be_bytes(file.0)
     ))
+}
+
+/// Makes one request with the file's ticket. An empty `ticket`, or one that no longer holds (it ran out, or the
+/// session it was made in ended), is replaced over the socket. The session's token never goes over HTTP.
+async fn with_ticket(
+    ctx: &Ctx,
+    file: Id,
+    direction: TransferDirection,
+    ticket: &mut Vec<u8>,
+    request: impl Fn() -> reqwest::RequestBuilder,
+) -> Result<reqwest::Response, Error> {
+    let send = |ticket: &[u8]| {
+        let hex: String = ticket.iter().map(|byte| format!("{byte:02x}")).collect();
+        request()
+            .header(reqwest::header::AUTHORIZATION, format!("Ticket {hex}"))
+            .send()
+    };
+    if !ticket.is_empty() {
+        let response = send(ticket).await?;
+        if response.status() != reqwest::StatusCode::UNAUTHORIZED {
+            return accepted(response).await;
+        }
+    }
+    let ask = protocol::TransferTicket {
+        file_id: file.0.to_vec().into(),
+        direction: direction as i32,
+    };
+    let answer = ctx
+        .conn
+        .request(client_frame::Body::TransferTicket(ask))
+        .await?;
+    *ticket = reply!(answer, Ticket)?.ticket.to_vec();
+    accepted(send(ticket).await?).await
 }
 
 /// The server's refusal in its own words.
@@ -654,12 +686,14 @@ async fn download(ctx: &Ctx, conversation: Id, message: Id, file: Id) -> Result<
         let count = chunks(attachment.size)?;
         let mut hash = Sha256::new();
         let mut size = 0;
+        let mut ticket = Vec::new();
         for index in 0..count {
-            let get = ctx
-                .http
-                .get(url(ctx, file, index)?)
-                .bearer_auth(ctx.conn.token());
-            let body = accepted(get.send().await?).await?.bytes().await?;
+            let address = url(ctx, file, index)?;
+            let get = || ctx.http.get(address.clone());
+            let body = with_ticket(ctx, file, TransferDirection::Down, &mut ticket, get)
+                .await?
+                .bytes()
+                .await?;
             let chunk = match &key {
                 Some(key) => key.open(index, count, &body)?,
                 None => body.to_vec().into(),

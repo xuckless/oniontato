@@ -113,11 +113,20 @@ message AckEvents { uint64 up_to = 1; }        // reply: Ack
 
 message Typing { bytes conversation_id = 1; bytes user_id = 2; }  // client: no reply; server: push to the others
 
-// Files. Bytes go over HTTP (FILES_PATH) and are always encrypted by the client in E2EE conversations.
+// Files. Bytes go over HTTP (FILES_PATH) and are always encrypted by the client in E2EE conversations. An HTTP request
+// shows "Authorization: Ticket <hex>", never the session token: HTTP is checked by its web certificate alone.
 message CreateFile { bytes conversation_id = 1; uint64 size = 2; uint32 chunks = 3; }  // size: stored bytes. Reply: FileCreated
-message FileCreated { bytes file_id = 1; int64 expires_at = 2; }
+message FileCreated { bytes file_id = 1; int64 expires_at = 2; bytes ticket = 3; }  // ticket: to upload it
 message FinishFile { bytes file_id = 1; }                                              // reply: Ack, once every chunk is there
 message AbandonFile { bytes file_id = 1; }                                             // an unfinished one of one's own. Reply: Ack
+enum TransferDirection {
+  TRANSFER_DIRECTION_UNSPECIFIED = 0;
+  TRANSFER_DIRECTION_UP = 1;
+  TRANSFER_DIRECTION_DOWN = 2;
+}
+// For one file and one direction, short lived and renewed on use. Reply: Ticket
+message TransferTicket { bytes file_id = 1; TransferDirection direction = 2; }
+message Ticket { bytes ticket = 1; }
 
 // Calls. Signals are opaque: SDP and ICE sealed with a key exported from the conversation's MLS group.
 message StartCall { bytes conversation_id = 1; bool video = 2; }  // reply: Call; an active call is returned as it is

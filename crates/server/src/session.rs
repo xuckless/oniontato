@@ -26,6 +26,8 @@ pub struct Session {
     pub device: [u8; 32],
     pub role: Role,
     pub username: String,
+    /// Which signed-in session this is: the hash of its token.
+    pub token_hash: [u8; 32],
 }
 
 /// A signed-in socket.
@@ -223,6 +225,7 @@ fn issue(
         device,
         role: user.role,
         username: user.username.clone(),
+        token_hash,
     };
     Ok((
         SignedIn {
@@ -353,6 +356,7 @@ fn stored(c: &Connection, token_hash: [u8; 32], now: i64) -> Result<Result<Store
         device,
         role: user.role,
         username: user.username.clone(),
+        token_hash,
     };
     Ok(Ok(Stored {
         signed: SignedIn {

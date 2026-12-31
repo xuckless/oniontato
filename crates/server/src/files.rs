@@ -12,7 +12,7 @@ use axum::routing::get;
 use oniontato_policy::{DAY_MS, Policy, keys};
 use oniontato_protocol::prost::Message as _;
 use oniontato_protocol::{
-    self as protocol, ErrorCode, FILE_CHUNK, FILES_PATH, content, server_frame,
+    self as protocol, ErrorCode, FILE_CHUNK, FILES_PATH, TransferDirection, content, server_frame,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -216,6 +216,9 @@ pub async fn create_file(app: &Arc<App>, s: &Session, req: protocol::CreateFile)
             )
         });
     let (org, user, role) = (s.org, s.user, s.role);
+    let ticket = app
+        .tickets
+        .open(s.token_hash, id, TransferDirection::Up, now)?;
     let server = app.clone();
     app.db
         .write(move |c| {
@@ -236,6 +239,36 @@ pub async fn create_file(app: &Arc<App>, s: &Session, req: protocol::CreateFile)
     Ok(server_frame::Body::FileCreated(protocol::FileCreated {
         file_id: id.to_vec().into(),
         expires_at,
+        ticket: ticket.into(),
+    }))
+}
+
+/// A ticket to move an existing file one way: to fetch it, or to take up an upload.
+pub async fn transfer_ticket(app: &Arc<App>, s: &Session, req: protocol::TransferTicket) -> Reply {
+    policy::require_on(app, s.org, keys::FILES_ENABLED).await?;
+    let id = id16(&req.file_id)?;
+    let direction = req.direction();
+    let step = match direction {
+        TransferDirection::Up => Step::Put,
+        TransferDirection::Down => Step::Get,
+        TransferDirection::Unspecified => {
+            return Err(Error::bad_request("A file is moved up or down."));
+        }
+    };
+    let (user, now) = (s.user, app.now());
+    app.db
+        .read(move |c| {
+            let file = find(c, id, user, now)?;
+            if matches!(step, Step::Put) && file.user != user {
+                return Err(missing());
+            }
+            file.state.on(step)?;
+            Ok(())
+        })
+        .await?;
+    let ticket = app.tickets.open(s.token_hash, id, direction, now)?;
+    Ok(server_frame::Body::Ticket(protocol::Ticket {
+        ticket: ticket.into(),
     }))
 }
 
@@ -362,17 +395,25 @@ impl IntoResponse for Failed {
     }
 }
 
-/// Who sends an HTTP request, and which chunk of which file it is about.
-async fn caller(app: &App, headers: &HeaderMap, file: &str) -> Result<(Session, [u8; 16]), Error> {
-    let token = headers
+/// Who sends an HTTP request, and which file it is about. Only a ticket is taken here, never a session's token, and
+/// the session it was made in must still stand.
+async fn caller(
+    app: &App,
+    headers: &HeaderMap,
+    file: &str,
+    direction: TransferDirection,
+) -> Result<(Session, [u8; 16]), Error> {
+    let id = unhex(file).ok_or_else(missing)?;
+    let session = headers
         .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-        .ok_or_else(|| Error::unauthenticated("Sign in first."))?;
-    let s = session::current(app, session::hash_secret(token)).await?;
+        .and_then(|value| value.to_str().ok()?.strip_prefix("Ticket "))
+        .and_then(unhex::<32>)
+        .and_then(|ticket| app.tickets.admit(&ticket, id, direction, app.now()))
+        .ok_or_else(|| Error::unauthenticated("Ask for a new ticket."))?;
+    let s = session::current(app, session).await?;
     app.rate("requests", &s.user, app.limits.rates.requests)?;
     policy::require_on(app, s.org, keys::FILES_ENABLED).await?;
-    Ok((s, unhex(file).ok_or_else(missing)?))
+    Ok((s, id))
 }
 
 async fn upload(
@@ -381,7 +422,14 @@ async fn upload(
     headers: HeaderMap,
     body: Body,
 ) -> Result<StatusCode, Failed> {
-    let (s, id) = caller(&app, &headers, &file).await?;
+    let (s, id) = match caller(&app, &headers, &file, TransferDirection::Up).await {
+        Ok(caller) => caller,
+        Err(error) => {
+            // Answering a sender that is still sending breaks the connection before it can read why.
+            let _ = to_bytes(body, CHUNK_MAX).await;
+            return Err(error.into());
+        }
+    };
     let (user, now) = (s.user, app.now());
     let too_large = || Error::too_large("This part does not fit the file.");
     let announced = headers
@@ -450,7 +498,7 @@ async fn download(
     Path((file, index)): Path<(String, u32)>,
     headers: HeaderMap,
 ) -> Result<Response, Failed> {
-    let (s, id) = caller(&app, &headers, &file).await?;
+    let (s, id) = caller(&app, &headers, &file, TransferDirection::Down).await?;
     let policy = policy::of(&app, s.org).await?;
     let (user, now) = (s.user, app.now());
     let speed = keys::FILES_DOWNLOAD_SPEED_BPS;

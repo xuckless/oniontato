@@ -19,6 +19,7 @@ use crate::config::Config;
 use crate::limits::{Limits, Rate};
 use crate::linking::Links;
 use crate::reach::Reachability;
+use crate::tickets::Tickets;
 use crate::{Db, Error};
 
 pub struct App {
@@ -36,6 +37,7 @@ pub struct App {
     pub(crate) total: Arc<Pace>,
     pub reach: RwLock<Reachability>,
     pub(crate) links: Links,
+    pub(crate) tickets: Tickets,
     pub(crate) policies: RwLock<HashMap<[u8; 16], Arc<Policy>>>,
     clock_offset_ms: AtomicI64,
 }
@@ -70,6 +72,7 @@ impl App {
             total: Arc::default(),
             reach: RwLock::default(),
             links: Links::default(),
+            tickets: Tickets::default(),
             policies: RwLock::default(),
             clock_offset_ms: AtomicI64::new(0),
         }))

@@ -14,6 +14,8 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 const PATIENCE: Duration = Duration::from_secs(10);
+/// A part of a file that does not exist.
+const FILE: &str = "/v2/files/00000000000000000000000000000000/0";
 
 fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
@@ -102,8 +104,8 @@ async fn only_this_computer_speaks_plain_http_unless_the_owner_says_otherwise() 
     for (others, host, path, answered) in [
         (false, loopback, "/admin/api/status", Some("401")),
         (false, lan(), "/admin/api/status", None),
-        (false, lan(), "/v2/files/00/0", None),
-        (true, lan(), "/v2/files/00/0", Some("401")),
+        (false, lan(), FILE, None),
+        (true, lan(), FILE, Some("401")),
         // Plain HTTP from elsewhere never opens the admin API.
         (true, lan(), "/admin/api/status", Some("403")),
     ] {

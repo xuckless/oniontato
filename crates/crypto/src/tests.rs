@@ -11,8 +11,8 @@ use sha2::{Digest as _, Sha256};
 
 use crate::{
     CHUNK_OVERHEAD, Core, Error, FileKey, MemberDevice, PendingCommit, Received, Record,
-    RecordMutation, account::LINK_HPKE, group::pad, open_kit, safety_number, seal::Sealer,
-    seal_kit, verify_server_hello,
+    RecordMutation, account::LINK_HPKE, group::pad, open_kit, passphrase_open, passphrase_seal,
+    safety_number, seal::Sealer, seal_kit, verify_server_hello,
 };
 
 const KEY: [u8; 32] = [7; 32];
@@ -962,4 +962,63 @@ fn a_call_signal_needs_both_of_the_senders_signatures() {
         let theirs = c.sign_call_signal(&stranger, b"offer").unwrap();
         assert!(receiver.verify_call_signal(&stranger, &theirs).is_err());
     }
+}
+
+#[test]
+fn what_a_passphrase_sealed_opens_with_it_alone() {
+    const HEAD: &[u8] = b"oniontato-test\n\x01";
+    let file = passphrase_seal(b"correct horse", HEAD, b"a signing key").unwrap();
+    assert!(file.starts_with(HEAD));
+    let opened = passphrase_open(b"correct horse", HEAD, &file).unwrap();
+    assert_eq!(opened[..], *b"a signing key");
+    let changed = |at: usize| {
+        let mut bad = file.clone();
+        bad[at] ^= 1;
+        bad
+    };
+    for (name, passphrase, head, file) in [
+        (
+            "another passphrase",
+            &b"wrong horse"[..],
+            HEAD,
+            file.clone(),
+        ),
+        ("no passphrase", b"", HEAD, file.clone()),
+        (
+            "another head",
+            b"correct horse",
+            b"oniontato-test\n\x02",
+            file.clone(),
+        ),
+        (
+            "less of the head",
+            b"correct horse",
+            &HEAD[..4],
+            file.clone(),
+        ),
+        ("salt changed", b"correct horse", HEAD, changed(HEAD.len())),
+        (
+            "body changed",
+            b"correct horse",
+            HEAD,
+            changed(file.len() - 1),
+        ),
+        ("nothing", b"correct horse", HEAD, vec![]),
+        ("only the head", b"correct horse", HEAD, HEAD.to_vec()),
+        (
+            "cut in the salt",
+            b"correct horse",
+            HEAD,
+            file[..HEAD.len() + 7].to_vec(),
+        ),
+        (
+            "cut in the nonce",
+            b"correct horse",
+            HEAD,
+            file[..HEAD.len() + 20].to_vec(),
+        ),
+    ] {
+        assert!(passphrase_open(passphrase, head, &file).is_err(), "{name}");
+    }
+    assert!(passphrase_seal(b"", HEAD, b"a signing key").is_err());
 }

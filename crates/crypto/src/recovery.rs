@@ -1,32 +1,25 @@
 //! The recovery kit: what brings a person's accounts back on a new device, sealed with a code only they have.
 //!
-//! The file is `MAGIC || version || salt(16) || nonce(24) || ciphertext`, XChaCha20-Poly1305 with everything before the
-//! nonce as associated data. The key is Argon2id over the code's 16 bytes. The plaintext is the length (u32, big
+//! The file is `MAGIC || version || salt(16) || nonce(24) || ciphertext`, as [`crate::passphrase_seal`] writes with
+//! `MAGIC || version` as its head and the code's 16 bytes as its passphrase. The plaintext is the length (u32, big
 //! endian), a protobuf `Kit`, and zeros up to a multiple of [`PADDED`], so the size doesn't tell what is inside.
 
 use std::fmt;
 
-use argon2::{Algorithm, Argon2, Params, Version};
 use oniontato_protocol::{KnownKey, sign};
 use prost::Message;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::{random, seal::Sealer};
+use crate::{passphrase_open, passphrase_seal, random, seal::SALT};
 
 const MAGIC: &[u8] = b"oniontato-kit\n";
 const VERSION: u8 = 1;
-const SALT: usize = 16;
-const NONCE: usize = 24;
+/// `MAGIC` and `VERSION`.
+const HEAD: &[u8] = b"oniontato-kit\n\x01";
 /// Plaintexts are a multiple of this.
 const PADDED: usize = 4096;
 /// The largest file that is read.
 pub const KIT_MOST: usize = 1 << 20;
-/// Argon2id as RFC 9106 recommends where memory is scarce: 64 MiB, 3 passes, 4 lanes. They belong to the format
-/// version and are never taken from the file, which could ask for too little or far too much.
-const MEMORY_KIB: u32 = 64 * 1024;
-const PASSES: u32 = 3;
-const LANES: u32 = 4;
-
 /// The code is 128 random bits as Crockford base32, then two check characters: a Reed-Solomon code over GF(32), which
 /// notices any one or two wrong characters.
 const CODE_BYTES: usize = 16;
@@ -177,27 +170,6 @@ fn read(code: &str) -> Option<Zeroizing<[u8; CODE_BYTES]>> {
     Some(Zeroizing::new(value.to_be_bytes()))
 }
 
-fn sealer(secret: &[u8; CODE_BYTES], salt: &[u8]) -> crate::Result<Sealer> {
-    let failed = |_| crate::Error::Crypto("the key from the code");
-    let params = Params::new(MEMORY_KIB, PASSES, LANES, Some(32)).map_err(failed)?;
-    let mut key = Zeroizing::new([0; 32]);
-    Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
-        .hash_password_into(secret, salt, &mut key[..])
-        .map_err(failed)?;
-    Ok(Sealer::new(&key))
-}
-
-fn seal_plain(
-    plain: &[u8],
-    secret: &[u8; CODE_BYTES],
-    salt: [u8; SALT],
-    nonce: [u8; NONCE],
-) -> crate::Result<Vec<u8>> {
-    let head = [MAGIC, &[VERSION], &salt].concat();
-    let sealed = sealer(secret, &salt)?.seal_at(nonce, &head, plain)?;
-    Ok([head, sealed].concat())
-}
-
 /// The length, the protobuf and the zeros.
 fn padded(kit: &[u8]) -> Zeroizing<Vec<u8>> {
     let size = (4 + kit.len()).next_multiple_of(PADDED);
@@ -229,7 +201,7 @@ pub fn code_group_is(code: &str, index: usize, group: &str) -> bool {
 pub fn seal_kit(accounts: Vec<KitAccount>) -> crate::Result<(Zeroizing<String>, Vec<u8>)> {
     let secret = Zeroizing::new(random::<CODE_BYTES>()?);
     let plain = padded(&encoded(accounts)?);
-    let file = seal_plain(&plain, &secret, random()?, random()?)?;
+    let file = passphrase_seal(&secret[..], HEAD, &plain)?;
     Ok((show(&secret), file))
 }
 
@@ -247,15 +219,12 @@ pub fn open_kit(file: &[u8], code: &str) -> Result<Vec<KitAccount>, KitError> {
         0 => return Err(KitError::NotAKit),
         _ => return Err(KitError::Newer),
     }
-    let (salt, sealed) = rest.split_at_checked(SALT).ok_or(KitError::NotAKit)?;
-    if sealed.is_empty() {
+    // Nothing after the salt: cut off, not merely shut.
+    if rest.len() <= SALT {
         return Err(KitError::NotAKit);
     }
     let secret = read(code).ok_or(KitError::Code)?;
-    let head = &file[..MAGIC.len() + 1 + SALT];
-    let plain = sealer(&secret, salt)
-        .and_then(|sealer| sealer.open(head, sealed))
-        .map_err(|_| KitError::Closed)?;
+    let plain = passphrase_open(&secret[..], HEAD, file).map_err(|_| KitError::Closed)?;
     plain
         .split_first_chunk()
         .and_then(|(length, rest)| rest.get(..u32::from_be_bytes(*length) as usize))
@@ -268,8 +237,10 @@ pub fn open_kit(file: &[u8], code: &str) -> Result<Vec<KitAccount>, KitError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::seal::passphrase_seal_at;
 
     const SECRET: [u8; CODE_BYTES] = *b"0123456789abcdef";
+    const NONCE: usize = 24;
 
     fn account(org: &str) -> KitAccount {
         KitAccount {
@@ -292,7 +263,12 @@ mod tests {
 
     fn sealed(accounts: Vec<KitAccount>) -> Vec<u8> {
         let plain = padded(&encoded(accounts).unwrap());
-        seal_plain(&plain, &SECRET, [5; SALT], [6; NONCE]).unwrap()
+        passphrase_seal_at(&SECRET, HEAD, &plain, [5; SALT], [6; NONCE]).unwrap()
+    }
+
+    #[test]
+    fn the_head_says_the_magic_and_the_version() {
+        assert_eq!(HEAD, [MAGIC, &[VERSION]].concat());
     }
 
     #[test]
@@ -408,7 +384,7 @@ mod tests {
         let mut kit = encoded(vec![account("home")]).unwrap().to_vec();
         // Field 15 of `Kit`, a string.
         kit.extend([0x7a, 3, b'n', b'e', b'w']);
-        let file = seal_plain(&padded(&kit), &SECRET, [5; SALT], [6; NONCE]).unwrap();
+        let file = passphrase_seal_at(&SECRET, HEAD, &padded(&kit), [5; SALT], [6; NONCE]).unwrap();
         assert_eq!(
             open_kit(&file, &show(&SECRET)).unwrap(),
             vec![account("home")]

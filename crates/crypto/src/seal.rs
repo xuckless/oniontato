@@ -1,5 +1,7 @@
-//! XChaCha20-Poly1305 for stored records, file chunks and call signals. A sealed value is `nonce(24) || ciphertext`.
+//! XChaCha20-Poly1305 for stored records, file chunks, call signals and files under a passphrase. A sealed value is
+//! `nonce(24) || ciphertext`.
 
+use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::{
     XChaCha20Poly1305, XNonce,
     aead::{Aead, KeyInit, Payload},
@@ -11,6 +13,13 @@ use crate::{Error, Result, random};
 const NONCE: usize = 24;
 /// What sealing adds to a file chunk (nonce and tag).
 pub const CHUNK_OVERHEAD: usize = NONCE + 16;
+pub(crate) const SALT: usize = 16;
+/// Argon2id as RFC 9106 recommends where memory is scarce: 64 MiB, 3 passes, 4 lanes. They belong to every format
+/// sealed under a passphrase, the recovery kit and what [`passphrase_seal`] writes for others, and no file says them:
+/// never change them for one. A format that needs others gets its own.
+const MEMORY_KIB: u32 = 64 * 1024;
+const PASSES: u32 = 3;
+const LANES: u32 = 4;
 
 pub(crate) struct Sealer(XChaCha20Poly1305);
 
@@ -47,6 +56,47 @@ impl Sealer {
             .map(Zeroizing::new)
             .map_err(|_| Error::Crypto("decryption failed"))
     }
+}
+
+fn passphrase_sealer(passphrase: &[u8], salt: &[u8]) -> Result<Sealer> {
+    let failed = |_| Error::Crypto("the key from the passphrase");
+    let params = Params::new(MEMORY_KIB, PASSES, LANES, Some(32)).map_err(failed)?;
+    let mut key = Zeroizing::new([0; 32]);
+    Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+        .hash_password_into(passphrase, salt, &mut key[..])
+        .map_err(failed)?;
+    Ok(Sealer::new(&key))
+}
+
+/// `head || salt(16) || nonce(24) || ciphertext`, XChaCha20-Poly1305 under Argon2id of the passphrase, with `head` and
+/// salt as the associated data. `head` says what the file is and in which version.
+pub fn passphrase_seal(passphrase: &[u8], head: &[u8], plain: &[u8]) -> Result<Vec<u8>> {
+    if passphrase.is_empty() {
+        return Err(Error::InvalidInput("an empty passphrase"));
+    }
+    passphrase_seal_at(passphrase, head, plain, random()?, random()?)
+}
+
+/// With salt and nonce given, which must be fresh: for formats with known answers.
+pub(crate) fn passphrase_seal_at(
+    passphrase: &[u8],
+    head: &[u8],
+    plain: &[u8],
+    salt: [u8; SALT],
+    nonce: [u8; NONCE],
+) -> Result<Vec<u8>> {
+    let aad = [head, &salt].concat();
+    let sealed = passphrase_sealer(passphrase, &salt)?.seal_at(nonce, &aad, plain)?;
+    Ok([aad, sealed].concat())
+}
+
+/// What [`passphrase_seal`] sealed under this `head`. A caller reading a file from elsewhere bounds its size first.
+pub fn passphrase_open(passphrase: &[u8], head: &[u8], file: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    let (salt, sealed) = file
+        .strip_prefix(head)
+        .and_then(|rest| rest.split_at_checked(SALT))
+        .ok_or(Error::Crypto("not a file of this kind"))?;
+    passphrase_sealer(passphrase, salt)?.open(&file[..head.len() + SALT], sealed)
 }
 
 /// One random key for each file; travels in `Attachment.key`.

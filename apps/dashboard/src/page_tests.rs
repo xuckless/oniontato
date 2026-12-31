@@ -17,6 +17,7 @@ use tempfile::TempDir;
 use crate::{
     computer::{Awake, Computer},
     dashboard::{Dashboard, Data, Load, Shown},
+    letin::Setup,
     server::{
         Here, Link,
         tests::{own_folder, until},
@@ -239,9 +240,10 @@ pub fn walk(program: &Path, cx: &mut TestAppContext) {
     app.page("Server settings");
     app.fill("Bandwidth limit (Mbit/s, 0 is none)", "2");
     app.says(WAYS_IN[0]);
+    // Names that resolve nowhere: the server asks them after the restart below.
     app.fill(
         "Addresses of your tunnel or proxy (commas between)",
-        "https://chat.example.com, http://100.64.0.1:8443",
+        "https://chat.invalid, http://100.64.0.1:8443",
     );
     app.fill(
         "Proxy on another computer or container (its IP)",
@@ -274,7 +276,7 @@ pub fn walk(program: &Path, cx: &mut TestAppContext) {
     assert!(written.start_at_login && written.keep_awake);
     assert_eq!(
         written.public_origins,
-        ["https://chat.example.com", "http://100.64.0.1:8443"]
+        ["https://chat.invalid", "http://100.64.0.1:8443"]
     );
     assert_eq!(written.proxy.as_deref(), Some("172.18.0.5"));
     assert_eq!(written.dashboard_access, 1);
@@ -308,6 +310,71 @@ pub fn walk(program: &Path, cx: &mut TestAppContext) {
     app.screen.click("Stop the server");
     app.wait("stopped", |d| matches!(d.link, Link::Off { .. }));
     assert_eq!(AWAKE.load(Ordering::SeqCst), 0);
+    app.screen.close();
+}
+
+/// The links "Let people in" shows: the hoster's own, and the one for others.
+fn let_in(dashboard: &Dashboard) -> Option<(Option<String>, String)> {
+    match &dashboard.shown {
+        Shown::LetIn(made) => Some((
+            made.owner.as_ref().map(|owner| owner.link.clone()),
+            made.others.link.clone(),
+        )),
+        _ => None,
+    }
+}
+
+/// From a computer that never had a server to invites, by one button, and again without a second org.
+pub fn first_start(program: &Path, cx: &mut TestAppContext) {
+    let (_folder, here, _) = own_folder(program);
+    let mut app = Window::open(Ok(here), cx);
+    app.says("Create and get the invite");
+    app.says("Cloudflare ends the connection's encryption");
+    app.fill("Org name", "The Farm");
+    app.fill("Your name", "Ann");
+    // Not the way chosen beforehand: that one fetches a program from the internet.
+    app.screen.click("Who will join?");
+    app.screen.press("down");
+    app.screen.press("enter");
+    app.says("works only on this computer");
+    app.screen.click("Create and get the invite");
+    app.wait("the invites", |d| let_in(d).is_some() && d.letin.idle());
+    let (own, other) = app.read(let_in).expect("shown");
+    let own = own.expect("the hoster's own, while the org has nobody");
+    assert_ne!(own, other);
+    for link in [&own, &other] {
+        app.says(link);
+    }
+    app.says("only works on the server's own computer");
+    app.loaded("the overview");
+    app.says("No address for others");
+
+    let slugs = |d: &Dashboard| {
+        let orgs = d.orgs().iter();
+        orgs.map(|org| org.slug.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(app.read(slugs), ["the-farm"]);
+
+    // Their own address, which answers to nobody here: they need not wait for the test of it.
+    app.screen.click("Who will join?");
+    app.screen.press("end");
+    app.screen.press("enter");
+    app.fill("Your address (https://…)", "https://farm.localhost:1");
+    app.screen.click("Let people in");
+    app.wait("asking the address", |d| {
+        matches!(d.letin, Setup::Waiting(_))
+    });
+    app.screen.click("Make the invite anyway");
+    app.wait("more invites", |d| let_in(d).is_some() && d.letin.idle());
+    let (_, again) = app.read(let_in).expect("shown");
+    assert_ne!(again, other);
+    assert_eq!(app.read(slugs), ["the-farm"], "no second org");
+    app.wait(
+        "the address in the status",
+        |d| matches!(&d.link, Link::Up { seen, .. } if seen.status.addresses == ["https://farm.localhost:1"]),
+    );
+    app.loaded("the overview");
+    app.says("People are let in at https://farm.localhost:1.");
     app.screen.close();
 }
 

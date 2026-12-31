@@ -269,6 +269,8 @@ fn read(line: &str, kind: &Kind, domain: &str) -> Said {
 
 /// Every outgoing HTTPS request of the server is made by a client built here.
 pub(crate) fn client(programs: &Programs) -> reqwest::ClientBuilder {
+    // Which cryptography TLS uses has to be said once in a process; saying it again changes nothing.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let builder = reqwest::Client::builder()
         .user_agent("oniontato")
         .connect_timeout(Duration::from_secs(10));

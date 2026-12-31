@@ -78,7 +78,7 @@ pub(crate) fn muted(content: impl Into<SharedString>) -> AnyElement {
 }
 
 /// Puts `copied` on the clipboard.
-fn copy(id: impl Into<ElementId>, label: &'static str, copied: String) -> AnyElement {
+pub(crate) fn copy(id: impl Into<ElementId>, label: &'static str, copied: String) -> AnyElement {
     Button::new(id, label)
         .on_click(move |_, _, cx| {
             cx.write_clipboard(
@@ -90,7 +90,7 @@ fn copy(id: impl Into<ElementId>, label: &'static str, copied: String) -> AnyEle
 }
 
 /// Text to be copied exactly.
-fn mono(content: String) -> AnyElement {
+pub(crate) fn mono(content: String) -> AnyElement {
     words(Text::mono(content.clone()), content)
 }
 
@@ -134,7 +134,7 @@ fn new_invite(
 }
 
 /// A row of a list: what it is, then what can be done with it.
-fn line(
+pub(crate) fn line(
     title: String,
     detail: String,
     actions: Vec<AnyElement>,
@@ -200,17 +200,22 @@ fn confirmed(
 }
 
 impl Dashboard {
-    fn draft(&self, id: &str) -> String {
+    pub(crate) fn draft(&self, id: &str) -> String {
         self.drafts
             .get(id)
             .map_or_else(String::new, |draft| draft.trim().to_owned())
     }
 
-    fn picked(&self, id: &str) -> usize {
+    pub(crate) fn picked(&self, id: &str) -> usize {
         self.picks.get(id).copied().unwrap_or(0)
     }
 
-    fn field(&self, id: &'static str, label: &'static str, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn field(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         TextField::new(id, self.drafts.get(id).cloned().unwrap_or_default())
             .label(label)
             .on_change(cx.listener(move |this, typed: &SharedString, _, cx| {
@@ -236,6 +241,12 @@ impl Dashboard {
             .map(|problem| text(problem.clone()))
             .into_iter()
             .collect();
+        // A computer that never had a server gets the whole of it in one go.
+        let fresh = self.never_set_up();
+        if fresh {
+            body.extend(self.let_in_form(cx));
+            body.push(muted("Or set it up by hand."));
+        }
         body.extend([
             text("Run your Oniontato server on this computer. It stays on while this app runs."),
             button("run-here", "Run a server here", cx, Self::run_here),
@@ -258,8 +269,13 @@ impl Dashboard {
         };
         let status = &seen.status;
         let reach = match &status.reach {
-            Some(Reach::LocalOnly(_)) | None => "Only this computer and its network".to_owned(),
+            Some(Reach::LocalOnly(_)) | None => {
+                "No address for others: invites work only on this computer".to_owned()
+            }
             Some(Reach::Connecting(_)) => "Connecting".to_owned(),
+            Some(Reach::Online(_)) if status.tested_from_here => {
+                "Online. Tested from this computer.".to_owned()
+            }
             Some(Reach::Online(_)) => "Online".to_owned(),
             Some(Reach::Problem(message)) => message.clone(),
         };
@@ -277,10 +293,12 @@ impl Dashboard {
         ];
         let local = matches!(host, Host::Child { .. });
         let none = seen.orgs.is_empty();
-        let mut body: Vec<AnyElement> = facts
-            .into_iter()
-            .map(|(name, value)| line(name.to_owned(), value, Vec::new(), window, cx))
-            .collect();
+        let mut body = self.way_in(cx);
+        body.extend(
+            facts
+                .into_iter()
+                .map(|(name, value)| line(name.to_owned(), value, Vec::new(), window, cx)),
+        );
         if none {
             body.push(button(
                 "first-org",
@@ -807,6 +825,9 @@ impl Dashboard {
 impl Render for Dashboard {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (title, body) = match &self.link {
+            link if !self.letin.idle() && !matches!(link, Link::Stopping { .. }) => {
+                ("Letting people in", self.letting_in(cx))
+            }
             Link::Off { problem } => ("Set up", self.setup(problem.as_ref(), cx)),
             Link::Connecting { problem, .. } => {
                 let mut body = vec![Spinner::new("connecting").into_any_element()];
@@ -836,8 +857,10 @@ impl Render for Dashboard {
                 None => refused.message.clone(),
             }));
         }
-        if let Shown::Invite { org, made, new } = &self.shown {
-            top.extend(new_invite(org, made, *new, cx));
+        match &self.shown {
+            Shown::Invite { org, made, new } => top.extend(new_invite(org, made, *new, cx)),
+            Shown::LetIn(invites) => top.extend(invites.view()),
+            Shown::Nothing | Shown::BackupKey(_) => {}
         }
         let sidebar = matches!(self.link, Link::Up { .. }).then(|| self.sidebar(window, cx));
         let content = div()

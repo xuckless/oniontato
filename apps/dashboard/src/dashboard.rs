@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use oniontato_admin_api::{
     ApiError, AuditLog, AuditRow, BackupRow, Backups, ChannelRow, Channels, CreatedInvite,
     InviteRow, Invites, MemberRow, Members, NewInvite, OrgSummary, Orgs, PolicyValues,
-    ServerConfig,
+    ServerConfig, Status,
 };
 use oniontato_policy::Policy;
 use oniontato_ui_kit::policy_form::PolicyForm;
@@ -16,6 +16,7 @@ use crate::{
     APP_ID,
     api::{Answer, Api, plain},
     computer::Computer,
+    letin::{Invites as LetIn, Setup, Step},
     server::{self, Here, Host, Link, LinkEvent, Then},
 };
 
@@ -155,6 +156,8 @@ pub enum Shown {
         new: NewInvite,
     },
     BackupKey(String),
+    /// What "Let people in" made.
+    LetIn(Box<LetIn>),
 }
 
 pub struct Dashboard {
@@ -177,6 +180,8 @@ pub struct Dashboard {
     pub form: Option<Entity<PolicyForm>>,
     /// Org settings changed and not yet saved.
     pub changes: Policy,
+    /// "Let people in", while it is under way.
+    pub letin: Setup,
     heartbeat: Task<()>,
     loader: Task<()>,
 }
@@ -216,6 +221,7 @@ impl Dashboard {
             notice: None,
             form: None,
             changes: Policy::default(),
+            letin: Setup::default(),
             heartbeat: Task::ready(()),
             loader: Task::ready(()),
         };
@@ -223,6 +229,13 @@ impl Dashboard {
             this.run_here(cx);
         }
         this
+    }
+
+    /// A server could be kept here and none ever was.
+    pub fn never_set_up(&self) -> bool {
+        self.here
+            .as_ref()
+            .is_ok_and(|here| !here.data.join("oniontato.db").exists())
     }
 
     pub fn run_here(&mut self, cx: &mut Context<Self>) {
@@ -257,7 +270,12 @@ impl Dashboard {
                         Err(problem) => (LinkEvent::Missed(problem), 500),
                     };
                     this.send(event, cx);
-                    wait
+                    // What a person is waiting on is looked at more often.
+                    if this.letin.idle() {
+                        wait
+                    } else {
+                        wait.min(300)
+                    }
                 }) else {
                     break;
                 };
@@ -296,7 +314,20 @@ impl Dashboard {
         if start_again {
             self.run_here(cx);
         }
+        self.follow_link(cx);
         cx.notify();
+    }
+
+    /// Tells "Let people in" what became of the server.
+    fn follow_link(&mut self, cx: &mut Context<Self>) {
+        let step = match &self.link {
+            Link::Up { seen, .. } => Step::Seen(Box::new(seen.status.clone())),
+            Link::Off {
+                problem: Some(problem),
+            } => Step::Lost(problem.clone()),
+            _ => return,
+        };
+        self.let_in(step, cx);
     }
 
     /// For a server kept here whose settings ask for it: the computer stays awake while it runs.
@@ -444,16 +475,17 @@ impl Dashboard {
         let api = seen.api.clone();
         let work = cx.background_executor().spawn(async move {
             let done = job(&api)?;
-            // So the org list is right at once, not at the next heartbeat.
-            Ok::<_, ApiError>((done, api.get::<Orgs>("orgs").map_err(plain)?.orgs))
+            // So the org list and the way in are right at once, not at the next heartbeat.
+            let orgs = api.get::<Orgs>("orgs").map_err(plain)?.orgs;
+            Ok::<_, ApiError>((done, orgs, api.get::<Status>("status").map_err(plain)?))
         });
         cx.spawn(async move |this, cx| {
             let done = work.await;
             // Fails only when the dashboard is gone.
             let _ = this.update(cx, |this, cx| match done {
-                Ok((shown, orgs)) => {
+                Ok((shown, orgs, status)) => {
                     if let Link::Up { seen, .. } = &mut this.link {
-                        seen.orgs = orgs;
+                        (seen.orgs, seen.status) = (orgs, status);
                     }
                     this.notice = None;
                     this.shown = shown;

@@ -112,6 +112,8 @@ pub struct Seen {
     pub orgs: Vec<OrgSummary>,
 }
 
+// One value for the whole window: its size doesn't matter.
+#[allow(clippy::large_enum_variant)]
 pub enum Link {
     Off {
         problem: Option<String>,

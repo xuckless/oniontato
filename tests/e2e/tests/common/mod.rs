@@ -112,6 +112,8 @@ impl Server {
         config.0.data_dir = dir.path().to_string_lossy().into_owned();
         config.0.max_orgs = 4;
         configure(&mut config, dir.path());
+        // For the clients built here; harmless when another has said it already.
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let run = Self::run(config, dir.path(), rates, options.clone(), programs.clone());
         let (app, runtime) = run.await;
         let server = Self {

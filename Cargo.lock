@@ -6190,6 +6190,7 @@ dependencies = [
  "log",
  "oniontato-policy",
  "parallax",
+ "qrcode",
 ]
 
 [[package]]

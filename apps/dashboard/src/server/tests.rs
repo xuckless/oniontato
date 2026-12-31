@@ -65,6 +65,8 @@ fn seen() -> Seen {
             active_calls: 0,
             storage_used: 0,
             disk_free: 0,
+            tunnel: None,
+            tested_from_here: false,
         },
         orgs: Vec::new(),
     }
@@ -377,6 +379,7 @@ fn a_real_server_is_kept_and_does_not_outlive_its_keeper(cx: &mut TestAppContext
     the_dashboard_keeps_it(&program, cx);
     it_does_not_outlive_its_keeper(&program);
     page_tests::walk(&program, cx);
+    page_tests::first_start(&program, cx);
 }
 
 fn the_dashboard_keeps_it(program: &Path, cx: &mut TestAppContext) {

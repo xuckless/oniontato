@@ -17,6 +17,7 @@ use crate::approvals::Lobby;
 use crate::bandwidth::{Pace, Pacer};
 use crate::calls::Calls;
 use crate::config::Config;
+use crate::helper::Tunnels;
 use crate::limits::{Limits, Rate};
 use crate::linking::Links;
 use crate::reach::Reachability;
@@ -37,6 +38,8 @@ pub struct App {
     /// The server's total bandwidth cap, shared by its connections and the calls it relays.
     pub(crate) total: Arc<Pace>,
     pub reach: RwLock<Reachability>,
+    /// The tunnel the owner chose, and what may be run for it.
+    pub tunnels: Tunnels,
     pub(crate) links: Links,
     pub(crate) lobby: Lobby,
     pub(crate) tickets: Tickets,
@@ -61,6 +64,7 @@ impl App {
     ) -> Result<Arc<Self>, Error> {
         std::fs::create_dir_all(&blobs)?;
         let key = ServerKey::load(&db).await?;
+        let tunnels = Tunnels::new(cfg.tunnel());
         Ok(Arc::new(Self {
             cfg,
             db,
@@ -73,6 +77,7 @@ impl App {
             pacer: Pacer::default(),
             total: Arc::default(),
             reach: RwLock::default(),
+            tunnels,
             links: Links::default(),
             lobby: Lobby::default(),
             tickets: Tickets::default(),

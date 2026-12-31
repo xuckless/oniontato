@@ -15,6 +15,7 @@ pub mod delivery;
 pub mod devices;
 pub mod error;
 pub mod files;
+pub mod helper;
 pub mod history;
 pub mod invites;
 pub mod jobs;
@@ -54,6 +55,7 @@ pub fn router(app: Arc<App>) -> axum::Router {
     socket::routes()
         .merge(files::routes())
         .merge(admin::routes(&app))
+        .merge(reach::routes())
         // A proxy or tunnel in front must not keep an answer for whoever asks next.
         .layer(map_response(no_store))
         .with_state(app)

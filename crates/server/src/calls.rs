@@ -1,21 +1,29 @@
 //! Calls: who is in which, and the signals between them. Signals are sealed by the members; the server only carries
 //! them. Calls live in memory: a restart ends them.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::Duration;
 
 use oniontato_policy::keys;
-use oniontato_protocol::{self as protocol, ConversationKind, server_frame};
+use oniontato_protocol::{self as protocol, ConversationKind, Protection, server_frame};
+use rusqlite::Connection;
 
-use crate::app::{App, hex, random, unhex};
+use crate::app::{App, hex, unhex};
 use crate::conversations::{self, id16};
 use crate::limits::per_minute;
 use crate::session::Session;
-use crate::turn::Bucket;
+use crate::turn::{Bucket, Pass};
 use crate::{Error, Reply, policy};
 
 /// SDP and ICE are a few KiB.
 const SIGNAL_MAX: usize = 64 * 1024;
+/// How long a call rings before it counts as missed.
+pub const RING_MS: i64 = 45_000;
+/// How long a device whose connection dropped may take to come back: a change of network must not end its call.
+pub const GRACE_MS: i64 = 20_000;
+/// How often the clock is applied to the calls.
+const SWEEP_EVERY: Duration = Duration::from_secs(1);
 
 #[derive(Default)]
 pub struct Calls {
@@ -24,31 +32,47 @@ pub struct Calls {
     relay: OnceLock<String>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// Ringing -> Talking -> Ended, or Ringing -> Ended. A channel's call starts as Talking: channels don't ring.
+#[derive(Clone)]
 enum Stage {
     Ringing,
-    Talking,
+    Talking {
+        answered_at: Option<i64>,
+        /// A group's call goes on ringing with those who neither came nor declined, as long as it would have.
+        ringing: bool,
+    },
+    Ended {
+        answered_at: Option<i64>,
+        at: i64,
+        note_by: Option<[u8; 32]>,
+    },
 }
 
 #[derive(Clone)]
 struct Peer {
     user: [u8; 16],
     device: [u8; 32],
-    /// The TURN password, good while the peer is here.
-    password: String,
+    pass: Arc<Pass>,
+    /// Since when it has no connection to the server.
+    gone: Option<i64>,
 }
 
-enum Event {
+/// What changes a call. Every transition is an arm of [`Call::on`].
+enum Event<'a> {
     Join(Peer),
-    Leave { user: [u8; 16], device: [u8; 32] },
+    Leave {
+        user: [u8; 16],
+        device: [u8; 32],
+    },
+    /// The clock, with the devices that are connected and those that may be here at all.
+    Sweep {
+        online: &'a HashSet<[u8; 32]>,
+        allowed: &'a [Listener],
+    },
 }
 
-#[derive(PartialEq, Eq)]
-enum Outcome {
-    Nothing,
-    Changed,
-    Ended,
-}
+/// A device of the conversation, and whose it is.
+type Listener = ([u8; 32], [u8; 16]);
 
 #[derive(Clone)]
 struct Call {
@@ -58,7 +82,12 @@ struct Call {
     video: bool,
     started_at: i64,
     started_by: [u8; 16],
+    /// The org's longest call when this one started; 0: no limit.
+    longest: i64,
+    revision: u64,
     stage: Stage,
+    /// Users whose devices stopped ringing.
+    declined: Vec<[u8; 16]>,
     peers: Vec<Peer>,
     bucket: Arc<Mutex<Bucket>>,
 }
@@ -68,40 +97,124 @@ impl Call {
         self.peers.iter().any(|peer| peer.device == *device)
     }
 
-    /// Every transition of a call. An ended one is forgotten.
-    fn on(&mut self, event: Event) -> Outcome {
-        match (self.stage, event) {
-            (_, Event::Join(peer)) => {
+    /// Applies an event and says whether anything changed.
+    fn on(&mut self, event: Event, now: i64) -> bool {
+        let changed = match event {
+            _ if matches!(self.stage, Stage::Ended { .. }) => false,
+            Event::Join(peer) => {
                 if peer.user != self.started_by {
-                    self.stage = Stage::Talking;
+                    self.stage = Stage::Talking {
+                        answered_at: self.answered_at().or(Some(now)),
+                        ringing: self.kind == ConversationKind::Group && self.rings(),
+                    };
                 }
-                self.peers.retain(|other| other.device != peer.device);
-                self.peers.push(peer);
-                Outcome::Changed
+                match self.peers.iter_mut().find(|p| p.device == peer.device) {
+                    // It lost its connection for a while. Its relay credentials stay good.
+                    Some(back) => back.gone = None,
+                    None => {
+                        // A person is in a call with one device: joining on another moves the call there.
+                        self.peers.retain(|other| other.user != peer.user);
+                        self.peers.push(peer);
+                    }
+                }
+                true
             }
-            (_, Event::Leave { device, .. }) if self.has(&device) => {
+            Event::Leave { device, .. } if self.has(&device) => {
+                let over = self.ends_with_a_peer();
                 self.peers.retain(|peer| peer.device != device);
-                if self.peers.is_empty() {
-                    Outcome::Ended
-                } else {
-                    Outcome::Changed
+                if over || self.peers.is_empty() {
+                    self.end(now, Some(device));
                 }
+                true
             }
-            // The person called declines.
-            (Stage::Ringing, Event::Leave { user, .. })
-                if self.kind == ConversationKind::Direct && user != self.started_by =>
+            // Someone who is called declines.
+            Event::Leave { user, .. }
+                if self.rings() && user != self.started_by && !self.declined.contains(&user) =>
             {
-                self.peers.clear();
-                Outcome::Ended
+                self.declined.push(user);
+                if self.kind == ConversationKind::Direct {
+                    let caller = self.peers.first().map(|peer| peer.device);
+                    self.end(now, caller);
+                }
+                true
             }
-            (_, Event::Leave { .. }) => Outcome::Nothing,
+            Event::Leave { .. } => false,
+            Event::Sweep { online, allowed } => {
+                let before = self.peers.len();
+                self.peers.retain_mut(|peer| {
+                    peer.gone = (!online.contains(&peer.device)).then(|| peer.gone.unwrap_or(now));
+                    allowed.iter().any(|(device, _)| *device == peer.device)
+                        && peer.gone.is_none_or(|since| now - since < GRACE_MS)
+                });
+                let left = self.peers.len();
+                let expires = self.expires_at();
+                let over = left == 0
+                    || (expires > 0 && now >= expires)
+                    || (left < before && self.ends_with_a_peer());
+                if over {
+                    let writer = self.peers.iter().find(|peer| peer.gone.is_none());
+                    let writer = writer.map(|peer| peer.device);
+                    self.end(now, writer);
+                }
+                let mut rang_out = false;
+                if let Stage::Talking { ringing, .. } = &mut self.stage
+                    && now - self.started_at >= RING_MS
+                {
+                    rang_out = std::mem::take(ringing);
+                }
+                over || left < before || rang_out
+            }
+        };
+        self.revision += u64::from(changed);
+        changed
+    }
+
+    fn rings(&self) -> bool {
+        matches!(
+            self.stage,
+            Stage::Ringing | Stage::Talking { ringing: true, .. }
+        )
+    }
+
+    /// Only a group's or a channel's call goes on when somebody leaves, and only once it was answered.
+    fn ends_with_a_peer(&self) -> bool {
+        matches!(self.stage, Stage::Ringing) || self.kind == ConversationKind::Direct
+    }
+
+    fn end(&mut self, at: i64, note_by: Option<[u8; 32]>) {
+        self.stage = Stage::Ended {
+            answered_at: self.answered_at(),
+            at,
+            note_by,
+        };
+        // Their ways through the relay close with them.
+        self.peers.clear();
+    }
+
+    fn answered_at(&self) -> Option<i64> {
+        match self.stage {
+            Stage::Ringing => None,
+            Stage::Talking { answered_at, .. } | Stage::Ended { answered_at, .. } => answered_at,
         }
     }
 
-    /// The call as `device` sees it: only someone in it gets a way through the relay.
-    fn wire(&self, id: [u8; 16], device: &[u8; 32], relay: Option<&String>) -> protocol::Call {
+    fn expires_at(&self) -> i64 {
+        match self.stage {
+            Stage::Ringing => self.started_at + RING_MS,
+            Stage::Talking { .. } if self.longest > 0 => self.started_at + self.longest,
+            Stage::Talking { .. } | Stage::Ended { .. } => 0,
+        }
+    }
+
+    /// The call as one device sees it: only someone in it gets a way through the relay.
+    fn wire(
+        &self,
+        id: [u8; 16],
+        (device, user): Listener,
+        relay: Option<&String>,
+    ) -> protocol::Call {
         let ice_servers = relay
-            .zip(self.peers.iter().find(|peer| peer.device == *device))
+            .zip(self.peers.iter().find(|peer| peer.device == device))
             .map(|(address, peer)| {
                 vec![
                     protocol::IceServer {
@@ -110,12 +223,16 @@ impl Call {
                     },
                     protocol::IceServer {
                         urls: vec![format!("turn:{address}?transport=udp")],
-                        username: format!("{}:{}", hex(&id), hex(device)),
-                        credential: peer.password.clone(),
+                        username: format!("{}:{}", hex(&id), hex(&device)),
+                        credential: peer.pass.password.clone(),
                     },
                 ]
             })
             .unwrap_or_default();
+        let (ended_at, note_by) = match &self.stage {
+            Stage::Ended { at, note_by, .. } => (*at, note_by.map(|by| by.to_vec())),
+            _ => (0, None),
+        };
         protocol::Call {
             call_id: id.to_vec().into(),
             conversation_id: self.conversation.to_vec().into(),
@@ -131,7 +248,12 @@ impl Call {
                 })
                 .collect(),
             ice_servers,
-            ringing: self.stage == Stage::Ringing && self.kind != ConversationKind::Channel,
+            ringing: self.rings() && !self.declined.contains(&user),
+            answered_at: self.answered_at().unwrap_or(0),
+            ended_at,
+            note_by: note_by.unwrap_or_default().into(),
+            expires_at: self.expires_at(),
+            revision: self.revision,
         }
     }
 }
@@ -150,14 +272,14 @@ impl Calls {
         let _ = self.relay.set(address);
     }
 
-    /// The password and bandwidth of the TURN user "call:device".
-    pub(crate) fn credential(&self, username: &str) -> Option<(String, Arc<Mutex<Bucket>>)> {
+    /// What the TURN user "call:device" may use, while it is in the call.
+    pub(crate) fn pass(&self, username: &str) -> Option<Arc<Pass>> {
         let (call, device) = username.split_once(':')?;
         let device = unhex::<32>(device)?;
         let active = self.active_calls();
         let call = active.get(&unhex::<16>(call)?)?;
         let peer = call.peers.iter().find(|peer| peer.device == device)?;
-        Some((peer.password.clone(), Arc::clone(&call.bucket)))
+        Some(Arc::clone(&peer.pass))
     }
 
     /// The call, if it is one of this org.
@@ -168,16 +290,16 @@ impl Calls {
             .cloned()
     }
 
-    /// Applies an event and forgets the call if that ended it.
-    fn apply(&self, id: [u8; 16], event: Event) -> Option<(Outcome, Call)> {
+    /// Applies an event, and forgets the call if that ended it. The call as it now is, if it changed.
+    fn apply(&self, id: [u8; 16], event: Event, now: i64) -> Option<Call> {
         let mut active = self.active_calls();
         let call = active.get_mut(&id)?;
-        let outcome = call.on(event);
-        let now = call.clone();
-        if outcome == Outcome::Ended {
+        let changed = call.on(event, now);
+        let is = call.clone();
+        if matches!(is.stage, Stage::Ended { .. }) {
             active.remove(&id);
         }
-        Some((outcome, now))
+        changed.then_some(is)
     }
 }
 
@@ -185,62 +307,139 @@ fn no_call() -> Error {
     Error::not_found("There is no such call.")
 }
 
-/// The conversation's kind, for someone in it.
-async fn member(
-    app: &App,
-    user: [u8; 16],
-    conversation: [u8; 16],
-) -> Result<ConversationKind, Error> {
-    app.db
-        .read(move |c| Ok(conversations::joined(c, conversation, user)?.kind))
-        .await
+/// Every device that may be in the conversation's calls: of members in good standing.
+fn listeners(c: &Connection, conversation: [u8; 16]) -> Result<Vec<Listener>, Error> {
+    let mut statement = c.prepare_cached(
+        "SELECT d.id, u.id FROM conversation_members m
+         JOIN users u ON u.id = m.user_id JOIN devices d ON d.user_id = u.id
+         WHERE m.conversation_id = ?1 AND d.revoked_at IS NULL AND u.suspended = 0 AND u.removed_at IS NULL",
+    )?;
+    let rows = statement.query_map([conversation], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    Ok(rows.collect::<Result<_, _>>()?)
 }
 
-/// Tells every device of the conversation how the call now stands; `last` is what an ended call was.
-async fn announce(app: &App, id: [u8; 16], last: Call) -> Result<(), Error> {
+/// Tells every device of the conversation, and those that were just put out of the call, how it now stands; `last` is
+/// what an ended call was.
+async fn announce(app: &App, id: [u8; 16], last: Call, out: Vec<Listener>) -> Result<(), Error> {
     let conversation = last.conversation;
-    let devices = app
-        .db
-        .read(move |c| conversations::audience(c, conversation))
-        .await?;
+    let mut devices = app.db.read(move |c| listeners(c, conversation)).await?;
+    devices.extend(out);
+    devices.sort_unstable();
+    devices.dedup();
     // Read again under the lock, so that a later change is never overtaken by this one.
     let active = app.calls.active_calls();
     let call = active.get(&id).unwrap_or(&last);
     for device in devices {
         app.registry.push_device(
-            &device,
-            server_frame::Body::Call(call.wire(id, &device, app.calls.relay.get())),
+            &device.0,
+            server_frame::Body::Call(call.wire(id, device, app.calls.relay.get())),
         );
     }
     Ok(())
 }
 
-fn peer(s: &Session) -> Result<Peer, Error> {
-    Ok(Peer {
-        user: s.user,
-        device: s.device,
-        password: hex(&random::<16>()?),
-    })
+/// A device signed in: the calls going on in its conversations.
+pub(crate) async fn greet(app: &App, s: &Session) -> Result<(), Error> {
+    let calls: Vec<([u8; 16], Call)> = app
+        .calls
+        .active_calls()
+        .iter()
+        .filter(|(_, call)| call.org == s.org)
+        .map(|(id, call)| (*id, call.clone()))
+        .collect();
+    let me = (s.device, s.user);
+    for (id, call) in calls {
+        let conversation = call.conversation;
+        if app
+            .db
+            .read(move |c| listeners(c, conversation))
+            .await?
+            .contains(&me)
+        {
+            app.registry.push_device(
+                &s.device,
+                server_frame::Body::Call(call.wire(id, me, app.calls.relay.get())),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Applies the clock, lost connections and lost memberships to every call.
+pub async fn sweep(app: &App) -> Result<(), Error> {
+    let running: Vec<([u8; 16], Call)> = app
+        .calls
+        .active_calls()
+        .iter()
+        .map(|(id, call)| (*id, call.clone()))
+        .collect();
+    for (id, before) in running {
+        let conversation = before.conversation;
+        let allowed = app.db.read(move |c| listeners(c, conversation)).await?;
+        let online = before
+            .peers
+            .iter()
+            .map(|peer| peer.device)
+            .filter(|device| app.registry.device_online(device))
+            .collect();
+        let event = Event::Sweep {
+            online: &online,
+            allowed: &allowed,
+        };
+        if let Some(call) = app.calls.apply(id, event, app.now()) {
+            let out = before
+                .peers
+                .iter()
+                .filter(|peer| !call.has(&peer.device))
+                .map(|peer| (peer.device, peer.user))
+                .collect();
+            announce(app, id, call, out).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Runs [`sweep`] for as long as the server runs.
+pub async fn run(app: Arc<App>) {
+    let mut tick = tokio::time::interval(SWEEP_EVERY);
+    loop {
+        tick.tick().await;
+        if let Err(error) = sweep(&app).await {
+            log::error!("{error}");
+        }
+    }
 }
 
 pub async fn start_call(app: &Arc<App>, s: &Session, req: protocol::StartCall) -> Reply {
     app.rate("call", &s.user, per_minute(30))?;
     let conversation = id16(&req.conversation_id)?;
-    let kind = member(app, s.user, conversation).await?;
-    policy::require_on(
-        app,
-        s.org,
-        if req.video {
-            keys::CALLS_VIDEO
-        } else {
-            keys::CALLS_VOICE
-        },
-    )
-    .await?;
-    if kind != ConversationKind::Direct {
-        policy::require_who(app, s, keys::CALLS_WHO_MAY_START_GROUP_CALLS).await?;
+    let user = s.user;
+    let (kind, protection) = app
+        .db
+        .read(move |c| {
+            let room = conversations::joined(c, conversation, user)?;
+            Ok((room.kind, room.protection))
+        })
+        .await?;
+    if protection == Protection::ServerReadable {
+        return Err(Error::bad_request(
+            "Calls are always end-to-end encrypted, so a channel the server can read has none.",
+        ));
     }
+    let (switch, off) = if req.video {
+        (keys::CALLS_VIDEO, "Video calls are turned off in this org.")
+    } else {
+        (keys::CALLS_VOICE, "Voice calls are turned off in this org.")
+    };
     let policy = policy::of(app, s.org).await?;
+    if !policy.flag(switch) {
+        return Err(Error::policy(switch, off));
+    }
+    let may_start = kind == ConversationKind::Direct
+        || policy
+            .who(keys::CALLS_WHO_MAY_START_GROUP_CALLS)
+            .allows(s.role);
+    let me = (s.device, s.user);
     let (id, started) = {
         let mut active = app.calls.active_calls();
         if let Some((id, call)) = active
@@ -249,9 +448,15 @@ pub async fn start_call(app: &Arc<App>, s: &Session, req: protocol::StartCall) -
         {
             return Ok(server_frame::Body::Call(call.wire(
                 *id,
-                &s.device,
+                me,
                 app.calls.relay.get(),
             )));
+        }
+        if !may_start {
+            return Err(Error::policy(
+                keys::CALLS_WHO_MAY_START_GROUP_CALLS,
+                "Your role may not start group calls in this org.",
+            ));
         }
         let running = active.values().filter(|call| call.org == s.org).count();
         if running as i64 >= policy.number(keys::CALLS_MAX_CONCURRENT) {
@@ -260,6 +465,8 @@ pub async fn start_call(app: &Arc<App>, s: &Session, req: protocol::StartCall) -
                 "As many calls are running as this org allows.",
             ));
         }
+        let id = crate::app::random()?;
+        let bucket = Bucket::new(policy.number(keys::CALLS_RELAY_BANDWIDTH_BPS));
         let call = Call {
             org: s.org,
             conversation,
@@ -267,21 +474,30 @@ pub async fn start_call(app: &Arc<App>, s: &Session, req: protocol::StartCall) -
             video: req.video,
             started_at: app.now(),
             started_by: s.user,
-            // Channels don't ring.
+            longest: policy.number(keys::CALLS_MAX_DURATION_MS),
+            revision: 1,
             stage: if kind == ConversationKind::Channel {
-                Stage::Talking
+                Stage::Talking {
+                    answered_at: None,
+                    ringing: false,
+                }
             } else {
                 Stage::Ringing
             },
-            peers: vec![peer(s)?],
-            bucket: Bucket::new(policy.number(keys::CALLS_RELAY_BANDWIDTH_BPS)),
+            declined: Vec::new(),
+            peers: vec![Peer {
+                user: s.user,
+                device: s.device,
+                pass: Pass::new(id, &bucket)?,
+                gone: None,
+            }],
+            bucket,
         };
-        let id = random()?;
         active.insert(id, call.clone());
         (id, call)
     };
-    let reply = started.wire(id, &s.device, app.calls.relay.get());
-    announce(app, id, started).await?;
+    let reply = started.wire(id, me, app.calls.relay.get());
+    announce(app, id, started, Vec::new()).await?;
     Ok(server_frame::Body::Call(reply))
 }
 
@@ -289,24 +505,33 @@ pub async fn join_call(app: &Arc<App>, s: &Session, req: protocol::JoinCall) -> 
     app.rate("call", &s.user, per_minute(30))?;
     let id = id16(&req.call_id)?;
     let call = app.calls.find(s.org, id).ok_or_else(no_call)?;
-    member(app, s.user, call.conversation).await?;
+    let (user, me) = (s.user, (s.device, s.user));
+    app.db
+        .read(move |c| conversations::joined(c, call.conversation, user).map(drop))
+        .await?;
     let most = policy::of(app, s.org)
         .await?
         .number(keys::CALLS_MAX_PARTICIPANTS);
-    let joined = {
+    let (joined, reply) = {
         let mut active = app.calls.active_calls();
         let call = active.get_mut(&id).ok_or_else(no_call)?;
-        if !call.has(&s.device) && call.peers.len() as i64 >= most {
+        let others = call.peers.iter().filter(|peer| peer.user != s.user).count();
+        if others as i64 >= most {
             return Err(Error::policy(
                 keys::CALLS_MAX_PARTICIPANTS,
                 "This call is full.",
             ));
         }
-        call.on(Event::Join(peer(s)?));
-        call.clone()
+        let peer = Peer {
+            user: s.user,
+            device: s.device,
+            pass: Pass::new(id, &call.bucket)?,
+            gone: None,
+        };
+        call.on(Event::Join(peer), app.now());
+        (call.clone(), call.wire(id, me, app.calls.relay.get()))
     };
-    let reply = joined.wire(id, &s.device, app.calls.relay.get());
-    announce(app, id, joined).await?;
+    announce(app, id, joined, Vec::new()).await?;
     Ok(server_frame::Body::Call(reply))
 }
 
@@ -314,23 +539,23 @@ pub async fn leave_call(app: &Arc<App>, s: &Session, req: protocol::LeaveCall) -
     let id = id16(&req.call_id)?;
     // Leaving a call that has ended is already done.
     if let Some(call) = app.calls.find(s.org, id) {
-        member(app, s.user, call.conversation).await?;
-        if let Some((outcome, call)) = app.calls.apply(
-            id,
-            Event::Leave {
-                user: s.user,
-                device: s.device,
-            },
-        ) && outcome != Outcome::Nothing
-        {
-            announce(app, id, call).await?;
+        let user = s.user;
+        app.db
+            .read(move |c| conversations::joined(c, call.conversation, user).map(drop))
+            .await?;
+        let event = Event::Leave {
+            user,
+            device: s.device,
+        };
+        if let Some(call) = app.calls.apply(id, event, app.now()) {
+            announce(app, id, call, Vec::new()).await?;
         }
     }
     Ok(server_frame::Body::Ack(protocol::Ack {}))
 }
 
 pub async fn call_signal(app: &Arc<App>, s: &Session, req: protocol::CallSignal) -> Reply {
-    app.rate("signal", &s.user, per_minute(600))?;
+    app.rate("signal", &s.user, per_minute(1200))?;
     if req.sealed.len() > SIGNAL_MAX {
         return Err(Error::too_large("A call signal may be at most 64 KiB."));
     }
@@ -345,40 +570,353 @@ pub async fn call_signal(app: &Arc<App>, s: &Session, req: protocol::CallSignal)
         .find(s.org, id)
         .filter(|call| call.has(&s.device) && call.has(&to))
         .ok_or_else(no_call)?;
-    member(app, s.user, call.conversation).await?;
+    let user = s.user;
+    app.db
+        .read(move |c| conversations::joined(c, call.conversation, user).map(drop))
+        .await?;
     let signal = protocol::CallSignal {
         call_id: req.call_id,
         device_id: s.device.to_vec().into(),
         sealed: req.sealed,
+        epoch: req.epoch,
     };
     app.registry
         .push_device(&to, server_frame::Body::CallSignal(signal));
     Ok(server_frame::Body::Ack(protocol::Ack {}))
 }
 
-/// The device's last socket closed: it is out of every call it was in.
-pub(crate) async fn device_left(app: &App, device: &[u8; 32]) {
-    let held: Vec<([u8; 16], [u8; 16])> = app
-        .calls
-        .active_calls()
-        .iter()
-        .filter_map(|(id, call)| {
-            Some((
-                *id,
-                call.peers.iter().find(|peer| peer.device == *device)?.user,
-            ))
-        })
-        .collect();
-    for (id, user) in held {
-        if let Some((_, call)) = app.calls.apply(
-            id,
-            Event::Leave {
-                user,
-                device: *device,
-            },
-        ) && let Err(error) = announce(app, id, call).await
-        {
-            log::error!("{error}");
+#[cfg(test)]
+impl Calls {
+    /// A call that `devices` are in, each of a user of its own, for tests of the relay. Returns their credentials.
+    pub(crate) fn with(
+        &self,
+        id: [u8; 16],
+        bits_per_second: i64,
+        devices: &[[u8; 32]],
+    ) -> Vec<(String, String)> {
+        let bucket = Bucket::new(bits_per_second);
+        let mut call = tests::call(ConversationKind::Channel, &bucket);
+        call.peers = devices
+            .iter()
+            .map(|device| tests::peer(id, device[0], device[0], &bucket))
+            .collect();
+        let credentials = call.peers.iter().map(|peer| {
+            (
+                format!("{}:{}", hex(&id), hex(&peer.device)),
+                peer.pass.password.clone(),
+            )
+        });
+        let credentials = credentials.collect();
+        self.active_calls().insert(id, call);
+        credentials
+    }
+
+    pub(crate) fn drop_out(&self, id: [u8; 16], device: [u8; 32]) {
+        let user = [device[0]; 16];
+        self.apply(id, Event::Leave { user, device }, 0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ConversationKind::{Channel, Direct, Group};
+
+    const LONGEST: i64 = 600_000;
+
+    pub(super) fn peer(call: [u8; 16], user: u8, device: u8, bucket: &Arc<Mutex<Bucket>>) -> Peer {
+        Peer {
+            user: [user; 16],
+            device: [device; 32],
+            pass: Pass::new(call, bucket).unwrap(),
+            gone: None,
         }
+    }
+
+    /// Started by user 1 on device 1.
+    pub(super) fn call(kind: ConversationKind, bucket: &Arc<Mutex<Bucket>>) -> Call {
+        Call {
+            org: [0; 16],
+            conversation: [0; 16],
+            kind,
+            video: false,
+            started_at: 0,
+            started_by: [1; 16],
+            longest: LONGEST,
+            revision: 1,
+            stage: if kind == Channel {
+                Stage::Talking {
+                    answered_at: None,
+                    ringing: false,
+                }
+            } else {
+                Stage::Ringing
+            },
+            declined: Vec::new(),
+            peers: vec![peer([0; 16], 1, 1, bucket)],
+            bucket: Arc::clone(bucket),
+        }
+    }
+
+    /// A user on a device, or the clock with the devices online and those still in the conversation.
+    enum Do {
+        Join(u8, u8),
+        Leave(u8, u8),
+        Clock(i64, &'static [u8], &'static [u8]),
+    }
+
+    /// The call in one line: its stage, then who is in it, or who writes the note.
+    fn line(call: &Call) -> String {
+        let devices: Vec<u8> = call.peers.iter().map(|peer| peer.device[0]).collect();
+        match &call.stage {
+            Stage::Ringing if call.declined.is_empty() => format!("ringing {devices:?}"),
+            Stage::Ringing => format!("ringing {devices:?} -{}", call.declined.len()),
+            Stage::Talking {
+                answered_at: None, ..
+            } => format!("open {devices:?}"),
+            Stage::Talking { ringing: true, .. } => format!("talking {devices:?}, ringing"),
+            Stage::Talking { .. } => format!("talking {devices:?}"),
+            Stage::Ended {
+                answered_at,
+                note_by,
+                ..
+            } => format!(
+                "{} by {}",
+                answered_at.map_or("missed", |_| "ended"),
+                note_by.map_or(0, |device| device[0])
+            ),
+        }
+    }
+
+    #[test]
+    fn every_way_a_call_goes() {
+        use Do::{Clock, Join, Leave};
+        const ALL: &[u8] = &[1, 2, 3, 4];
+        let rows: &[(&str, ConversationKind, &[Do], &str)] = &[
+            ("rings", Direct, &[], "ringing [1]"),
+            ("a channel does not ring", Channel, &[], "open [1]"),
+            ("answered", Direct, &[Join(2, 2)], "talking [1, 2]"),
+            (
+                "the caller's other device joins: still ringing",
+                Direct,
+                &[Join(1, 4)],
+                "ringing [4]",
+            ),
+            (
+                "answered on two devices: the last one has it",
+                Direct,
+                &[Join(2, 2), Join(2, 3)],
+                "talking [1, 3]",
+            ),
+            (
+                "the device that lost it leaves: nothing",
+                Direct,
+                &[Join(2, 2), Join(2, 3), Leave(2, 2)],
+                "talking [1, 3]",
+            ),
+            (
+                "joining twice is once",
+                Direct,
+                &[Join(2, 2), Join(2, 2)],
+                "talking [1, 2]",
+            ),
+            ("declined", Direct, &[Leave(2, 2)], "missed by 1"),
+            ("cancelled", Direct, &[Leave(1, 1)], "missed by 1"),
+            ("cancelled in a group", Group, &[Leave(1, 1)], "missed by 1"),
+            (
+                "one of a group declines",
+                Group,
+                &[Leave(2, 2)],
+                "ringing [1] -1",
+            ),
+            (
+                "twice is once",
+                Group,
+                &[Leave(2, 2), Leave(2, 3)],
+                "ringing [1] -1",
+            ),
+            (
+                "the caller's other device can't decline",
+                Direct,
+                &[Leave(1, 4)],
+                "ringing [1]",
+            ),
+            ("hung up", Direct, &[Join(2, 2), Leave(1, 1)], "ended by 1"),
+            (
+                "a group goes on",
+                Group,
+                &[Join(2, 2), Leave(1, 1)],
+                "talking [2], ringing",
+            ),
+            (
+                "a group stops ringing when its time is up",
+                Group,
+                &[Join(2, 2), Clock(RING_MS, ALL, ALL)],
+                "talking [1, 2]",
+            ),
+            (
+                "late decliners of a group are heard",
+                Group,
+                &[Join(2, 2), Leave(3, 3), Leave(3, 3)],
+                "talking [1, 2], ringing",
+            ),
+            (
+                "until the last leaves",
+                Group,
+                &[Join(2, 2), Leave(1, 1), Leave(2, 2)],
+                "ended by 2",
+            ),
+            (
+                "a channel with nobody else",
+                Channel,
+                &[Leave(1, 1)],
+                "missed by 1",
+            ),
+            (
+                "just before it rang out",
+                Direct,
+                &[Clock(RING_MS - 1, ALL, ALL)],
+                "ringing [1]",
+            ),
+            (
+                "rang out",
+                Direct,
+                &[Clock(RING_MS, ALL, ALL)],
+                "missed by 1",
+            ),
+            (
+                "rang out in a group",
+                Group,
+                &[Clock(RING_MS, ALL, ALL)],
+                "missed by 1",
+            ),
+            (
+                "answered calls don't ring out",
+                Direct,
+                &[Join(2, 2), Clock(RING_MS, ALL, ALL)],
+                "talking [1, 2]",
+            ),
+            (
+                "the longest call",
+                Group,
+                &[Join(2, 2), Clock(LONGEST, ALL, ALL)],
+                "ended by 1",
+            ),
+            (
+                "the longest call, in an empty channel",
+                Channel,
+                &[Clock(LONGEST, ALL, ALL)],
+                "missed by 1",
+            ),
+            (
+                "a lost connection may come back",
+                Direct,
+                &[
+                    Join(2, 2),
+                    Clock(0, &[1], ALL),
+                    Clock(GRACE_MS - 1, &[1], ALL),
+                ],
+                "talking [1, 2]",
+            ),
+            (
+                "and does",
+                Direct,
+                &[
+                    Join(2, 2),
+                    Clock(0, &[1], ALL),
+                    Clock(9, ALL, ALL),
+                    Clock(GRACE_MS, &[1], ALL),
+                ],
+                "talking [1, 2]",
+            ),
+            (
+                "or not",
+                Direct,
+                &[Join(2, 2), Clock(0, &[1], ALL), Clock(GRACE_MS, &[1], ALL)],
+                "ended by 1",
+            ),
+            (
+                "or not, in a group",
+                Group,
+                &[
+                    Join(2, 2),
+                    Join(3, 3),
+                    Clock(0, &[1, 3], ALL),
+                    Clock(GRACE_MS, &[1, 3], ALL),
+                ],
+                "talking [1, 3], ringing",
+            ),
+            (
+                "the caller is lost while it rings",
+                Direct,
+                &[Clock(0, &[], ALL), Clock(GRACE_MS, &[], ALL)],
+                "missed by 0",
+            ),
+            (
+                "everyone is lost",
+                Group,
+                &[Join(2, 2), Clock(0, &[], ALL), Clock(GRACE_MS, &[], ALL)],
+                "ended by 0",
+            ),
+            (
+                "removed from the conversation",
+                Group,
+                &[Join(2, 2), Join(3, 3), Clock(0, ALL, &[1, 3])],
+                "talking [1, 3], ringing",
+            ),
+            (
+                "removed from the org, one to one",
+                Direct,
+                &[Join(2, 2), Clock(0, ALL, &[1])],
+                "ended by 1",
+            ),
+            (
+                "what has ended stays so",
+                Direct,
+                &[Leave(1, 1), Join(2, 2), Clock(1, ALL, ALL)],
+                "missed by 1",
+            ),
+        ];
+        let bucket = Bucket::new(1);
+        for (name, kind, steps, expected) in rows {
+            let mut call = call(*kind, &bucket);
+            for step in *steps {
+                let (before, was) = (line(&call), call.revision);
+                let changed = match *step {
+                    Join(user, device) => {
+                        call.on(Event::Join(peer([0; 16], user, device, &bucket)), 5)
+                    }
+                    Leave(user, device) => call.on(
+                        Event::Leave {
+                            user: [user; 16],
+                            device: [device; 32],
+                        },
+                        5,
+                    ),
+                    Clock(now, online, allowed) => call.on(
+                        Event::Sweep {
+                            online: &online.iter().map(|d| [*d; 32]).collect(),
+                            allowed: &allowed
+                                .iter()
+                                .map(|d| ([*d; 32], [0; 16]))
+                                .collect::<Vec<_>>(),
+                        },
+                        now,
+                    ),
+                };
+                assert!(changed || line(&call) == before, "{name}: a silent change");
+                assert_eq!(call.revision, was + u64::from(changed), "{name}");
+            }
+            assert_eq!(line(&call), *expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_connection_that_comes_back_keeps_its_way_through_the_relay() {
+        let bucket = Bucket::new(1);
+        let mut call = call(Direct, &bucket);
+        let first = call.peers[0].pass.password.clone();
+        call.on(Event::Join(peer([0; 16], 1, 1, &bucket)), 5);
+        assert_eq!(call.peers[0].pass.password, first);
     }
 }

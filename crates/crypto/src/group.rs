@@ -3,6 +3,7 @@
 
 use std::collections::BTreeSet;
 
+use ed25519_dalek::Signer as _;
 use oniontato_protocol::{Content, context};
 use openmls::prelude::{
     tls_codec::{Deserialize as _, Serialize as _},
@@ -12,7 +13,10 @@ use openmls_basic_credential::SignatureKeyPair;
 use prost::{Message, encoding::encoded_len_varint};
 use zeroize::Zeroizing;
 
-use crate::{CallKey, Core, Error, MemberDevice, Result, identity::verify_device_cert};
+use crate::{
+    CallKey, Core, Error, MemberDevice, Result,
+    identity::{signed_input, verify, verify_device_cert},
+};
 
 /// 0x004D: X-Wing hybrid post-quantum KEM, ChaCha20-Poly1305, SHA-256, Ed25519.
 const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519;
@@ -32,6 +36,36 @@ pub struct PendingCommit {
     /// Empty when nobody was added.
     pub welcome: Vec<u8>,
     pub welcome_device_ids: Vec<Vec<u8>>,
+}
+
+/// Where one call signal belongs. All of it is signed, so none can be moved elsewhere.
+#[derive(Clone, Copy, Debug)]
+pub struct CallRoute<'a> {
+    pub conversation: [u8; 16],
+    pub call: [u8; 16],
+    pub epoch: u64,
+    /// Device ids.
+    pub from: &'a [u8],
+    pub to: &'a [u8],
+}
+
+impl CallRoute<'_> {
+    fn input(&self, content: &[u8]) -> Result<Vec<u8>> {
+        let device = |id: &[u8]| {
+            <[u8; 32]>::try_from(id).map_err(|_| Error::InvalidInput("device id length"))
+        };
+        Ok(signed_input(
+            context::CALL_SIGNAL,
+            &[
+                &self.call,
+                &self.conversation,
+                &self.epoch.to_be_bytes(),
+                &device(self.from)?,
+                &device(self.to)?,
+                content,
+            ],
+        ))
+    }
 }
 
 #[derive(Debug)]
@@ -413,6 +447,27 @@ impl Core {
             .ok()
             .flatten()
             .map(|group| group.epoch().as_u64())
+    }
+
+    /// This device's signature over one signal of a call.
+    pub fn sign_call_signal(&self, route: &CallRoute, content: &[u8]) -> Result<Vec<u8>> {
+        let signature = self.device_key()?.sign(&route.input(content)?);
+        Ok(signature.to_bytes().to_vec())
+    }
+
+    /// Checks that `route.from` signed this, with the key its leaf of the conversation's group has now. A device that
+    /// isn't in the group signs nothing here, whatever anyone says about it.
+    pub fn verify_call_signal(
+        &self,
+        route: &CallRoute,
+        content: &[u8],
+        signature: &[u8],
+    ) -> Result<()> {
+        let group = self.group(route.conversation)?;
+        let key = leaves(&group)
+            .take(route.from)
+            .ok_or(Error::Crypto("not a device of the group"))?;
+        verify(&key, &route.input(content)?, signature)
     }
 
     /// From the current epoch: both ends of a signal must be in the same one.

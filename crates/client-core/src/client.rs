@@ -188,7 +188,17 @@ async fn run(
                     engine.emit.problem(error);
                 }
             }
-            Input::Event(event) => engine.apply(event),
+            Input::Event(event) => {
+                // Removed, suspended or revoked: the server can no longer tell us that our call is over.
+                if let Event::Change(
+                    account,
+                    Change::Connection(state::Connection::Refused { .. }),
+                ) = &event
+                {
+                    engine.job(*account, OrgAction::EndCall);
+                }
+                engine.apply(event);
+            }
             Input::Start(account) => {
                 engine.order.push(account);
                 if let Err(error) = engine.save_order().and_then(|()| engine.start(account)) {
@@ -207,7 +217,7 @@ impl Engine {
     }
 
     fn load(&mut self) -> Result<(), Error> {
-        let settings = match self.local.read(Table::Meta, b"settings")? {
+        let mut settings = match self.local.read(Table::Meta, b"settings")? {
             // Privacy, show text, read receipts, then the device's name.
             Some(bytes) if bytes.len() >= 3 => LocalSettings {
                 privacy: if bytes[0] == 1 {
@@ -218,6 +228,7 @@ impl Engine {
                 notifications_show_text: bytes[1] == 1,
                 read_receipts: bytes[2] == 1,
                 device_name: String::from_utf8_lossy(&bytes[3..]).into_owned(),
+                ..LocalSettings::default()
             },
             _ => LocalSettings {
                 read_receipts: true,
@@ -225,6 +236,9 @@ impl Engine {
                 ..LocalSettings::default()
             },
         };
+        if let Some(chosen) = self.local.read(Table::Meta, b"call_devices")? {
+            settings.call_devices = features::calls::chosen(&chosen)?;
+        }
         self.apply(Event::Settings(settings));
         let order = self
             .local
@@ -265,6 +279,9 @@ impl Engine {
             states: self.publish.subscribe(),
             sending: tokio::sync::Mutex::default(),
             call: tokio::sync::Mutex::default(),
+            call_keys: Mutex::default(),
+            call_numbers: Mutex::default(),
+            new_call_key: Arc::default(),
         });
         let loaded = join::load(&ctx, &facts)?;
         self.apply(Event::Account(Box::new(loaded)));
@@ -314,6 +331,12 @@ impl Engine {
                     0,
                     &[&flags[..], s.device_name.as_bytes()].concat(),
                 )?;
+                let chosen = features::calls::chosen_bytes(&s.call_devices)?;
+                self.local.write(Table::Meta, b"call_devices", 0, &chosen)?;
+                let call = self.publish.borrow().call.as_ref().map(|c| c.account);
+                if let Some(account) = call {
+                    self.job(account, OrgAction::UseCallDevices);
+                }
             }
             Action::OpenInvite { link } => self.attempt(async move {
                 emit.send(join::preview(link).await.map_or_else(failed, Event::Join));
@@ -436,7 +459,10 @@ async fn work(ctx: Arc<Ctx>, mut jobs: mpsc::UnboundedReceiver<Job>) {
 async fn do_job(ctx: &Arc<Ctx>, job: Job) -> Result<(), Error> {
     use OrgAction as A;
     match job {
-        Job::Connected(challenge, session) => join::connected(ctx, *challenge, *session).await,
+        Job::Connected(challenge, session) => {
+            features::calls::connected(ctx).await;
+            join::connected(ctx, *challenge, *session).await
+        }
         Job::Push(body) => push(ctx, *body).await,
         Job::Action(action) => match action {
             A::Open(OrgPage::Conversation(conversation)) => messages::open(ctx, conversation),

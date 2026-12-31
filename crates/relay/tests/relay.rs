@@ -594,17 +594,16 @@ async fn a_hostile_visitor_is_bounded() {
     assert!(world.try_visit("potato", b"http/1.1").await.is_err());
     drop(held);
 
-    // Five connections are all one address gets; the tunnel is one of them.
-    let mut open = Vec::new();
-    for _ in 0..4 {
-        open.push(TcpStream::connect(world.address).await.unwrap());
+    // Five connections are all one address gets; the tunnel is one of them. The relay takes them side by side, so any
+    // one of these may be the one too many.
+    let mut open = tokio::task::JoinSet::new();
+    for _ in 0..5 {
+        open.spawn(closed(TcpStream::connect(world.address).await.unwrap()));
     }
-    let extra = TcpStream::connect(world.address).await.unwrap();
-    let started = tokio::time::Instant::now();
-    assert!(closed(extra).await);
+    let refused = timeout(Duration::from_secs(5), open.join_next()).await;
     assert!(
-        started.elapsed() < Duration::from_secs(5),
-        "turned away at once"
+        refused.expect("turned away at once").unwrap().unwrap(),
+        "closed by the relay"
     );
 }
 

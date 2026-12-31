@@ -227,6 +227,10 @@ const ROWS: &[(&str, &str)] = &[
         "Keep server-readable history",
         "retention.readable_history_days",
     ),
+    (
+        "Keep unanswered join requests",
+        "retention.join_request_days",
+    ),
     ("Last seen stored", "retention.last_seen"),
     (
         "Audit log; how long kept",

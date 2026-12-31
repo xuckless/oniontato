@@ -7,12 +7,16 @@ use oniontato_policy::{DAY_MS, keys};
 use rusqlite::params;
 
 use crate::app::App;
-use crate::{Error, approvals, audit, backup, files, members, policy};
+use crate::{Error, audit, backup, files, members, policy};
 
 const EVERY: Duration = Duration::from_secs(60);
 
 /// What each retention setting, in days, deletes from one org (`?1`) once older than the cutoff (`?2`).
-const RETENTION: [(&str, &str); 3] = [
+const RETENTION: [(&str, &str); 4] = [
+    (
+        keys::RETENTION_JOIN_REQUEST_DAYS,
+        "DELETE FROM approvals WHERE org_id = ?1 AND created_at < ?2",
+    ),
     (
         keys::RETENTION_UNDELIVERED_DAYS,
         "DELETE FROM mailbox WHERE created_at < ?2 AND device_id IN (SELECT id FROM devices WHERE org_id = ?1)",
@@ -47,7 +51,6 @@ pub async fn once(app: &Arc<App>) -> Result<(), Error> {
                 "DELETE FROM files WHERE expires_at <= ?1 OR (ready = 0 AND created_at <= ?2)",
                 [now, now - DAY_MS],
             )?;
-            approvals::expire(c, now)?;
             c.execute("DELETE FROM file_usage WHERE day < ?1", [now / DAY_MS])?;
             Ok(())
         })

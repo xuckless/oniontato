@@ -102,8 +102,14 @@ async fn serve(
         let frame = tokio::select! {
             () = sleep_until(deadline) => break,
             pushed = conn.pushed() => match (pushed, &conn) {
+                // The offer or the decision, which is all a waiting device is sent: it may sign in from here on, so
+                // that its answer can't overtake the change.
+                (Some(Outbound::Frame(frame)), Conn::Linking(greeting, ..) | Conn::Waiting(greeting, ..)) => {
+                    conn = Conn::Greeted(greeting.clone());
+                    *frame
+                }
                 (Some(Outbound::Frame(frame)), _) => *frame,
-                // The offer or decision was delivered; the device now signs in.
+                // It was let go without one.
                 (None, Conn::Linking(greeting, ..) | Conn::Waiting(greeting, ..)) => {
                     conn = Conn::Greeted(greeting.clone());
                     continue;

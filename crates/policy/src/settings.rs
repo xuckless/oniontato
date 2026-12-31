@@ -6,7 +6,7 @@ use crate::{
 };
 
 settings! {
-    ORG_NAME = "org.name", Joining, Server, false,
+    ORG_NAME = "org.name", Joining, Server, true,
         "Org name",
         "The name people see for this org.",
         Kind::Text { max_chars: 64 }, DefaultValue::Text("");
@@ -18,7 +18,7 @@ settings! {
         "Banner",
         "The picture shown at the top of the org.",
         Kind::Picture, DefaultValue::Text("");
-    ORG_DESCRIPTION = "org.description", Joining, Server, false,
+    ORG_DESCRIPTION = "org.description", Joining, Server, true,
         "Description",
         "A short text about what this org is for.",
         Kind::Text { max_chars: 500 }, DefaultValue::Text("");
@@ -50,7 +50,7 @@ settings! {
         "Uses per invite",
         "How many people can join with one invite link.",
         Kind::Number { min: 1, max: 1000, unit: Unit::Count }, DefaultValue::Number(1);
-    JOINING_OPEN_INVITES_PER_MEMBER = "joining.open_invites_per_member", Joining, Server, false,
+    JOINING_OPEN_INVITES_PER_MEMBER = "joining.open_invites_per_member", Joining, Server, true,
         "Open invites per member",
         "How many unused invites one member can have; 0 means no limit.",
         Kind::Number { min: 0, max: 1000, unit: Unit::Count }, DefaultValue::Number(10);
@@ -66,23 +66,23 @@ settings! {
         "Allowed email domains",
         "Only these email domains may join, separated by commas; empty turns this off.",
         Kind::Text { max_chars: 2000 }, DefaultValue::Text("");
-    JOINING_GUESTS_ALLOWED = "joining.guests_allowed", Joining, Server, false,
+    JOINING_GUESTS_ALLOWED = "joining.guests_allowed", Joining, Server, true,
         "Guests allowed",
         "Lets people join for a limited time with fewer rights.",
         Kind::Flag, DefaultValue::Flag(false);
-    JOINING_GUEST_TTL_DAYS = "joining.guest_ttl_days", Joining, Server, false,
+    JOINING_GUEST_TTL_DAYS = "joining.guest_ttl_days", Joining, Server, true,
         "Guest lifetime",
         "How long a guest account lasts.",
         Kind::Number { min: 1, max: 365, unit: Unit::Days }, DefaultValue::Number(7);
-    JOINING_RESERVED_USERNAMES = "joining.reserved_usernames", Joining, Server, false,
+    JOINING_RESERVED_USERNAMES = "joining.reserved_usernames", Joining, Server, true,
         "Reserved usernames",
         "Names nobody can register, separated by commas.",
         Kind::Text { max_chars: 4000 }, DefaultValue::Text("admin,administrator,owner,system,support,everyone,here");
-    JOINING_CHANGE_DISPLAY_NAME = "joining.change_display_name", Joining, Server, false,
+    JOINING_CHANGE_DISPLAY_NAME = "joining.change_display_name", Joining, Server, true,
         "Members may change display name",
         "Lets members change the name others see.",
         Kind::Flag, DefaultValue::Flag(true);
-    JOINING_CHANGE_AVATAR = "joining.change_avatar", Joining, Server, false,
+    JOINING_CHANGE_AVATAR = "joining.change_avatar", Joining, Server, true,
         "Members may change avatar",
         "Lets members change their picture.",
         Kind::Flag, DefaultValue::Flag(true);
@@ -386,11 +386,11 @@ settings! {
         "Oldest app version allowed",
         "Apps older than this version are refused; empty allows all.",
         Kind::Text { max_chars: 32 }, DefaultValue::Text("");
-    SECURITY_ALLOWED_IPS = "security.allowed_ips", Security, Server, false,
+    SECURITY_ALLOWED_IPS = "security.allowed_ips", Security, Server, true,
         "Allowed IP ranges",
         "Only these address ranges can connect, separated by commas; empty allows all.",
         Kind::Text { max_chars: 4000 }, DefaultValue::Text("");
-    SECURITY_BLOCKED_IPS = "security.blocked_ips", Security, Server, false,
+    SECURITY_BLOCKED_IPS = "security.blocked_ips", Security, Server, true,
         "Blocked IP ranges",
         "These address ranges cannot connect, separated by commas.",
         Kind::Text { max_chars: 4000 }, DefaultValue::Text("");
@@ -418,6 +418,10 @@ settings! {
         "Keep server-readable history",
         "Days the server keeps messages in server-readable channels.",
         Kind::Number { min: 1, max: 3650, unit: Unit::Days }, DefaultValue::Number(365);
+    RETENTION_JOIN_REQUEST_DAYS = "retention.join_request_days", Retention, Server, true,
+        "Keep unanswered join requests",
+        "Days until a request to join, or to add a device, that no admin answered is deleted.",
+        Kind::Number { min: 1, max: 365, unit: Unit::Days }, DefaultValue::Number(30);
     RETENTION_LAST_SEEN = "retention.last_seen", Retention, Server, false,
         "Store last seen",
         "Remembers when each member was last online.",

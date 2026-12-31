@@ -4,7 +4,6 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use oniontato_policy::DAY_MS;
 use oniontato_protocol::{self as protocol, Role, server_frame};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use tokio::sync::mpsc;
@@ -15,9 +14,8 @@ use crate::members::{self, Newcomer};
 use crate::session::Session;
 use crate::{Error, Reply, audit, conversations, devices, policy};
 
-/// Open requests in one org, and how long one stays.
+/// Open requests in one org. How long one stays is `retention.join_request_days`.
 const MOST: i64 = 200;
-const KEEP_MS: i64 = 30 * DAY_MS;
 
 type Waiting = HashMap<u64, ([u8; 32], mpsc::Sender<Outbound>)>;
 
@@ -136,15 +134,6 @@ pub(crate) fn insert(
             now,
             org
         ],
-    )?;
-    Ok(())
-}
-
-/// Drops what no admin answered in time.
-pub(crate) fn expire(c: &Connection, now: i64) -> Result<(), Error> {
-    c.execute(
-        "DELETE FROM approvals WHERE created_at < ?1",
-        [now - KEEP_MS],
     )?;
     Ok(())
 }

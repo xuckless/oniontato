@@ -6005,8 +6005,10 @@ dependencies = [
  "parallax-system",
  "parallax-tray-icon",
  "reqwest",
+ "rustix 1.1.7",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

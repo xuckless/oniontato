@@ -2,10 +2,12 @@
 
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
 
 use rusqlite::Connection;
 
 use crate::Error;
+use crate::stats::Recent;
 
 /// Applied once, in order, when the database is new. Raise `SCHEMA_VERSION` and add a step to change it later.
 const SCHEMA: [&str; 2] = [
@@ -17,6 +19,8 @@ const SCHEMA_VERSION: i64 = 1;
 #[derive(Clone)]
 pub struct Db {
     conn: Arc<Mutex<Connection>>,
+    /// How long the latest writes took, waiting for the one before included.
+    pub(crate) writes: Arc<Recent>,
 }
 
 impl Db {
@@ -63,6 +67,7 @@ impl Db {
         }
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            writes: Arc::default(),
         })
     }
 
@@ -88,11 +93,13 @@ impl Db {
         f: impl FnOnce(&Connection) -> Result<T, Error> + Send + 'static,
     ) -> Result<T, Error> {
         let conn = Arc::clone(&self.conn);
+        let (writes, asked) = (Arc::clone(&self.writes), Instant::now());
         tokio::task::spawn_blocking(move || {
             let mut conn = conn.lock().unwrap_or_else(PoisonError::into_inner);
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let value = f(&tx)?;
             tx.commit()?;
+            writes.add(asked.elapsed());
             Ok(value)
         })
         .await

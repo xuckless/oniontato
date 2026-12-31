@@ -19,7 +19,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use oniontato_admin_api::{
     ApiError, AuditLog, BackupKey, BackupRow, Backups, CONTENT_TYPE, ChannelRow, Channels,
-    CreatedInvite, CreatedOrg, DashboardAccess, InviteRow, Invites, MemberChange, MemberRow,
+    CreatedInvite, CreatedOrg, DashboardAccess, InviteRow, Invites, Live, MemberChange, MemberRow,
     Members, NewChannel, NewInvite, NewOrg, OrgPatch, OrgSummary, Orgs, PATH, PolicyValues,
     ServerConfig, Status, TunnelStatus, WayChoice,
 };
@@ -33,7 +33,9 @@ use crate::config::Config;
 use crate::limits::per_minute;
 use crate::reach::NoAdmin;
 use crate::session::ct_eq;
-use crate::{Error, audit, backup, conversations, helper, invites, members, orgs, policy, reach};
+use crate::{
+    Error, audit, backup, conversations, helper, invites, members, orgs, policy, reach, stats,
+};
 
 const TOKEN_FILE: &str = "admin-token";
 
@@ -181,6 +183,7 @@ async fn guard(State(app): State<Arc<App>>, request: Request, next: Next) -> Res
 pub fn routes(app: &Arc<App>) -> Router<Arc<App>> {
     let api = Router::new()
         .route("/status", get(status))
+        .route("/live", get(live))
         .route("/config", get(get_config).put(put_config))
         .route("/way", put(put_way))
         .route("/orgs", get(list_orgs).post(create_org))
@@ -255,7 +258,19 @@ async fn status(_: Owner, State(app): State<Arc<App>>) -> Answer<Status> {
         disk_free,
         tunnel: Some(reach::tunnel_status(&app)),
         led_here: reach::led_here(&app),
+        people_in_calls: app.calls.people(),
+        files_moving: app.stats.files.count(),
     }))
+}
+
+#[derive(serde::Deserialize)]
+struct Since {
+    #[serde(default)]
+    since: u64,
+}
+
+async fn live(_: Owner, State(app): State<Arc<App>>, Query(from): Query<Since>) -> Answer<Live> {
+    Ok(Proto(stats::live(&app, from.since).await?))
 }
 
 /// What the next start will use.

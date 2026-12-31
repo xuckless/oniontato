@@ -31,6 +31,7 @@ pub mod reports;
 pub mod roles;
 pub mod session;
 pub mod socket;
+pub mod stats;
 pub mod tickets;
 pub mod tls;
 pub mod turn;

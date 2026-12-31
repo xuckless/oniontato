@@ -441,6 +441,7 @@ async fn upload(
             return Err(error.into());
         }
     };
+    let _moving = app.stats.files.chunk(id);
     let (user, now) = (s.user, app.now());
     let too_large = || Error::too_large("This part does not fit the file.");
     let announced = headers
@@ -517,6 +518,7 @@ async fn download(
     headers: HeaderMap,
 ) -> Result<Response, Failed> {
     let (s, id) = caller(&app, peer, &headers, &file, TransferDirection::Down).await?;
+    let _moving = app.stats.files.chunk(id);
     let policy = policy::of(&app, s.org).await?;
     let (user, now) = (s.user, app.now());
     let speed = keys::FILES_DOWNLOAD_SPEED_BPS;

@@ -10,6 +10,7 @@ import "oniontato/v2/account.proto";
 // | Method and path                       | Body         | Answer                  |
 // |---------------------------------------|--------------|-------------------------|
 // | GET status                            |              | Status                  |
+// | GET live?since={n}                    |              | Live                    |
 // | GET, PUT config                       | ServerConfig | ServerConfig            |
 // | PUT way                               | WayChoice    | TunnelStatus            |
 // | GET orgs                              |              | Orgs                    |
@@ -51,6 +52,59 @@ message Status {
   TunnelStatus tunnel = 13;
   // `online` rests on an address of the owner's or a tunnel's having led back here, asked from this computer.
   repeated string led_here = 14;
+  // Who a stop or restart would cut off, as counts.
+  uint32 people_in_calls = 15;
+  uint32 files_moving = 16;
+}
+
+// What a split of the traffic is about: a kind over every way in, or a way in over every kind.
+enum Traffic {
+  TRAFFIC_MESSAGES = 0;  // the app's connection: messages and everything else said over it
+  TRAFFIC_FILES = 1;
+  TRAFFIC_CALLS = 2;     // calls relayed here; those between devices directly never pass the server
+  TRAFFIC_OTHER = 3;     // handshakes, address checks, the dashboard from outside
+  TRAFFIC_DIRECT = 4;
+  TRAFFIC_RELAY = 5;
+  TRAFFIC_TUNNEL = 6;    // a tunnel or the owner's proxy
+}
+
+// Bytes, or bytes per second, from the server's side: up is what it sends.
+message Flow { uint64 up = 1; uint64 down = 2; }
+message Split { Traffic traffic = 1; Flow now = 2; Flow today = 3; Flow total = 4; }
+message Sample { uint64 n = 1; Flow flow = 2; }  // bytes per second
+message Timing {
+  uint32 median_us = 1;
+  uint32 p95_us = 2;
+  uint32 of = 3;  // how many of the latest these are
+}
+
+// Numbers of the whole server, never of a person. Nothing here is kept on disk; it all starts at zero with the server.
+message Live {
+  repeated Sample seconds = 1;  // the last 5 minutes, after number `since`
+  repeated Sample minutes = 2;  // the last hour, one for each minute, after number `since`
+  Flow now = 3;
+  Flow peak = 4;
+  Flow today = 5;               // since midnight UTC, or since the start
+  Flow total = 6;
+  repeated Split splits = 7;
+  uint64 bandwidth_bps = 8;     // the limit set; 0: none
+  uint32 messages_last_minute = 9;
+  uint32 connections = 10;
+  uint32 online_devices = 11;
+  uint64 sign_ins_refused = 12;
+  uint64 requests_limited = 13;
+  uint32 active_calls = 14;
+  uint32 people_in_calls = 15;
+  uint32 files_moving = 16;
+  uint64 undelivered = 17;
+  uint64 database_bytes = 18;
+  Timing writes = 19;
+  Timing answers = 20;
+  uint64 memory_bytes = 21;
+  float cpu_percent = 22;       // of one core
+  uint64 storage_used = 23;
+  uint64 disk_free = 24;
+  int64 started_at = 25;
 }
 
 // A way in that the server itself runs a program for.

@@ -1406,6 +1406,10 @@ async fn real_engines_talk_through_the_relay_and_find_it_again() {
         }
     };
     relayed("at first");
+    // What the server relayed of the call passed the call port both ways.
+    let (sound, people) = counted(&host).await;
+    assert!(sound.up > 0 && sound.down > 0, "{sound:?}");
+    assert_eq!(people, 2);
 
     // The relay goes: both notice, and find a way again once it is back.
     let before: Vec<usize> = engines
@@ -1437,6 +1441,22 @@ async fn real_engines_talk_through_the_relay_and_find_it_again() {
     ann.hang_up();
     ann.over().await;
     ben.over().await;
+    wait("nobody left in a call", || {
+        host.server.app.calls.active() == 0
+    })
+    .await;
+    assert_eq!(counted(&host).await.1, 0);
+}
+
+/// The bytes of relayed calls the server has counted, and the people in a call.
+async fn counted(host: &Host) -> (oniontato_admin_api::Flow, u32) {
+    let live: oniontato_admin_api::Live = host
+        .server
+        .admin(reqwest::Method::GET, "live", oniontato_admin_api::Ack {})
+        .await;
+    let calls = oniontato_admin_api::Traffic::Calls as i32;
+    let split = live.splits.iter().find(|s| s.traffic == calls);
+    (split.and_then(|s| s.total).unwrap(), live.people_in_calls)
 }
 
 /// A way through the relay with the credentials the server gave this person's engine.

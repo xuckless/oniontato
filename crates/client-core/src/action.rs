@@ -121,6 +121,12 @@ pub enum OrgAction {
         message: Id,
         file: Id,
     },
+    /// `Download` that nobody asked for: a failure shows on the file and raises no notice. The core sends it itself.
+    AutoDownload {
+        conversation: Id,
+        message: Id,
+        file: Id,
+    },
     /// Stops the upload of an unsent message's files; `Retry` takes it up again, `Delete` drops the message.
     CancelUpload {
         conversation: Id,

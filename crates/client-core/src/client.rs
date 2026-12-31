@@ -378,7 +378,7 @@ impl Engine {
             Action::Go(Route::Org { account, page }) => self.job(account, OrgAction::Open(page)),
             Action::Go(_) | Action::DismissNotice(_) => {}
             Action::Org(account, OrgAction::SignOut) => self.sign_out(account).await?,
-            Action::Org(account, OrgAction::DeleteAccount) => self.delete_account(account).await?,
+            Action::Org(account, OrgAction::DeleteAccount) => self.delete_account(account),
             Action::Org(account, OrgAction::Reconnect) => {
                 if let Some(running) = self.accounts.get(&account) {
                     running.ctx.conn.reconnect();
@@ -396,14 +396,24 @@ impl Engine {
         }
     }
 
-    /// Has the server erase the account, then wipes this device's copy. A refusal changes nothing.
-    async fn delete_account(&mut self, account: AccountId) -> Result<(), Error> {
+    /// Has the server erase the account, then wipes this device's copy. A refusal changes nothing. The engine does
+    /// not wait for the server: offline, the answer is long in coming.
+    fn delete_account(&self, account: AccountId) {
         let Some(running) = self.accounts.get(&account) else {
-            return Ok(());
+            return;
         };
-        let body = client_frame::Body::DeleteAccount(protocol::DeleteAccount {});
-        running.ctx.conn.request(body).await?;
-        self.sign_out(account).await
+        let ctx = running.ctx.clone();
+        tokio::spawn(async move {
+            let body = client_frame::Body::DeleteAccount(protocol::DeleteAccount {});
+            match ctx.conn.request(body).await {
+                Ok(_) => {
+                    let wipe = Action::Org(account, OrgAction::SignOut);
+                    // Fails only when the client is shutting down.
+                    let _ = ctx.emit.0.send(Input::Action(wipe));
+                }
+                Err(error) => ctx.emit.problem(error),
+            }
+        });
     }
 
     /// Tells the server if it can, then wipes this device's copy.

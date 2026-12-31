@@ -9,6 +9,7 @@ pub(crate) mod picture;
 
 use std::{
     collections::HashMap,
+    ffi::OsString,
     future::Future,
     io::Cursor,
     path::{Path, PathBuf},
@@ -121,7 +122,8 @@ struct Upload {
 
 #[derive(Serialize, Deserialize)]
 struct Outgoing {
-    path: PathBuf,
+    /// As the system spells it: a name need not be UTF-8.
+    path: OsString,
     /// The id the timeline shows it by until the server has named it.
     shown: [u8; 16],
     /// An unfinished file on the server.
@@ -165,11 +167,10 @@ fn mime(path: &Path) -> &'static str {
         .map_or("application/octet-stream", |(_, m)| m)
 }
 
-fn name(path: &Path) -> Result<String, Error> {
+/// Never fails, so that the message and its text exist before anything can go wrong with a file.
+fn name(path: &Path) -> String {
     path.file_name()
-        .and_then(|n| n.to_str())
-        .map(str::to_owned)
-        .ok_or(Error::Invalid("That file has no name."))
+        .map_or_else(|| "file".into(), |name| name.to_string_lossy().into_owned())
 }
 
 /// Shows the message at once, then uploads its files.
@@ -187,14 +188,14 @@ pub(crate) fn send(
         let id = random()?;
         shown.push(protocol::Attachment {
             file_id: id.to_vec().into(),
-            name: name(&path)?,
+            name: name(&path),
             mime: mime(&path).to_owned(),
             // Unreadable files are reported by the upload.
             size: std::fs::metadata(&path).map_or(0, |meta| meta.len()),
             ..Default::default()
         });
         files.push(Outgoing {
-            path,
+            path: path.into_os_string(),
             shown: id,
             open: None,
             sent: None,
@@ -315,7 +316,7 @@ async fn prepare(ctx: &Ctx, path: &Path, room: usize) -> Result<Source, Error> {
         policy.flag(keys::FILES_STRIP_LOCATION),
         policy.text(keys::FILES_MEDIA_QUALITY).to_owned(),
     );
-    let (mut name, mut mime) = (name(path)?, mime(path));
+    let (mut name, mut mime) = (name(path), mime(path));
     let path = path.to_owned();
     let size = tokio::fs::metadata(&path).await?.len();
     let look = picture::PICTURES.contains(&mime) && size <= PICTURE_MAX;
@@ -395,7 +396,7 @@ async fn upload(
         save(ctx, message, upload)?;
     }
     let room = THUMBNAILS_MAX / upload.files.len();
-    let mut source = prepare(ctx, &upload.files[at].path, room).await?;
+    let mut source = prepare(ctx, Path::new(&upload.files[at].path), room).await?;
     let readable = Chat::load(&ctx.db, conversation)?.server_readable();
     // The server refuses these anyway; this saves sending them first.
     if readable
@@ -617,7 +618,7 @@ pub(crate) fn auto_download(
         .filter(|a| a.size <= most)
         .filter_map(|a| Id::from_slice(&a.file_id))
     {
-        let download = OrgAction::Download {
+        let download = OrgAction::AutoDownload {
             conversation,
             message,
             file,
@@ -739,6 +740,18 @@ async fn download(ctx: &Ctx, conversation: Id, message: Id, file: Id) -> Result<
     }
 }
 
+/// Fetches in the background; `asked` is whether a failure is news to the person.
+fn fetch(ctx: &Arc<Ctx>, conversation: Id, message: Id, file: Id, asked: bool) {
+    let task = ctx.clone();
+    ctx.transfers.start(file, async move {
+        if let Err(error) = download(&task, conversation, message, file).await
+            && asked
+        {
+            task.emit.problem(error);
+        }
+    });
+}
+
 pub(super) async fn handle(ctx: Arc<Ctx>, action: OrgAction) -> Result<(), Error> {
     match action {
         OrgAction::Download {
@@ -746,12 +759,15 @@ pub(super) async fn handle(ctx: Arc<Ctx>, action: OrgAction) -> Result<(), Error
             message,
             file,
         } => {
-            let task = ctx.clone();
-            ctx.transfers.start(file, async move {
-                if let Err(error) = download(&task, conversation, message, file).await {
-                    task.emit.problem(error);
-                }
-            });
+            fetch(&ctx, conversation, message, file, true);
+            Ok(())
+        }
+        OrgAction::AutoDownload {
+            conversation,
+            message,
+            file,
+        } => {
+            fetch(&ctx, conversation, message, file, false);
             Ok(())
         }
         OrgAction::CancelUpload {

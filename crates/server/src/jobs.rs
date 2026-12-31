@@ -3,13 +3,28 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use oniontato_policy::{DAY_MS, keys};
+use oniontato_policy::{DAY_MS, HOUR_MS, keys};
+use oniontato_protocol as protocol;
 use rusqlite::params;
 
 use crate::app::App;
+use crate::config::Config;
 use crate::{Error, account, audit, backup, files, policy};
 
 const EVERY: Duration = Duration::from_secs(60);
+/// An upload not finished by then is given up.
+const UNFINISHED_UPLOAD_MS: i64 = DAY_MS;
+
+/// What members are told about the retention that is not their org's to set.
+pub(crate) fn keeps(config: &Config) -> protocol::ServerKeeps {
+    protocol::ServerKeeps {
+        // Without a schedule, backups made by hand stay until newer ones push them out.
+        backup_hours: config
+            .backup_every_hours
+            .saturating_mul(config.backup_keep.max(1)),
+        unfinished_upload_hours: u32::try_from(UNFINISHED_UPLOAD_MS / HOUR_MS).unwrap_or(u32::MAX),
+    }
+}
 
 /// What each retention setting, in days, deletes from one org (`?1`) once older than the cutoff (`?2`).
 const RETENTION: [(&str, &str); 3] = [
@@ -61,10 +76,9 @@ pub async fn once(app: &App) -> Result<(), Error> {
                     }
                 }
             }
-            // An upload that was never finished is given up after a day.
             c.execute(
                 "DELETE FROM files WHERE expires_at <= ?1 OR (ready = 0 AND created_at <= ?2)",
-                [now, now - DAY_MS],
+                [now, now - UNFINISHED_UPLOAD_MS],
             )?;
             c.execute("DELETE FROM file_usage WHERE day < ?1", [now / DAY_MS])?;
             Ok(())

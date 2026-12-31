@@ -5,7 +5,7 @@ use std::sync::Arc;
 use oniontato_policy::keys;
 use oniontato_protocol::prost::Message as _;
 use oniontato_protocol::{self as protocol, MAX_FRAME, account_data as export, server_frame};
-use rusqlite::{Connection, Params, Row};
+use rusqlite::{Connection, Row};
 
 use crate::app::App;
 use crate::limits::per_minute;
@@ -29,20 +29,55 @@ pub(crate) fn erase(c: &Connection, user: [u8; 16]) -> Result<(), Error> {
     Ok(())
 }
 
-fn rows<T>(
-    c: &Connection,
-    sql: &str,
-    params: impl Params,
-    read: impl FnMut(&Row<'_>) -> rusqlite::Result<T>,
-) -> Result<Vec<T>, Error> {
-    Ok(c.prepare(sql)?
-        .query_map(params, read)?
-        .collect::<Result<_, _>>()?)
+/// One frame's worth of the records: those after the ones already sent, as far as there is room.
+struct Page {
+    skip: u64,
+    room: usize,
+    taken: usize,
+    more: bool,
+}
+
+impl Page {
+    /// Adds what `sql` finds for the user. A page takes at least one record, so that the export always advances.
+    fn fill<T: prost::Message>(
+        &mut self,
+        c: &Connection,
+        sql: &str,
+        user: [u8; 16],
+        read: impl FnMut(&Row<'_>) -> rusqlite::Result<T>,
+        into: &mut Vec<T>,
+    ) -> Result<(), Error> {
+        if self.more {
+            return Ok(());
+        }
+        let mut statement = c.prepare(sql)?;
+        for record in statement.query_map([user], read)? {
+            let record = record?;
+            if self.skip > 0 {
+                self.skip -= 1;
+                continue;
+            }
+            // With its tag and length.
+            let size = record.encoded_len() + 8;
+            if size > self.room && self.taken > 0 {
+                self.more = true;
+                return Ok(());
+            }
+            self.room = self.room.saturating_sub(size);
+            self.taken += 1;
+            into.push(record);
+        }
+        Ok(())
+    }
 }
 
 /// Messages in server-readable channels are all the server can read; the rest is only on people's devices.
-fn holdings(c: &Connection, user: [u8; 16]) -> Result<protocol::AccountData, Error> {
-    let mut all = c.query_row(
+fn holdings(c: &Connection, user: [u8; 16], skip: u64) -> Result<protocol::AccountData, Error> {
+    // The first page says who this is about.
+    let mut all = if skip > 0 {
+        protocol::AccountData::default()
+    } else {
+        c.query_row(
         "SELECT o.name, u.username, u.display_name, u.role, u.joined_at, u.last_seen_at, u.avatar
          FROM users u JOIN orgs o ON o.id = u.org_id WHERE u.id = ?1",
         [user],
@@ -58,11 +93,19 @@ fn holdings(c: &Connection, user: [u8; 16]) -> Result<protocol::AccountData, Err
                 ..Default::default()
             })
         },
-    )?;
-    all.devices = rows(
+    )?
+    };
+    let mut page = Page {
+        skip,
+        // Room for the frame around it.
+        room: (MAX_FRAME - 1024).saturating_sub(all.encoded_len()),
+        taken: 0,
+        more: false,
+    };
+    page.fill(
         c,
-        "SELECT name, created_at, last_seen_at, coalesce(revoked_at, 0) FROM devices WHERE user_id = ?1",
-        [user],
+        "SELECT name, created_at, last_seen_at, coalesce(revoked_at, 0) FROM devices WHERE user_id = ?1 ORDER BY created_at, id",
+        user,
         |row| {
             Ok(export::Device {
                 name: row.get(0)?,
@@ -71,23 +114,25 @@ fn holdings(c: &Connection, user: [u8; 16]) -> Result<protocol::AccountData, Err
                 revoked_at: row.get(3)?,
             })
         },
+        &mut all.devices,
     )?;
-    all.conversations = rows(
+    page.fill(
         c,
         "SELECT c.id, c.name FROM conversations c JOIN conversation_members m ON m.conversation_id = c.id
-         WHERE m.user_id = ?1",
-        [user],
+         WHERE m.user_id = ?1 ORDER BY c.id",
+        user,
         |row| {
             Ok(export::Conversation {
                 id: row.get::<_, [u8; 16]>(0)?.to_vec().into(),
                 name: row.get(1)?,
             })
         },
+        &mut all.conversations,
     )?;
-    all.files = rows(
+    page.fill(
         c,
-        "SELECT conversation_id, size, created_at, expires_at FROM files WHERE user_id = ?1",
-        [user],
+        "SELECT conversation_id, size, created_at, expires_at FROM files WHERE user_id = ?1 ORDER BY created_at, id",
+        user,
         |row| {
             Ok(export::File {
                 conversation_id: row.get::<_, [u8; 16]>(0)?.to_vec().into(),
@@ -96,11 +141,12 @@ fn holdings(c: &Connection, user: [u8; 16]) -> Result<protocol::AccountData, Err
                 expires_at: row.get(3)?,
             })
         },
+        &mut all.files,
     )?;
-    all.readable_messages = rows(
+    page.fill(
         c,
-        "SELECT conversation_id, sent_at, content FROM history WHERE sender_user_id = ?1 ORDER BY sent_at",
-        [user],
+        "SELECT conversation_id, sent_at, content FROM history WHERE sender_user_id = ?1 ORDER BY sent_at, rowid",
+        user,
         |row| {
             Ok(export::Message {
                 conversation_id: row.get::<_, [u8; 16]>(0)?.to_vec().into(),
@@ -108,32 +154,32 @@ fn holdings(c: &Connection, user: [u8; 16]) -> Result<protocol::AccountData, Err
                 content: row.get::<_, Vec<u8>>(2)?.into(),
             })
         },
+        &mut all.readable_messages,
     )?;
-    all.access_log = rows(
+    page.fill(
         c,
-        "SELECT at, address FROM access_log WHERE device_id IN (SELECT id FROM devices WHERE user_id = ?1) ORDER BY at",
-        [user],
+        "SELECT at, address FROM access_log WHERE device_id IN (SELECT id FROM devices WHERE user_id = ?1) ORDER BY at, rowid",
+        user,
         |row| {
             Ok(export::Access {
                 at: row.get(0)?,
                 address: row.get(1)?,
             })
         },
+        &mut all.access_log,
     )?;
+    all.more = page.more;
     Ok(all)
 }
 
-pub async fn export_account(app: &Arc<App>, s: &Session, _: protocol::ExportAccount) -> Reply {
+pub async fn export_account(app: &Arc<App>, s: &Session, req: protocol::ExportAccount) -> Reply {
     policy::require_on(app, s.org, keys::RETENTION_MEMBER_EXPORT).await?;
-    app.rate("export", &s.user, per_minute(3))?;
-    let user = s.user;
-    let data = app.db.read(move |c| holdings(c, user)).await?;
-    // Room for the frame around it.
-    if data.encoded_len() > MAX_FRAME - 1024 {
-        return Err(Error::too_large(
-            "There is too much data to send at once. Ask the server's owner for it.",
-        ));
+    // Counted once for an export, not for each of its pages; those count as requests.
+    if req.skip == 0 {
+        app.rate("export", &s.user, per_minute(3))?;
     }
+    let user = s.user;
+    let data = app.db.read(move |c| holdings(c, user, req.skip)).await?;
     Ok(server_frame::Body::AccountData(data))
 }
 

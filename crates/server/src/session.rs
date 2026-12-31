@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use crate::app::{App, random};
 use crate::limits::per_hour;
 use crate::tls::CertHash;
-use crate::{Error, audit, devices, invites, members, orgs, policy};
+use crate::{Error, audit, devices, invites, jobs, members, orgs, policy};
 
 /// Who is asking.
 #[derive(Clone, Debug)]
@@ -254,6 +254,7 @@ fn reply(
         device_id: signed.session.device.to_vec().into(),
         me: Some(me),
         policy: policy.to_wire(),
+        keeps: Some(jobs::keeps(&app.cfg)),
     }
 }
 
@@ -518,7 +519,7 @@ pub(crate) async fn register(
                 }
                 c.execute(
                     "INSERT INTO users (id, org_id, username, display_name, account_key, role, joined_at, last_seen_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)",
                     params![user_id, org, username, display_name, account_key, role as i32, now],
                 )?;
                 devices::insert(c, org, user_id, device, &cert.cert, &device_name, platform, now)?;

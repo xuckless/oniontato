@@ -19,8 +19,8 @@ use crate::app::{App, Outbound, QUEUE};
 use crate::session::{self, Entry, Greeting, Session, SignedIn};
 use crate::tls::CertHash;
 use crate::{
-    Error, Reply, approvals, calls, conversations, delivery, devices, files, history, invites,
-    keys, linking, mailbox, members, orgs, policy, roles,
+    Error, Reply, account, approvals, calls, conversations, delivery, devices, files, history,
+    invites, keys, linking, mailbox, members, orgs, policy, roles,
 };
 
 pub fn routes() -> Router<Arc<App>> {
@@ -317,6 +317,10 @@ async fn handle(
                 B::AckEvents(r) => mailbox::ack_events(app, &s, r).await,
                 B::CreateFile(r) => files::create_file(app, &s, r).await,
                 B::FinishFile(r) => files::finish_file(app, &s, r).await,
+                B::AbandonFile(r) => files::abandon_file(app, &s, r).await,
+                B::TransferTicket(r) => files::transfer_ticket(app, &s, r).await,
+                B::ExportAccount(r) => account::export_account(app, &s, r).await,
+                B::DeleteAccount(r) => account::delete_account(app, &s, r).await,
                 B::StartCall(r) => calls::start_call(app, &s, r).await,
                 B::JoinCall(r) => calls::join_call(app, &s, r).await,
                 B::LeaveCall(r) => calls::leave_call(app, &s, r).await,

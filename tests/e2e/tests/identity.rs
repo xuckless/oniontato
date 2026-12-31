@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chacha20poly1305::{KeyInit as _, XChaCha20Poly1305, XNonce, aead::Aead as _, aead::Payload};
 use common::{PATIENCE, Person, Server, in_account};
+use oniontato_admin_api::Members;
 use oniontato_client_core::{
     AccountId, Action, AppState, Id,
     action::{OrgAction, Picture},
@@ -14,7 +15,7 @@ use oniontato_client_core::{
     },
 };
 use oniontato_policy::{Value, keys};
-use oniontato_protocol::{Attachment, InviteLink, prost::Message as _};
+use oniontato_protocol::{Ack, Attachment, InviteLink, prost::Message as _};
 use rusqlite::Connection as Sqlite;
 
 /// What `common` gives every client to seal its storage with.
@@ -984,19 +985,11 @@ async fn a_session_only_account_leaves_no_trace() {
     ann.act(a, OrgAction::Open(OrgPage::People));
     drop(client);
     let devices = async || {
-        let members = server
-            .admin(
-                reqwest::Method::GET,
-                "orgs/home/members",
-                serde_json::json!(null),
-            )
+        let all: Members = server
+            .admin(reqwest::Method::GET, "orgs/home/members", Ack {})
             .await;
-        let of_ben = members
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|m| m["username"] == name);
-        of_ben.unwrap()["devices"].as_u64().unwrap()
+        let of_ben = all.members.into_iter().find(|m| m.username == name);
+        of_ben.unwrap().devices
     };
     tokio::time::timeout(PATIENCE, async {
         while devices().await != 0 {

@@ -301,6 +301,8 @@ impl Engine {
         // The call goes with the tasks whatever the server says.
         let _ = timeout(SIGN_OUT_WAIT, end).await;
         running.tasks.iter().for_each(AbortHandle::abort);
+        // Nothing may write a download again once its account is stopped.
+        running.ctx.transfers.stop_all().await;
     }
 
     fn save_order(&self) -> Result<(), Error> {
@@ -334,6 +336,7 @@ impl Engine {
             states: self.publish.subscribe(),
             sending: tokio::sync::Mutex::default(),
             call: tokio::sync::Mutex::default(),
+            transfers: features::files::Transfers::default(),
             call_keys: Mutex::default(),
             call_numbers: Mutex::default(),
             new_call_key: Arc::default(),
@@ -341,6 +344,7 @@ impl Engine {
         let mut loaded = join::load(&ctx, &facts)?;
         loaded.session_only = session_only;
         self.apply(Event::Account(Box::new(loaded)));
+        features::files::interrupted(&ctx)?;
         let (jobs, queue) = mpsc::unbounded_channel();
         let link = Link {
             account,
@@ -494,6 +498,7 @@ impl Engine {
             Action::Go(Route::Org { account, page }) => self.job(account, OrgAction::Open(page)),
             Action::Go(_) | Action::DismissNotice(_) => {}
             Action::Org(account, OrgAction::SignOut) => self.sign_out(account).await?,
+            Action::Org(account, OrgAction::DeleteAccount) => self.delete_account(account),
             Action::Org(account, OrgAction::Reconnect) => {
                 if let Some(running) = self.accounts.get(&account) {
                     running.ctx.conn.reconnect();
@@ -509,6 +514,26 @@ impl Engine {
             // The worker lives as long as its entry here.
             let _ = running.jobs.send(Job::Action(action));
         }
+    }
+
+    /// Has the server erase the account, then wipes this device's copy. A refusal changes nothing. The engine does
+    /// not wait for the server: offline, the answer is long in coming.
+    fn delete_account(&self, account: AccountId) {
+        let Some(running) = self.accounts.get(&account) else {
+            return;
+        };
+        let ctx = running.ctx.clone();
+        tokio::spawn(async move {
+            let body = client_frame::Body::DeleteAccount(protocol::DeleteAccount {});
+            match ctx.conn.request(body).await {
+                Ok(_) => {
+                    let wipe = Action::Org(account, OrgAction::SignOut);
+                    // Fails only when the client is shutting down.
+                    let _ = ctx.emit.0.send(Input::Action(wipe));
+                }
+                Err(error) => ctx.emit.problem(error),
+            }
+        });
     }
 
     /// Tells the server if it can, then wipes this device's copy.
@@ -602,29 +627,13 @@ pub(crate) async fn do_job(ctx: &Arc<Ctx>, job: Job) -> Result<(), Error> {
                 reply_to,
                 files,
             } if !files.is_empty() => {
-                // Uploads take long; the message joins the queue when they are done.
-                let ctx = ctx.clone();
-                tokio::spawn(async move {
-                    let content = async {
-                        let mut attachments = Vec::with_capacity(files.len());
-                        for path in files {
-                            attachments
-                                .push(features::files::upload(&ctx, conversation, &path).await?);
-                        }
-                        messages::text(&ctx, conversation, text, reply_to, attachments)
-                    };
-                    match content.await {
-                        Ok(content) => {
-                            if let Err(error) =
-                                messages::send_content(&ctx, conversation, content).await
-                            {
-                                ctx.emit.problem(error);
-                            }
-                        }
-                        Err(error) => ctx.emit.problem(error),
-                    }
-                });
-                Ok(())
+                features::files::send(ctx, conversation, text, reply_to, files)
+            }
+            A::Retry {
+                conversation,
+                message,
+            } if features::files::pending(ctx, message) => {
+                features::files::retry(ctx, conversation, message)
             }
             A::Send { .. }
             | A::SetDraft { .. }

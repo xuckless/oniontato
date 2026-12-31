@@ -175,6 +175,7 @@ impl Scene {
             call_keys: std::sync::Mutex::default(),
             call_numbers: std::sync::Mutex::default(),
             new_call_key: Arc::default(),
+            transfers: crate::features::files::Transfers::default(),
         });
         let mut ben = core(BEN);
         let scene = Self {

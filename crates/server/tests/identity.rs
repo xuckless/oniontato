@@ -2114,3 +2114,55 @@ async fn another_orgs_ids_reach_nothing() {
     };
     assert!(picture.image.is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn roles_guests_and_waiting_devices_leave_with_the_account() {
+    let server = Server::start().await;
+    let home = server.org("home").await;
+    let [mut owner, mut bob] = server.people(&home, ["olga", "bob"]).await;
+    server
+        .set(
+            &home,
+            &[
+                (keys::CHANNELS_CUSTOM_ROLES, Value::Flag(true)),
+                (keys::JOINING_GUESTS_ALLOWED, Value::Flag(true)),
+                (keys::SECURITY_DEVICE_APPROVAL, Value::Flag(true)),
+            ],
+        )
+        .await;
+    let made = roles(
+        owner
+            .call(save_role(Default::default(), "Visitor", Role::Guest, &[]))
+            .await,
+    );
+    done(
+        owner
+            .call(Ask::SetRole(protocol::SetRole {
+                user_id: bob.id.clone(),
+                role: 0,
+                custom_role_id: made[0].role_id.clone(),
+            }))
+            .await,
+    );
+    let phone = bob.keys.sibling();
+    let _waiting = link(&server, &home, &mut bob, &phone).await;
+
+    let ask = Ask::ExportAccount(protocol::ExportAccount { skip: 0 });
+    let Body::AccountData(data) = bob.call(ask).await else {
+        panic!("no export");
+    };
+    assert_eq!(data.custom_role, "Visitor");
+    assert!(data.leaves_at > 0, "{data:?}");
+    assert_eq!(data.waiting_devices.len(), 1, "{data:?}");
+
+    assert_eq!(server.count("approvals").await, 1);
+    done(
+        bob.call(Ask::DeleteAccount(protocol::DeleteAccount {}))
+            .await,
+    );
+    assert_eq!(server.count("approvals").await, 0);
+    let kept = server
+        .count("users WHERE custom_role IS NOT NULL OR leaves_at IS NOT NULL")
+        .await;
+    assert_eq!(kept, 0);
+}

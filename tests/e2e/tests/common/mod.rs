@@ -5,6 +5,9 @@
 use std::{path::Path, sync::Arc, time::Duration};
 
 use futures::StreamExt as _;
+use oniontato_admin_api::{
+    CONTENT_TYPE, CreatedInvite, CreatedOrg, NewInvite, NewOrg, prost::Message as Proto,
+};
 use oniontato_client_core::{
     AccountId, Action, AppState, Client, ClientConfig, Id,
     action::OrgAction,
@@ -12,7 +15,6 @@ use oniontato_client_core::{
 };
 use oniontato_server::{App, admin, config::Config, reach, router};
 use oniontato_tunnel::Options;
-use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::task::JoinHandle;
 
@@ -39,14 +41,23 @@ impl Server {
     /// A server whose configuration `configure` may change (it gets the data folder), dialling its relay as `options`
     /// say.
     pub async fn start_with(configure: impl FnOnce(&mut Config, &Path), options: Options) -> Self {
-        // `RUST_LOG=warn` shows what both sides say; a second start keeps the first logger.
-        let _ = env_logger::builder().is_test(true).try_init();
-        let dir = tempfile::tempdir().unwrap();
         let port = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
             .unwrap()
             .port();
+        Self::start_in(tempfile::tempdir().unwrap(), port, configure, options).await
+    }
+
+    /// A server over a data folder that may hold one already.
+    pub async fn start_in(
+        dir: TempDir,
+        port: u16,
+        configure: impl FnOnce(&mut Config, &Path),
+        options: Options,
+    ) -> Self {
+        // `RUST_LOG=warn` shows what both sides say; a second start keeps the first logger.
+        let _ = env_logger::builder().is_test(true).try_init();
         let mut config = Config::default();
         config.0.listen = format!("127.0.0.1:{port}");
         config.0.data_dir = dir.path().to_string_lossy().into_owned();
@@ -75,45 +86,64 @@ impl Server {
         server
     }
 
+    /// Ends the server: nobody new gets in. Sockets that are open have to be closed by the caller.
+    pub async fn stop(&mut self) {
+        self.task.abort();
+        let _ = (&mut self.task).await;
+        let listen = self.app.cfg.listen.clone();
+        tokio::time::timeout(PATIENCE, async {
+            while tokio::net::TcpStream::connect(&listen).await.is_ok() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the port closes");
+    }
+
     fn url(&self, path: &str) -> String {
         format!("http://{}/admin/api/{path}", self.app.cfg.listen)
     }
 
     /// One admin request, as the dashboard makes it.
-    pub async fn admin(&self, method: reqwest::Method, path: &str, body: Value) -> Value {
+    pub async fn admin<T: Proto + Default>(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: impl Proto,
+    ) -> T {
         let token = admin::token(self.dir.path()).unwrap();
         let answer = self
             .http
             .request(method, self.url(path))
             .bearer_auth(token)
-            .json(&body)
+            .header(reqwest::header::CONTENT_TYPE, CONTENT_TYPE)
+            .body(body.encode_to_vec())
             .send()
             .await
             .unwrap();
         let status = answer.status();
-        let text = answer.text().await.unwrap();
-        assert!(status.is_success(), "{path}: {status} {text}");
-        serde_json::from_str(&text).unwrap()
+        let bytes = answer.bytes().await.unwrap();
+        assert!(status.is_success(), "{path}: {status}");
+        T::decode(bytes).unwrap()
     }
 
     /// Makes an org and returns its owner's invite.
     pub async fn org(&self, slug: &str) -> String {
-        let made = self
-            .admin(
-                reqwest::Method::POST,
-                "orgs",
-                json!({"slug": slug, "name": slug, "description": ""}),
-            )
-            .await;
-        made["owner_invite"]["link"].as_str().unwrap().to_owned()
+        let new = NewOrg {
+            slug: slug.into(),
+            name: slug.into(),
+            description: String::new(),
+        };
+        let made: CreatedOrg = self.admin(reqwest::Method::POST, "orgs", new).await;
+        made.owner_invite.unwrap().link
     }
 
     pub async fn invite(&self, slug: &str) -> String {
-        let new = json!({"ttl_hours": null, "uses": null, "role": null});
-        let made = self
-            .admin(reqwest::Method::POST, &format!("orgs/{slug}/invites"), new)
+        let path = format!("orgs/{slug}/invites");
+        let made: CreatedInvite = self
+            .admin(reqwest::Method::POST, &path, NewInvite::default())
             .await;
-        made["link"].as_str().unwrap().to_owned()
+        made.link
     }
 }
 
@@ -125,6 +155,11 @@ pub struct Person {
 }
 
 impl Person {
+    /// Where the client keeps its databases and downloads.
+    pub fn dir(&self) -> &Path {
+        self.dir.path()
+    }
+
     pub fn new(name: &'static str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         Self {

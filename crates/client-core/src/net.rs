@@ -225,7 +225,6 @@ pub(crate) struct Request {
 #[derive(Clone)]
 pub(crate) struct Live {
     address: String,
-    token: String,
 }
 
 /// The effects' side of the connection. Clones share it.
@@ -270,7 +269,6 @@ impl Conn {
         let (conn, mut wire) = Self::new();
         wire.live.send_replace(Some(Live {
             address: String::new(),
-            token: String::new(),
         }));
         tokio::spawn(async move {
             while let Some(request) = wire.requests.recv().await {
@@ -318,15 +316,6 @@ impl Conn {
             .borrow()
             .as_ref()
             .map(|l| l.address.clone())
-            .unwrap_or_default()
-    }
-
-    /// Empty when offline.
-    pub(crate) fn token(&self) -> String {
-        self.live
-            .borrow()
-            .as_ref()
-            .map(|l| l.token.clone())
             .unwrap_or_default()
     }
 
@@ -456,7 +445,6 @@ impl Link {
         self.facts.token.clone_from(&session.token);
         wire.live.send_replace(Some(Live {
             address: greeted.address.clone(),
-            token: session.token.clone(),
         }));
         self.report(Connection::Online);
         let _ = self.jobs.send(Job::Connected(

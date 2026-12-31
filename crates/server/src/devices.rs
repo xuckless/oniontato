@@ -20,9 +20,10 @@ pub(crate) fn insert(
     now: i64,
 ) -> Result<(), Error> {
     check_room(c, org, user, &who.device)?;
+    // Signing in records when it was last seen, if the org keeps that.
     c.execute(
         "INSERT INTO devices (id, user_id, org_id, cert, name, platform, created_at, last_seen_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)",
         params![
             who.device,
             user,
@@ -64,6 +65,14 @@ pub(crate) fn check_room(
 }
 
 pub(crate) fn seen(c: &Connection, device: &[u8; 32], now: i64) -> Result<(), Error> {
+    let org = c.query_row(
+        "SELECT org_id FROM devices WHERE id = ?1",
+        [device],
+        |row| row.get(0),
+    )?;
+    if !policy::load(c, org)?.flag(keys::RETENTION_LAST_SEEN) {
+        return Ok(());
+    }
     c.execute(
         "UPDATE devices SET last_seen_at = ?2 WHERE id = ?1",
         params![device, now],

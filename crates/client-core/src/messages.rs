@@ -14,6 +14,7 @@ use crate::{
     ctx::{Ctx, Error, now, random, reply},
     db::{Row, Table},
     event::Change,
+    features::files,
     state::{Body, CallOutcome, Delivery, File, Message, Older, Transfer},
 };
 
@@ -167,7 +168,10 @@ fn file(ctx: &Ctx, attachment: &protocol::Attachment) -> Option<File> {
         size: attachment.size,
         width: attachment.width,
         height: attachment.height,
-        thumbnail: (!attachment.thumbnail.is_empty()).then(|| attachment.thumbnail.to_vec().into()),
+        // The sender chose it: one past the protocol's limit is not shown.
+        thumbnail: (1..=files::picture::THUMBNAIL_MAX)
+            .contains(&attachment.thumbnail.len())
+            .then(|| attachment.thumbnail.to_vec().into()),
         transfer: local.map_or(Transfer::Remote, |path| {
             Transfer::Local(PathBuf::from(path))
         }),
@@ -250,12 +254,16 @@ pub(crate) fn forget_files(ctx: &Ctx, conversation: Id) -> Result<(), Error> {
         i64::MAX,
         i64::MAX as usize - 1,
     )?;
-    decoded(rows).try_for_each(|(_, message)| drop_files(ctx, &message))
+    decoded(rows).try_for_each(|(key, message)| {
+        files::forget(ctx, key)?;
+        drop_files(ctx, &message)
+    })
 }
 
 fn erase(ctx: &Ctx, conversation: Id, key: Id) -> Result<(), Error> {
     let row = place(conversation, key);
     if ctx.db.read(Table::Messages, &row)?.is_some() {
+        files::forget(ctx, key)?;
         drop_files(ctx, &read(ctx, conversation, key)?)?;
     }
     ctx.db.remove(Table::Messages, &row)?;
@@ -364,6 +372,9 @@ fn absorb(
             let mut chat = Chat::load(&ctx.db, conversation)?;
             let (text, mentioned) = match body {
                 Some(content::Body::Text(text)) => {
+                    if live && sender != me {
+                        files::auto_download(ctx, conversation, key, &text.attachments);
+                    }
                     let mentioned =
                         text.mentions_everyone || text.mentions.iter().any(|m| m[..] == me.0);
                     let shown = match text.attachments.first() {
@@ -392,6 +403,31 @@ fn absorb(
     Ok(())
 }
 
+/// Gives a message of ours its place in the timeline, as one that is being sent.
+pub(crate) fn compose(
+    ctx: &Ctx,
+    conversation: Id,
+    key: Id,
+    content: protocol::Content,
+) -> Result<(), Error> {
+    let mut message = Stored::new(me(ctx), 0, now(), content.encode_to_vec());
+    message.status = Status::Sending;
+    absorb(ctx, conversation, key, message, true)
+}
+
+/// Puts what is to be delivered in the outbox, and delivers.
+async fn enqueue(
+    ctx: &Ctx,
+    conversation: Id,
+    key: Id,
+    written: i64,
+    bytes: &[u8],
+) -> Result<(), Error> {
+    let row = [&conversation.0[..], bytes].concat();
+    ctx.db.write(Table::Outbox, &key.0, written, &row)?;
+    flush(ctx).await
+}
+
 /// Encrypts or not, stores, delivers.
 pub(crate) async fn send_content(
     ctx: &Ctx,
@@ -399,18 +435,41 @@ pub(crate) async fn send_content(
     content: protocol::Content,
 ) -> Result<(), Error> {
     let key = Id(random()?);
-    let written = now();
     let bytes = content.encode_to_vec();
-    let mut message = Stored::new(me(ctx), 0, written, bytes.clone());
+    compose(ctx, conversation, key, content)?;
+    enqueue(ctx, conversation, key, now(), &bytes).await
+}
+
+/// Sends a composed message with what it says now, unless it was deleted meanwhile.
+pub(crate) async fn post(
+    ctx: &Ctx,
+    conversation: Id,
+    key: Id,
+    content: protocol::Content,
+) -> Result<(), Error> {
+    let Ok(mut message) = read(ctx, conversation, key) else {
+        return Ok(());
+    };
+    // The files it was shown with until now.
+    drop_files(ctx, &message)?;
+    message.content = content.encode_to_vec();
     message.status = Status::Sending;
-    absorb(ctx, conversation, key, message, true)?;
-    ctx.db.write(
-        Table::Outbox,
-        &key.0,
-        written,
-        &[&conversation.0[..], &bytes].concat(),
-    )?;
-    flush(ctx).await
+    message.put(ctx, conversation, key)?;
+    enqueue(ctx, conversation, key, message.sent_at, &message.content).await
+}
+
+/// Shows an unsent message as being sent, or as failed for the reason given.
+pub(crate) fn mark(
+    ctx: &Ctx,
+    conversation: Id,
+    key: Id,
+    failed: Option<String>,
+) -> Result<(), Error> {
+    let Ok(mut message) = read(ctx, conversation, key) else {
+        return Ok(());
+    };
+    message.status = failed.map_or(Status::Sending, Status::Failed);
+    message.put(ctx, conversation, key)
 }
 
 async fn deliver(
@@ -823,9 +882,7 @@ pub(crate) async fn handle(ctx: &Ctx, action: OrgAction) -> Result<(), Error> {
             if matches!(message.status, Status::Failed(_)) {
                 message.status = Status::Sending;
                 message.put(ctx, conversation, key)?;
-                let row = [&conversation.0[..], &message.content].concat();
-                ctx.db.write(Table::Outbox, &key.0, now(), &row)?;
-                flush(ctx).await?;
+                enqueue(ctx, conversation, key, now(), &message.content).await?;
             }
         }
         OrgAction::Edit {

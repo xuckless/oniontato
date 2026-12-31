@@ -90,11 +90,17 @@ fn name(action: &Action) -> &'static str {
             O::SaveCustomRole { .. } => "SaveCustomRole",
             O::DeleteCustomRole(_) => "DeleteCustomRole",
             O::SetOrgPicture { .. } => "SetOrgPicture",
+            // The core sends it itself for small files: it has no control.
+            O::AutoDownload { .. } => "AutoDownload",
+            // TODO: these three have no control yet; each joins `ALL` with the one that sends it.
+            O::CancelUpload { .. } => "CancelUpload",
+            O::ExportAccount(_) => "ExportAccount",
+            O::DeleteAccount => "DeleteAccount",
         },
     }
 }
 
-/// Every name `name` can give that has a control.
+/// Every name `name` can give that a control sends.
 const ALL: [&str; 52] = [
     "Go",
     "DismissNotice",

@@ -42,7 +42,7 @@ dirs = "6"
 env_logger = "0.11"
 futures = "0.3"
 getrandom = "0.2"
-image = { version = "0.25", default-features = false, features = ["gif", "png"] }
+image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 jiff = "1"
 libwebrtc = "0.5.2"
 log = "0.4"
@@ -70,6 +70,7 @@ openmls_libcrux_crypto = { version = "0.5", features = ["draft-ietf-mls-pq-ciphe
 async-trait = "0.1"
 fs2 = "0.4"
 rustls-acme = { version = "0.16", default-features = false, features = ["aws-lc-rs", "tls12", "webpki-roots"] }
+tower = { version = "0.5", features = ["util"] }
 turn = "0.11"
 webrtc-util = { version = "0.12", default-features = false, features = ["conn", "vnet"] }
 

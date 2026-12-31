@@ -25,14 +25,23 @@ pub(crate) fn refusal(state: &AppState, action: &Action) -> Option<&'static str>
         (Lock::Off | Lock::Open, Action::Unlock { .. }) => Some("The app isn't locked."),
         (Lock::Off, Action::Lock) => Some("Set a PIN first: without one there is nothing to lock."),
         // Looking is how the person learns why; leaving is always theirs.
-        (_, Action::Org(_, OrgAction::Open(_) | OrgAction::SignOut | OrgAction::Reconnect)) => None,
+        (
+            _,
+            Action::Org(
+                _,
+                OrgAction::Open(_)
+                | OrgAction::SignOut
+                | OrgAction::DeleteAccount
+                | OrgAction::Reconnect,
+            ),
+        ) => None,
         (_, Action::Org(id, _)) if account(id).is_some_and(|a| state.needs_pin(a)) => {
             Some("This org asks for a PIN on this app. Set one first.")
         }
-        (_, Action::Org(id, OrgAction::Download { .. }))
+        (_, Action::Org(id, OrgAction::Download { .. } | OrgAction::ExportAccount(_)))
             if account(id).is_some_and(|a| a.session_only) =>
         {
-            Some("Nothing of this org is written to disk, so files can't be saved.")
+            Some("Nothing of this org is written to disk, so nothing of it can be saved.")
         }
         _ => None,
     }
@@ -261,6 +270,7 @@ fn apply_change(account: &mut Account, change: Change) {
             account.org_banner = banner;
         }
         Change::Policy(policy) => account.policy = policy,
+        Change::Keeps(keeps) => account.keeps = keeps,
         Change::Members(members) => {
             members.into_iter().for_each(|m| upsert_member(account, m));
             arrange(account);

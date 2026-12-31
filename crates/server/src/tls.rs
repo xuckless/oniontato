@@ -6,7 +6,10 @@ use std::path::Path;
 use std::sync::{Arc, Weak};
 
 use futures::StreamExt;
-use oniontato_admin_api::{Certificate, Reach};
+use oniontato_admin_api::server_config::Certificate;
+use oniontato_admin_api::status::Reach;
+use oniontato_admin_api::{AutomaticCertificate, CertificateFiles};
+use oniontato_protocol::Ack;
 use oniontato_tunnel::certs::CertFiles;
 use rustls::ServerConfig;
 use rustls::crypto::aws_lc_rs;
@@ -99,12 +102,12 @@ pub(crate) fn acceptor(
     let provider = Arc::new(aws_lc_rs::default_provider());
     let (certificates, protocols, renewing): (Arc<dyn ResolvesServerCert>, Vec<&[u8]>, _) =
         match &app.cfg.certificate {
-            Certificate::None => return Ok(None),
-            Certificate::Files { cert, key } => {
+            None => return Ok(None),
+            Some(Certificate::Files(CertificateFiles { cert, key })) => {
                 let files = CertFiles::open(cert.into(), key.into()).map_err(Error::internal)?;
                 (Arc::new(files), vec![HTTP], None)
             }
-            Certificate::Automatic { contact_email } => {
+            Some(Certificate::Automatic(AutomaticCertificate { contact_email })) => {
                 let Some(domain) = domain else {
                     return Ok(None);
                 };
@@ -116,7 +119,7 @@ pub(crate) fn acceptor(
                 let resolver = state.resolver();
                 let weak: Weak<App> = Arc::downgrade(app);
                 let (renewing, mut dropped) = oneshot::channel();
-                reach::set(app, way, Reach::Connecting);
+                reach::set(app, way, Reach::Connecting(Ack {}));
                 // Polling the state is what orders and renews the certificate.
                 tokio::spawn(async move {
                     loop {
@@ -129,7 +132,7 @@ pub(crate) fn acceptor(
                         };
                         match event {
                             Ok(EventOk::Cert(..)) => {
-                                reach::set(&app, way, Reach::Online);
+                                reach::set(&app, way, Reach::Online(Ack {}));
                             }
                             Ok(EventOk::AccountCacheStore) => {}
                             Err(error) => {
@@ -138,7 +141,7 @@ pub(crate) fn acceptor(
                                     "Could not get a certificate: {error}. {}",
                                     way.certificate_advice()
                                 );
-                                reach::set(&app, way, Reach::Problem { message });
+                                reach::set(&app, way, Reach::Problem(message));
                             }
                         }
                     }
@@ -176,15 +179,15 @@ mod tests {
             (Way::RelayCertificate, "relay"),
         ] {
             let mut config = Config::default();
-            config.0.certificate = Certificate::Automatic {
+            config.0.certificate = Some(Certificate::Automatic(AutomaticCertificate {
                 contact_email: None,
-            };
+            }));
             config.0.data_dir = dir.path().to_string_lossy().into_owned();
             let app = App::open(config, dir.path()).await.expect("the app");
             let _acceptor = acceptor(&app, Some("potato.example.org"), way).expect("an acceptor");
             let message = tokio::time::timeout(Duration::from_secs(20), async {
                 loop {
-                    if let Reach::Problem { message } = reach::state(&app) {
+                    if let Reach::Problem(message) = reach::state(&app) {
                         return message;
                     }
                     tokio::task::yield_now().await;

@@ -17,7 +17,7 @@ use crate::app::{App, random};
 use crate::limits::{per_hour, subject};
 use crate::members::Newcomer;
 use crate::tls::CertHash;
-use crate::{Error, approvals, audit, devices, invites, members, orgs, policy};
+use crate::{Error, approvals, audit, devices, invites, jobs, members, orgs, policy};
 
 /// Who is asking.
 #[derive(Clone, Debug)]
@@ -29,10 +29,12 @@ pub struct Session {
     /// The settings a custom role lets them through, besides what `role` does.
     pub grants: Vec<String>,
     pub username: String,
+    /// Which signed-in session this is: the hash of its token.
+    pub token_hash: [u8; 32],
 }
 
 impl Session {
-    fn of(user: &members::UserRow, device: [u8; 32]) -> Self {
+    fn of(user: &members::UserRow, device: [u8; 32], token_hash: [u8; 32]) -> Self {
         Self {
             org: user.org,
             user: user.id,
@@ -40,6 +42,7 @@ impl Session {
             role: user.role,
             grants: user.grants.clone(),
             username: user.username.clone(),
+            token_hash,
         }
     }
 }
@@ -234,6 +237,7 @@ impl Issued {
             device_id: self.signed.session.device.to_vec().into(),
             me: Some(me),
             policy: self.policy.to_wire(),
+            keeps: Some(jobs::keeps(&app.cfg)),
         };
         Entry::SignedIn(Box::new(self.signed), Box::new(reply))
     }
@@ -279,7 +283,7 @@ fn issue(
     Ok(Issued {
         token,
         signed: SignedIn {
-            session: Session::of(&user, device),
+            session: Session::of(&user, device, token_hash),
             token_hash,
         },
         user,
@@ -399,7 +403,7 @@ fn stored(
     }
     Ok(Ok(Stored {
         signed: SignedIn {
-            session: Session::of(&user, device),
+            session: Session::of(&user, device, token_hash),
             token_hash,
         },
         user,

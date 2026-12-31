@@ -1,10 +1,9 @@
-//! The admin API, typed. Every call blocks: run it off the main thread.
+//! The admin API, typed: protobuf both ways. Every call blocks: run it off the main thread.
 
 use std::time::Duration;
 
-use oniontato_admin_api::{ApiError, PATH};
-use reqwest::{Method, Url, blocking::Client};
-use serde::{Serialize, de::DeserializeOwned};
+use oniontato_admin_api::{Ack, ApiError, CONTENT_TYPE, PATH, prost::Message};
+use reqwest::{Method, Url, blocking::Client, header};
 
 pub struct Api {
     http: Client,
@@ -37,23 +36,24 @@ impl Api {
         })
     }
 
-    pub fn get<T: DeserializeOwned>(&self, path: &str) -> Answer<T> {
-        self.call(Method::GET, path, None::<&()>)
+    pub fn get<T: Message + Default>(&self, path: &str) -> Answer<T> {
+        self.call(Method::GET, path, None::<&Ack>)
     }
 
-    /// An answer without a body reads as `()`.
-    pub fn call<T: DeserializeOwned>(
+    pub fn call<T: Message + Default>(
         &self,
         method: Method,
         path: &str,
-        body: Option<&impl Serialize>,
+        body: Option<&impl Message>,
     ) -> Answer<T> {
         let mut request = self
             .http
             .request(method, format!("{}/{path}", self.base))
             .bearer_auth(&self.token);
         if let Some(body) = body {
-            request = request.json(body);
+            request = request
+                .header(header::CONTENT_TYPE, CONTENT_TYPE)
+                .body(body.encode_to_vec());
         }
         let response = request
             .send()
@@ -61,13 +61,14 @@ impl Api {
         let status = response.status();
         let bytes = response.bytes().map_err(|error| error.to_string())?;
         if !status.is_success() {
-            return Err(serde_json::from_slice::<ApiError>(&bytes).map_or_else(
-                |_| format!("The server answered {status}."),
-                |error| error.message,
-            ));
+            return Err(ApiError::decode(bytes)
+                .ok()
+                .filter(|error| !error.message.is_empty())
+                .map_or_else(
+                    || format!("The server answered {status}."),
+                    |error| error.message,
+                ));
         }
-        let json: &[u8] = if bytes.is_empty() { b"null" } else { &bytes };
-        serde_json::from_slice(json)
-            .map_err(|error| format!("The server's answer can't be read: {error}"))
+        T::decode(bytes).map_err(|error| format!("The server's answer can't be read: {error}"))
     }
 }

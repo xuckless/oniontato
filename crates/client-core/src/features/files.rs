@@ -1,27 +1,42 @@
 //! Files: encrypted chunk by chunk with a key of their own, moved over HTTP.
+//!
+//! A message with files has its place in the timeline from the start:
+//! Sending -> (every file uploaded) -> the outbox; Sending -> Failed or cancelled -> (retry) Sending.
+//! What has to be uploaded is kept until the message is handed to the outbox, so a retry needs no retyping.
+
+pub(crate) mod location;
+pub(crate) mod picture;
 
 use std::{
+    collections::HashMap,
+    ffi::OsString,
+    future::Future,
+    io::Cursor,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError},
 };
 
 use oniontato_crypto::{CHUNK_OVERHEAD, FileKey};
 use oniontato_policy::keys;
 use oniontato_protocol::{
-    self as protocol, ErrorCode, FILE_CHUNK, FILES_PATH, client_frame, prost::Message as _,
+    self as protocol, ErrorCode, FILE_CHUNK, FILES_PATH, TransferDirection, client_frame,
+    prost::Message as _,
 };
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::task::JoinHandle;
 
 use super::{FeatureEvent, tell};
 use crate::{
-    AccountId, Id,
+    AccountId, Action, Id,
     action::OrgAction,
     conversations::Chat,
     ctx::{Ctx, Error, random, reply},
     db::Table,
-    join, reducer,
-    state::{AppState, Body, Transfer},
+    event::Input,
+    join, messages, reducer,
+    state::{AppState, Body, Privacy, Transfer},
 };
 
 /// By extension; anything else is `application/octet-stream`.
@@ -45,9 +60,448 @@ const MIME: &[(&str, &str)] = &[
     ("zip", "application/zip"),
 ];
 
-const EXIF: &[u8] = b"Exif\0\0";
-/// Bytes of one value of each TIFF field type.
-const TIFF_SIZES: [usize; 13] = [0, 1, 1, 2, 4, 8, 1, 1, 2, 4, 8, 4, 8];
+/// Pictures up to this size are looked into for a thumbnail; a larger one is sent without.
+const PICTURE_MAX: u64 = 64 * 1024 * 1024;
+/// What the thumbnails of one message may take together.
+const THUMBNAILS_MAX: usize = 128 * 1024;
+/// Uploads that are not finished, by their message.
+const UPLOAD: &[u8] = b"upload";
+
+/// The transfers under way, so that they can be stopped: uploads by message, downloads by file.
+#[derive(Default)]
+pub(crate) struct Transfers(Mutex<HashMap<Id, JoinHandle<()>>>);
+
+impl Transfers {
+    fn tasks(&self) -> std::sync::MutexGuard<'_, HashMap<Id, JoinHandle<()>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn running(&self, key: Id) -> bool {
+        self.tasks()
+            .get(&key)
+            .is_some_and(|task| !task.is_finished())
+    }
+
+    /// Runs `task` unless one for `key` is running already.
+    fn start(&self, key: Id, task: impl Future<Output = ()> + Send + 'static) {
+        if !self.running(key) {
+            let mut tasks = self.tasks();
+            tasks.retain(|_, task| !task.is_finished());
+            tasks.insert(key, tokio::spawn(task));
+        }
+    }
+
+    /// Stops the transfer at its next wait, and says whether there was one.
+    fn stop(&self, key: Id) -> bool {
+        self.tasks()
+            .remove(&key)
+            .filter(|task| !task.is_finished())
+            .inspect(JoinHandle::abort)
+            .is_some()
+    }
+
+    /// Stops everything and waits until nothing writes any more.
+    pub(crate) async fn stop_all(&self) {
+        let tasks: Vec<_> = self.tasks().drain().map(|(_, task)| task).collect();
+        for task in tasks {
+            task.abort();
+            // Aborted, or done: either way it has ended.
+            let _ = task.await;
+        }
+    }
+}
+
+/// A message whose files are not all on the server yet.
+#[derive(Serialize, Deserialize)]
+struct Upload {
+    conversation: [u8; 16],
+    text: String,
+    reply_to: Option<u64>,
+    files: Vec<Outgoing>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Outgoing {
+    /// As the system spells it: a name need not be UTF-8.
+    path: OsString,
+    /// The id the timeline shows it by until the server has named it.
+    shown: [u8; 16],
+    /// An unfinished file on the server.
+    open: Option<[u8; 16]>,
+    /// The encoded `Attachment`, once it is all there.
+    sent: Option<Vec<u8>>,
+}
+
+fn row(message: Id) -> Vec<u8> {
+    [UPLOAD, &message.0].concat()
+}
+
+fn load(ctx: &Ctx, message: Id) -> Result<Option<Upload>, Error> {
+    ctx.db
+        .read(Table::Extra, &row(message))?
+        .map(|bytes| serde_json::from_slice(&bytes).map_err(|e| Error::Storage(e.to_string())))
+        .transpose()
+}
+
+fn save(ctx: &Ctx, message: Id, upload: &Upload) -> Result<(), Error> {
+    let bytes = serde_json::to_vec(upload).map_err(|e| Error::Storage(e.to_string()))?;
+    ctx.db.write(Table::Extra, &row(message), 0, &bytes)
+}
+
+/// Whether this message still has files to upload.
+pub(crate) fn pending(ctx: &Ctx, message: Id) -> bool {
+    matches!(ctx.db.read(Table::Extra, &row(message)), Ok(Some(_)))
+}
+
+fn extension(path: &Path) -> String {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+}
+
+fn mime(path: &Path) -> &'static str {
+    let extension = extension(path);
+    MIME.iter()
+        .find(|(known, _)| *known == extension)
+        .map_or("application/octet-stream", |(_, m)| m)
+}
+
+/// Never fails, so that the message and its text exist before anything can go wrong with a file.
+fn name(path: &Path) -> String {
+    path.file_name()
+        .map_or_else(|| "file".into(), |name| name.to_string_lossy().into_owned())
+}
+
+/// Shows the message at once, then uploads its files.
+pub(crate) fn send(
+    ctx: &Arc<Ctx>,
+    conversation: Id,
+    text: String,
+    reply_to: Option<u64>,
+    paths: Vec<PathBuf>,
+) -> Result<(), Error> {
+    let key = Id(random()?);
+    let mut files = Vec::with_capacity(paths.len());
+    let mut shown = Vec::with_capacity(paths.len());
+    for path in paths {
+        let id = random()?;
+        shown.push(protocol::Attachment {
+            file_id: id.to_vec().into(),
+            name: name(&path),
+            mime: mime(&path).to_owned(),
+            // Unreadable files are reported by the upload.
+            size: std::fs::metadata(&path).map_or(0, |meta| meta.len()),
+            ..Default::default()
+        });
+        files.push(Outgoing {
+            path: path.into_os_string(),
+            shown: id,
+            open: None,
+            sent: None,
+        });
+    }
+    let content = messages::text(ctx, conversation, text.clone(), reply_to, shown)?;
+    let upload = Upload {
+        conversation: conversation.0,
+        text,
+        reply_to,
+        files,
+    };
+    // Before the message shows, so that it is never one without what a retry needs.
+    save(ctx, key, &upload)?;
+    messages::compose(ctx, conversation, key, content)?;
+    start(ctx, key);
+    Ok(())
+}
+
+fn start(ctx: &Arc<Ctx>, message: Id) {
+    let task = ctx.clone();
+    ctx.transfers.start(message, async move {
+        if let Err(error) = run(&task, message).await {
+            let why = error.to_string();
+            let failed = load(&task, message).and_then(|upload| match upload {
+                Some(upload) => messages::mark(&task, Id(upload.conversation), message, Some(why)),
+                None => Ok(()),
+            });
+            if let Err(error) = failed {
+                task.emit.problem(error);
+            }
+        }
+    });
+}
+
+/// Tries a failed or cancelled upload again. Files already uploaded are not sent a second time.
+pub(crate) fn retry(ctx: &Arc<Ctx>, conversation: Id, message: Id) -> Result<(), Error> {
+    messages::mark(ctx, conversation, message, None)?;
+    start(ctx, message);
+    Ok(())
+}
+
+fn cancel(ctx: &Ctx, conversation: Id, message: Id) -> Result<(), Error> {
+    if ctx.transfers.stop(message) {
+        messages::mark(
+            ctx,
+            conversation,
+            message,
+            Some("You cancelled the upload.".to_owned()),
+        )?;
+        abandon(ctx, message)?;
+    }
+    Ok(())
+}
+
+/// Tells the server, if it can be told, to drop what was never finished. If not, it does so itself after a day.
+fn abandon(ctx: &Ctx, message: Id) -> Result<(), Error> {
+    let open = load(ctx, message)?
+        .into_iter()
+        .flat_map(|upload| upload.files)
+        .filter_map(|file| file.open);
+    for file in open {
+        ctx.conn
+            .notify(client_frame::Body::AbandonFile(protocol::AbandonFile {
+                file_id: file.to_vec().into(),
+            }));
+    }
+    Ok(())
+}
+
+/// The message is going away: nothing of its upload stays.
+pub(crate) fn forget(ctx: &Ctx, message: Id) -> Result<(), Error> {
+    ctx.transfers.stop(message);
+    abandon(ctx, message)?;
+    ctx.db.remove(Table::Extra, &row(message))
+}
+
+/// After a start: no upload survives the app closing, and neither does the plain part of a download.
+pub(crate) fn interrupted(ctx: &Ctx) -> Result<(), Error> {
+    for row in ctx.db.page(Table::Extra, UPLOAD, i64::MAX, 1000)?.0 {
+        if let Some(key) = row.key.get(UPLOAD.len()..).and_then(Id::from_slice)
+            && let Some(upload) = load(ctx, key)?
+        {
+            let why = "The upload was interrupted.".to_owned();
+            messages::mark(ctx, Id(upload.conversation), key, Some(why))?;
+        }
+    }
+    // There may be no downloads.
+    for folder in std::fs::read_dir(folder(&ctx.dir, ctx.account))
+        .into_iter()
+        .flatten()
+    {
+        for file in std::fs::read_dir(folder?.path())? {
+            let path = file?.path();
+            if path.extension().is_some_and(|e| e == "part") {
+                std::fs::remove_file(path)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// What is actually uploaded of one file.
+struct Source {
+    name: String,
+    mime: &'static str,
+    bytes: Box<dyn AsyncRead + Unpin + Send>,
+    size: u64,
+    /// Laid over the bytes as they go: where it was taken, removed.
+    patches: Vec<location::Patch>,
+    picture: picture::Picture,
+}
+
+/// Reads a file as the org wants it sent: without its location, shrunk if quality is capped, with a thumbnail.
+async fn prepare(ctx: &Ctx, path: &Path, room: usize) -> Result<Source, Error> {
+    let policy = ctx.me().map(|a| a.policy.clone()).unwrap_or_default();
+    let (strip, quality) = (
+        policy.flag(keys::FILES_STRIP_LOCATION),
+        policy.text(keys::FILES_MEDIA_QUALITY).to_owned(),
+    );
+    let (mut name, mut mime) = (name(path), mime(path));
+    let path = path.to_owned();
+    let size = tokio::fs::metadata(&path).await?.len();
+    let look = picture::PICTURES.contains(&mime) && size <= PICTURE_MAX;
+    // Decoding takes a while, and the engine has one thread.
+    let (file, patches, mut picture) = tokio::task::spawn_blocking(move || {
+        let mut picture = picture::Picture::default();
+        if look {
+            picture = picture::picture(&std::fs::read(&path)?, &quality, room);
+        }
+        let mut file = std::fs::File::open(&path)?;
+        let patches = match strip && picture.smaller.is_none() {
+            true => location::patches(&mut file).map_err(|error| match error.kind() {
+                std::io::ErrorKind::InvalidData => Error::Invalid(
+                    "This file is damaged, so where it was taken can't be removed from it.",
+                ),
+                _ => error.into(),
+            })?,
+            false => Vec::new(),
+        };
+        std::io::Seek::rewind(&mut file)?;
+        Ok::<_, Error>((file, patches, picture))
+    })
+    .await
+    .map_err(|error| Error::Storage(error.to_string()))??;
+    let (bytes, size): (Box<dyn AsyncRead + Unpin + Send>, u64) = match picture.smaller.take() {
+        // Encoded anew, so it holds no metadata at all.
+        Some((data, kind, extension)) => {
+            if mime != kind {
+                name = Path::new(&name)
+                    .with_extension(extension)
+                    .to_string_lossy()
+                    .into_owned();
+                mime = kind;
+            }
+            let size = data.len() as u64;
+            (Box::new(Cursor::new(data)), size)
+        }
+        None => (Box::new(tokio::fs::File::from_std(file)), size),
+    };
+    Ok(Source {
+        name,
+        mime,
+        bytes,
+        size,
+        patches,
+        picture,
+    })
+}
+
+/// Uploads one file and returns what the message carries: its name and, when end-to-end encrypted, its key.
+async fn upload(
+    ctx: &Ctx,
+    message: Id,
+    at: usize,
+    upload: &mut Upload,
+) -> Result<protocol::Attachment, Error> {
+    let conversation = Id(upload.conversation);
+    let shown = Id(upload.files[at].shown);
+    let show = |done: f32| {
+        tell(
+            ctx,
+            FeatureEvent::Files(Event {
+                conversation,
+                message,
+                file: shown,
+                transfer: Transfer::Running(done),
+            }),
+        )
+    };
+    show(0.0);
+    // What an earlier try left on the server gives back its room first.
+    if let Some(file) = upload.files[at].open.take() {
+        let body = client_frame::Body::AbandonFile(protocol::AbandonFile {
+            file_id: file.to_vec().into(),
+        });
+        ctx.conn.request(body).await?;
+        save(ctx, message, upload)?;
+    }
+    let room = THUMBNAILS_MAX / upload.files.len();
+    let mut source = prepare(ctx, Path::new(&upload.files[at].path), room).await?;
+    let readable = Chat::load(&ctx.db, conversation)?.server_readable();
+    // The server refuses these anyway; this saves sending them first.
+    if readable
+        && ctx
+            .me()
+            .is_some_and(|a| a.policy.check_file_name(&source.name).is_err())
+    {
+        return Err(Error::Invalid(
+            "This org does not accept this type of file here.",
+        ));
+    }
+    let count = chunks(source.size)?;
+    let key = match readable {
+        true => None,
+        false => Some(FileKey::new()?),
+    };
+    let overhead = key
+        .as_ref()
+        .map_or(0, |_| u64::from(count) * CHUNK_OVERHEAD as u64);
+    let create = protocol::CreateFile {
+        conversation_id: conversation.0.to_vec().into(),
+        size: source.size + overhead,
+        chunks: count,
+    };
+    let created = reply!(
+        ctx.conn
+            .request(client_frame::Body::CreateFile(create))
+            .await?,
+        FileCreated
+    )?;
+    let file = Id::from_slice(&created.file_id).ok_or(Error::Protocol)?;
+    upload.files[at].open = Some(file.0);
+    save(ctx, message, upload)?;
+    let mut ticket = created.ticket.to_vec();
+    let mut hash = Sha256::new();
+    let mut offset = 0;
+    for index in 0..count {
+        let mut chunk = vec![0; (source.size - offset).min(FILE_CHUNK as u64) as usize];
+        source.bytes.read_exact(&mut chunk).await?;
+        location::apply(&source.patches, offset, &mut chunk);
+        offset += chunk.len() as u64;
+        hash.update(&chunk);
+        let body = match &key {
+            Some(key) => key.seal(index, count, &chunk)?,
+            None => chunk,
+        };
+        let address = url(ctx, file, index)?;
+        let put = || ctx.http.put(address.clone()).body(body.clone());
+        with_ticket(ctx, file, TransferDirection::Up, &mut ticket, put).await?;
+        show((index + 1) as f32 / count as f32);
+    }
+    let finish = protocol::FinishFile {
+        file_id: created.file_id.clone(),
+    };
+    ctx.conn
+        .request(client_frame::Body::FinishFile(finish))
+        .await?;
+    Ok(protocol::Attachment {
+        file_id: created.file_id,
+        name: source.name,
+        mime: source.mime.to_owned(),
+        size: source.size,
+        key: key
+            .map(|k| k.as_bytes().to_vec())
+            .unwrap_or_default()
+            .into(),
+        sha256: hash.finalize().to_vec().into(),
+        width: source.picture.width,
+        height: source.picture.height,
+        thumbnail: source.picture.thumbnail.into(),
+    })
+}
+
+/// Uploads what is not uploaded yet, then hands the message to the outbox.
+async fn run(ctx: &Ctx, message: Id) -> Result<(), Error> {
+    let Some(mut pending) = load(ctx, message)? else {
+        return Ok(());
+    };
+    let mut attachments = Vec::with_capacity(pending.files.len());
+    for at in 0..pending.files.len() {
+        let attachment = match &pending.files[at].sent {
+            Some(sent) => {
+                protocol::Attachment::decode(sent.as_slice()).map_err(|_| Error::Protocol)?
+            }
+            None => {
+                let attachment = upload(ctx, message, at, &mut pending).await?;
+                pending.files[at].sent = Some(attachment.encode_to_vec());
+                pending.files[at].open = None;
+                save(ctx, message, &pending)?;
+                attachment
+            }
+        };
+        attachments.push(attachment);
+    }
+    let conversation = Id(pending.conversation);
+    let content = messages::text(
+        ctx,
+        conversation,
+        pending.text,
+        pending.reply_to,
+        attachments,
+    )?;
+    ctx.db.remove(Table::Extra, &row(message))?;
+    messages::post(ctx, conversation, message, content).await
+}
 
 pub(crate) struct Event {
     conversation: Id,
@@ -86,6 +540,39 @@ fn url(ctx: &Ctx, file: Id, index: u32) -> Result<String, Error> {
     ))
 }
 
+/// Makes one request with the file's ticket. An empty `ticket`, or one that no longer holds (it ran out, or the
+/// session it was made in ended), is replaced over the socket. The session's token never goes over HTTP.
+async fn with_ticket(
+    ctx: &Ctx,
+    file: Id,
+    direction: TransferDirection,
+    ticket: &mut Vec<u8>,
+    request: impl Fn() -> reqwest::RequestBuilder,
+) -> Result<reqwest::Response, Error> {
+    let send = |ticket: &[u8]| {
+        let hex: String = ticket.iter().map(|byte| format!("{byte:02x}")).collect();
+        request()
+            .header(reqwest::header::AUTHORIZATION, format!("Ticket {hex}"))
+            .send()
+    };
+    if !ticket.is_empty() {
+        let response = send(ticket).await?;
+        if response.status() != reqwest::StatusCode::UNAUTHORIZED {
+            return accepted(response).await;
+        }
+    }
+    let ask = protocol::TransferTicket {
+        file_id: file.0.to_vec().into(),
+        direction: direction as i32,
+    };
+    let answer = ctx
+        .conn
+        .request(client_frame::Body::TransferTicket(ask))
+        .await?;
+    *ticket = reply!(answer, Ticket)?.ticket.to_vec();
+    accepted(send(ticket).await?).await
+}
+
 /// The server's refusal in its own words.
 async fn accepted(response: reqwest::Response) -> Result<reqwest::Response, Error> {
     let status = response.status();
@@ -109,160 +596,49 @@ fn chunks(size: u64) -> Result<u32, Error> {
         .map_err(|_| Error::Invalid("This file is too large."))
 }
 
-fn number(tiff: &[u8], at: usize, len: usize) -> Option<usize> {
-    let mut bytes = tiff.get(at..at.checked_add(len)?)?.to_vec();
-    if tiff.starts_with(b"II") {
-        bytes.reverse();
-    }
-    Some(bytes.iter().fold(0, |n, byte| n << 8 | usize::from(*byte)))
-}
-
-/// Zeroes the GPS directory of an EXIF block, which keeps the orientation and everything else.
-fn blank_gps(tiff: &mut [u8]) -> Option<()> {
-    let first = number(tiff, 4, 4)?;
-    for entry in (0..number(tiff, first, 2)?).map(|i| first + 2 + i * 12) {
-        if number(tiff, entry, 2)? != 0x8825 {
-            continue;
-        }
-        let gps = number(tiff, entry + 8, 4)?;
-        for field in (0..number(tiff, gps, 2)?).map(|i| gps + 2 + i * 12) {
-            let len = TIFF_SIZES
-                .get(number(tiff, field + 2, 2)?)?
-                .checked_mul(number(tiff, field + 4, 4)?)?;
-            if len > 4 {
-                let at = number(tiff, field + 8, 4)?;
-                tiff.get_mut(at..at.checked_add(len)?)?.fill(0);
-            }
-            tiff.get_mut(field..field + 12)?.fill(0);
-        }
-        tiff.get_mut(gps..gps + 2)?.fill(0);
-    }
-    Some(())
-}
-
-/// Removes where a JPEG was taken, in place: the EXIF GPS directory, and XMP as a whole.
-fn strip_location(jpeg: &mut [u8]) {
-    if !jpeg.starts_with(&[0xFF, 0xD8]) {
-        return;
-    }
-    let mut at = 2;
-    while let Some(&[0xFF, marker, high, low]) = jpeg.get(at..at + 4)
-        && marker != 0xDA
-    {
-        let end = at + 2 + usize::from(u16::from_be_bytes([high, low]));
-        let Some(segment) = jpeg.get_mut(at + 4..end) else {
-            return;
-        };
-        if marker == 0xE1 {
-            if segment.starts_with(EXIF) {
-                // A directory that doesn't parse holds nothing a reader would find either.
-                let _ = blank_gps(&mut segment[EXIF.len()..]);
-            } else {
-                segment.fill(b' ');
-            }
-        }
-        at = end;
-    }
-}
-
-/// Uploads one file and returns what the message carries: its name and, when end-to-end encrypted, its key.
-pub(crate) async fn upload(
+/// Fetches the small files of a new message without being asked: not at the Private level, not for an account that
+/// leaves no trace, and not while the org is waiting for a PIN.
+pub(crate) fn auto_download(
     ctx: &Ctx,
     conversation: Id,
-    path: &Path,
-) -> Result<protocol::Attachment, Error> {
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or(Error::Invalid("That file has no name."))?;
-    let extension = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let mime = MIME
-        .iter()
-        .find(|(known, _)| *known == extension)
-        .map_or("application/octet-stream", |(_, m)| m);
-    let mut source = tokio::fs::File::open(path).await?;
-    let size = source.metadata().await?.len();
-    let count = chunks(size)?;
-    let key = match Chat::load(&ctx.db, conversation)?.server_readable() {
-        true => None,
-        false => Some(FileKey::new()?),
-    };
-    let overhead = key
-        .as_ref()
-        .map_or(0, |_| u64::from(count) * CHUNK_OVERHEAD as u64);
-    let create = protocol::CreateFile {
-        conversation_id: conversation.0.to_vec().into(),
-        size: size + overhead,
-        chunks: count,
-    };
-    let created = reply!(
-        ctx.conn
-            .request(client_frame::Body::CreateFile(create))
-            .await?,
-        FileCreated
-    )?;
-    let file = Id::from_slice(&created.file_id).ok_or(Error::Protocol)?;
-    let strip = ctx
-        .me()
-        .is_some_and(|a| a.policy.flag(keys::FILES_STRIP_LOCATION));
-    let mut hash = Sha256::new();
-    let mut left = size;
-    for index in 0..count {
-        let mut chunk = vec![0; left.min(FILE_CHUNK as u64) as usize];
-        source.read_exact(&mut chunk).await?;
-        left -= chunk.len() as u64;
-        // A photo's metadata is at its start.
-        if strip && index == 0 {
-            strip_location(&mut chunk);
-        }
-        hash.update(&chunk);
-        let body = match &key {
-            Some(key) => key.seal(index, count, &chunk)?,
-            None => chunk,
-        };
-        let put = ctx
-            .http
-            .put(url(ctx, file, index)?)
-            .bearer_auth(ctx.conn.token())
-            .body(body);
-        accepted(put.send().await?).await?;
+    message: Id,
+    attachments: &[protocol::Attachment],
+) {
+    let Some(account) = ctx.me() else { return };
+    let state = ctx.state();
+    let held_back = state.privacy(&account) == Privacy::Private
+        || account.session_only
+        || state.needs_pin(&account);
+    let most = account
+        .policy
+        .number(keys::FILES_AUTO_DOWNLOAD_MAX_BYTES)
+        .cast_unsigned();
+    if held_back || most == 0 || !account.policy.flag(keys::FILES_ENABLED) {
+        return;
     }
-    let finish = protocol::FinishFile {
-        file_id: created.file_id.clone(),
-    };
-    ctx.conn
-        .request(client_frame::Body::FinishFile(finish))
-        .await?;
-    Ok(protocol::Attachment {
-        file_id: created.file_id,
-        name: name.to_owned(),
-        mime: (*mime).to_owned(),
-        size,
-        key: key
-            .map(|k| k.as_bytes().to_vec())
-            .unwrap_or_default()
-            .into(),
-        sha256: hash.finalize().to_vec().into(),
-        ..Default::default()
-    })
+    for file in attachments
+        .iter()
+        .filter(|a| a.size <= most)
+        .filter_map(|a| Id::from_slice(&a.file_id))
+    {
+        let download = OrgAction::AutoDownload {
+            conversation,
+            message,
+            file,
+        };
+        // Fails only when the engine is gone.
+        let _ = ctx
+            .emit
+            .0
+            .send(Input::Action(Action::Org(ctx.account, download)));
+    }
 }
 
-pub(super) async fn handle(ctx: Arc<Ctx>, action: OrgAction) -> Result<(), Error> {
-    let OrgAction::Download {
-        conversation,
-        message,
-        file,
-    } = action
-    else {
-        return Ok(());
-    };
+/// Fetches, checks and keeps one file.
+async fn download(ctx: &Ctx, conversation: Id, message: Id, file: Id) -> Result<(), Error> {
     let show = |transfer| {
         tell(
-            &ctx,
+            ctx,
             FeatureEvent::Files(Event {
                 conversation,
                 message,
@@ -314,12 +690,14 @@ pub(super) async fn handle(ctx: Arc<Ctx>, action: OrgAction) -> Result<(), Error
         let count = chunks(attachment.size)?;
         let mut hash = Sha256::new();
         let mut size = 0;
+        let mut ticket = Vec::new();
         for index in 0..count {
-            let get = ctx
-                .http
-                .get(url(&ctx, file, index)?)
-                .bearer_auth(ctx.conn.token());
-            let body = accepted(get.send().await?).await?.bytes().await?;
+            let address = url(ctx, file, index)?;
+            let get = || ctx.http.get(address.clone());
+            let body = with_ticket(ctx, file, TransferDirection::Down, &mut ticket, get)
+                .await?
+                .bytes()
+                .await?;
             let chunk = match &key {
                 Some(key) => key.open(index, count, &body)?,
                 None => body.to_vec().into(),
@@ -333,18 +711,22 @@ pub(super) async fn handle(ctx: Arc<Ctx>, action: OrgAction) -> Result<(), Error
             return Err(Error::Invalid("The file is not the one that was sent."));
         }
         target.flush().await?;
+        // Nothing waits from here on, so the message can't be deleted between the look and the keeping.
+        if ctx.db.read(Table::Files, &file.0)?.is_none() {
+            return Err(Error::Invalid("That file is gone."));
+        }
         let path = into.join(name);
-        tokio::fs::rename(&part, &path).await?;
+        std::fs::rename(&part, &path)?;
+        ctx.db.write(
+            Table::LocalFiles,
+            &file.0,
+            0,
+            path.to_string_lossy().as_bytes(),
+        )?;
         Ok(path)
     };
     match fetched.await {
         Ok(path) => {
-            ctx.db.write(
-                Table::LocalFiles,
-                &file.0,
-                0,
-                path.to_string_lossy().as_bytes(),
-            )?;
             show(Transfer::Local(path));
             Ok(())
         }
@@ -358,5 +740,43 @@ pub(super) async fn handle(ctx: Arc<Ctx>, action: OrgAction) -> Result<(), Error
             show(Transfer::Failed(error.to_string()));
             Err(error)
         }
+    }
+}
+
+/// Fetches in the background; `asked` is whether a failure is news to the person.
+fn fetch(ctx: &Arc<Ctx>, conversation: Id, message: Id, file: Id, asked: bool) {
+    let task = ctx.clone();
+    ctx.transfers.start(file, async move {
+        if let Err(error) = download(&task, conversation, message, file).await
+            && asked
+        {
+            task.emit.problem(error);
+        }
+    });
+}
+
+pub(super) async fn handle(ctx: Arc<Ctx>, action: OrgAction) -> Result<(), Error> {
+    match action {
+        OrgAction::Download {
+            conversation,
+            message,
+            file,
+        } => {
+            fetch(&ctx, conversation, message, file, true);
+            Ok(())
+        }
+        OrgAction::AutoDownload {
+            conversation,
+            message,
+            file,
+        } => {
+            fetch(&ctx, conversation, message, file, false);
+            Ok(())
+        }
+        OrgAction::CancelUpload {
+            conversation,
+            message,
+        } => cancel(&ctx, conversation, message),
+        _ => Ok(()),
     }
 }

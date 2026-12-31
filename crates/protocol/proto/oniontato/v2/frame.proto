@@ -60,6 +60,11 @@ message ClientFrame {
     ListCustomRoles list_custom_roles = 94;
     SaveCustomRole save_custom_role = 95;
     DeleteCustomRole delete_custom_role = 96;
+    // Files and accounts
+    AbandonFile abandon_file = 100;
+    ExportAccount export_account = 101;
+    DeleteAccount delete_account = 102;
+    TransferTicket transfer_ticket = 103;
   }
 }
 message ServerFrame {
@@ -100,5 +105,7 @@ message ServerFrame {
     JoinRequests join_requests = 92; // reply; also a push to admins when they change
     OrgPictureData org_picture = 93;
     CustomRoles custom_roles = 94;   // reply and push
+    AccountData account_data = 101;
+    Ticket ticket = 102;
   }
 }

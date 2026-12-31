@@ -1,0 +1,112 @@
+//! Who may speak plain HTTP to the server, as its own settings say.
+
+#![allow(clippy::unwrap_used)]
+
+use std::net::IpAddr;
+use std::time::Duration;
+
+use oniontato_server::{App, config::Config, reach, router};
+use tempfile::TempDir;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::TcpStream;
+use tokio::task::JoinHandle;
+use tokio::time::timeout;
+
+const PATIENCE: Duration = Duration::from_secs(10);
+/// A part of a file that does not exist.
+const FILE: &str = "/v2/files/00000000000000000000000000000000/0";
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+/// This computer's address on its network: not loopback, yet it never leaves the computer.
+fn lan() -> IpAddr {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    // Picks a route; nothing is sent. The address is reserved for documentation.
+    socket
+        .connect("192.0.2.1:9")
+        .expect("a network besides loopback");
+    socket.local_addr().unwrap().ip()
+}
+
+struct Server {
+    port: u16,
+    _dir: TempDir,
+    serving: JoinHandle<()>,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.serving.abort();
+    }
+}
+
+impl Server {
+    async fn start(configure: impl FnOnce(&mut Config)) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let port = free_port();
+        let mut config = Config::default();
+        config.0.listen = format!("0.0.0.0:{port}");
+        config.0.data_dir = dir.path().to_string_lossy().into_owned();
+        configure(&mut config);
+        let app = App::open(config, dir.path()).await.unwrap();
+        let shared = app.clone();
+        let serving = tokio::spawn(async move {
+            reach::serve(shared.clone(), router(shared)).await.unwrap();
+        });
+        timeout(PATIENCE, async {
+            while TcpStream::connect(("127.0.0.1", port)).await.is_err() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the server listens");
+        Self {
+            port,
+            _dir: dir,
+            serving,
+        }
+    }
+
+    /// The status line of a plain HTTP request for `path`, or nothing when the server hangs up.
+    async fn plain(&self, host: IpAddr, path: &str) -> Option<String> {
+        let mut stream = TcpStream::connect((host, self.port)).await.unwrap();
+        let request = format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+        let mut answer = Vec::new();
+        let talk = async {
+            stream.write_all(request.as_bytes()).await?;
+            stream.read_to_end(&mut answer).await
+        };
+        let _ = timeout(PATIENCE, talk).await.expect("an end");
+        let answer = String::from_utf8_lossy(&answer);
+        answer.lines().next().map(str::to_owned)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_this_computer_speaks_plain_http_unless_the_owner_says_otherwise() {
+    let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+    for (others, host, path, answered) in [
+        (false, loopback, "/admin/api/status", Some("401")),
+        (false, lan(), "/admin/api/status", None),
+        (false, lan(), FILE, None),
+        (true, lan(), FILE, Some("401")),
+        // Plain HTTP from elsewhere never opens the admin API.
+        (true, lan(), "/admin/api/status", Some("403")),
+    ] {
+        let server = Server::start(|config| config.0.plain_http_for_others = others).await;
+        let line = server.plain(host, path).await;
+        match answered {
+            Some(status) => assert!(
+                line.as_ref().is_some_and(|line| line.contains(status)),
+                "{others} {host} {path}: {line:?}"
+            ),
+            None => assert_eq!(line, None, "{others} {host} {path}"),
+        }
+    }
+}

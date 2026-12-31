@@ -26,7 +26,7 @@ use oniontato_tunnel::{Client, Options, Status, TunnelConfig};
 use rusqlite::OptionalExtension;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
 use tokio_rustls::TlsAcceptor;
@@ -868,16 +868,25 @@ async fn relayed(app: &Arc<App>, client: &Client, name: &str, slots: &Arc<Semaph
     }
 }
 
-/// Keeps a tunnel under the first org's name, following it when that changes.
-async fn tunnel(app: Arc<App>, relay: String, options: Options, slots: Arc<Semaphore>, to: Sender) {
+/// Keeps a tunnel under the first org's name, following it when that changes, until `closing` is dropped.
+async fn tunnel(
+    app: Arc<App>,
+    relay: String,
+    options: Options,
+    slots: Arc<Semaphore>,
+    to: Sender,
+    mut closing: oneshot::Receiver<()>,
+) {
     loop {
         let Some(name) = relay_name(&app).await else {
             let message =
                 "The relay address is named after your first org. Make an org to get one."
                     .to_owned();
             set(&app, Way::Relay, Reach::Problem(message));
-            sleep(ORG_POLL).await;
-            continue;
+            tokio::select! {
+                () = sleep(ORG_POLL) => continue,
+                _ = &mut closing => return,
+            }
         };
         set(&app, Way::Relay, Reach::Connecting(Ack {}));
         let config = TunnelConfig {
@@ -894,6 +903,7 @@ async fn tunnel(app: Arc<App>, relay: String, options: Options, slots: Arc<Semap
         tokio::select! {
             () = relayed(&app, &client, &name, &slots, &to) => return,
             () = renamed => {}
+            _ = &mut closing => return client.close().await,
         }
         relay_is(&app, None);
         set(&app, Way::RelayCertificate, Reach::LocalOnly(Ack {}));
@@ -939,8 +949,11 @@ pub async fn serve_on(
     ways.spawn(test_own(Arc::clone(&app)));
     ways.spawn(directory::run(Arc::clone(&app)));
     ways.spawn(portmap::run(Arc::clone(&app), local.port()));
+    // Apart from the other ways: it is closed, not dropped, when the server stops.
+    let (close_relay, closing) = oneshot::channel();
+    let mut relay_way = JoinSet::new();
     if let Some(relay) = app.cfg.relay.clone() {
-        ways.spawn(tunnel(Arc::clone(&app), relay, options, slots, to));
+        relay_way.spawn(tunnel(Arc::clone(&app), relay, options, slots, to, closing));
     }
     log::info!("listening on port {}", local.port());
     let local = Peer {
@@ -964,6 +977,8 @@ pub async fn serve_on(
     .await?;
     // The tunnel to a relay carries sockets until they are closed, so it ends with them.
     app.stopping.closed().await;
+    drop(close_relay);
+    while relay_way.join_next().await.is_some() {}
     Ok(())
 }
 

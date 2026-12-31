@@ -15,6 +15,7 @@ workspace = true
 oniontato-protocol.workspace = true
 getrandom.workspace = true
 log.workspace = true
+quinn.workspace = true
 rustls.workspace = true
 rustls-native-certs.workspace = true
 thiserror.workspace = true

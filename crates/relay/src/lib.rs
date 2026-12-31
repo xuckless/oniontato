@@ -2,24 +2,29 @@
 //!
 //! The relay's own domain is a home server registering a tunnel (see [`oniontato_tunnel::wire`]). `<name>.<domain>` is a
 //! visitor: their bytes, the `ClientHello` included, go down that name's tunnel unread.
+//!
+//! A home server registers over TLS on that port, or over QUIC on the UDP port of the same number; from there on the two
+//! are one program. Visitors are TCP.
 
 mod names;
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::io::{self, Cursor};
-use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub use names::Names;
-use oniontato_tunnel::mux::{self, Opener};
+use oniontato_tunnel::LAST_WORDS;
+use oniontato_tunnel::mux::{self, Carrier, Opener};
 use oniontato_tunnel::wire::{self, Refusal};
 use rustls::ServerConfig;
 use rustls::server::{Acceptor, ResolvesServerCert};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
@@ -55,7 +60,7 @@ pub struct Limits {
     /// Bytes of one name in a day, both directions together.
     #[arg(long, default_value_t = 20_000_000_000)]
     pub name_daily_bytes: u64,
-    /// TCP connections from one address at once. An IPv6 `/64` counts as one address.
+    /// Connections from one address at once, TCP and QUIC counted apart. An IPv6 `/64` counts as one address.
     #[arg(long, default_value_t = 512)]
     pub address_connections: u32,
     /// Registrations from one address in a minute.
@@ -67,6 +72,9 @@ pub struct Limits {
     /// Seconds a visitor's connection may carry nothing.
     #[arg(long, default_value_t = 600)]
     pub visitor_idle: u64,
+    /// QUIC handshakes under way at once. Past half of them, an address must first prove it is the sender's.
+    #[arg(long, default_value_t = 256)]
+    pub quic_handshakes: usize,
 }
 
 impl Default for Limits {
@@ -181,9 +189,41 @@ struct Tunnel {
     traffic: Traffic,
 }
 
+/// Connection ids nothing is read into. The default ones are checked with a key of this run alone, so a restarted relay
+/// would drop what a home server still sends to the one before, instead of answering that it doesn't know it.
+struct Ids;
+
+impl quinn::ConnectionIdGenerator for Ids {
+    fn generate_cid(&mut self) -> quinn::ConnectionId {
+        let mut id = [0; ID];
+        // The system's randomness doesn't fail; were it to, the id would only be refused as taken.
+        let _ = aws_lc_rs::rand::fill(&mut id);
+        quinn::ConnectionId::new(&id)
+    }
+
+    fn cid_len(&self) -> usize {
+        ID
+    }
+
+    fn cid_lifetime(&self) -> Option<Duration> {
+        None
+    }
+}
+
+/// The length of those.
+const ID: usize = 8;
+
+/// What carries a connection. Each has its own count for an address: a UDP packet can name any sender.
+#[derive(Clone, Copy)]
+enum Over {
+    Tcp,
+    Quic,
+}
+
 /// What one source address holds and has used.
 struct Source {
-    connections: u32,
+    /// By [`Over`].
+    connections: [u32; 2],
     registrations: Window,
     names: Window,
 }
@@ -200,12 +240,13 @@ fn source(address: IpAddr) -> IpAddr {
 struct Held<'a> {
     relay: &'a Relay,
     address: IpAddr,
+    over: Over,
 }
 
 impl Drop for Held<'_> {
     fn drop(&mut self) {
         if let Some(found) = self.relay.sources().get_mut(&self.address) {
-            found.connections -= 1;
+            found.connections[self.over as usize] -= 1;
         }
     }
 }
@@ -213,6 +254,7 @@ impl Drop for Held<'_> {
 pub struct Relay {
     domain: String,
     tls: TlsAcceptor,
+    quic: quinn::ServerConfig,
     names: Names,
     limits: Limits,
     tunnels: Mutex<HashMap<String, Tunnel>>,
@@ -235,9 +277,18 @@ impl Relay {
         .with_no_client_auth()
         .with_cert_resolver(certificate);
         tls.alpn_protocols = vec![wire::ALPN.to_vec()];
+        let tls = Arc::new(tls);
+        // No early data: rustls offers none unless told to, and it could be replayed.
+        let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(Arc::clone(&tls))
+            .map_err(|_| rustls::Error::General("this system can't serve QUIC".into()))?;
+        let mut quic = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+        // The one stream a home server opens is the control stream. Migration stays on: a home's address changes.
+        quic.transport_config(Arc::new(mux::transport(SILENT, 1)))
+            .max_incoming(limits.quic_handshakes.saturating_mul(2));
         Ok(Arc::new(Self {
             domain: domain.to_ascii_lowercase(),
-            tls: TlsAcceptor::from(Arc::new(tls)),
+            tls: TlsAcceptor::from(tls),
+            quic,
             names,
             limits,
             tunnels: Mutex::default(),
@@ -246,36 +297,125 @@ impl Relay {
         }))
     }
 
-    pub async fn serve(self: Arc<Self>, listener: TcpListener) {
+    /// Serves until `stop`, then tells the home servers on QUIC, which would otherwise hear nothing. `udp` is the
+    /// socket with the listener's port number; without it, tunnels are TCP alone. Fails only if `udp` can't be used.
+    pub async fn serve(
+        self: Arc<Self>,
+        listener: TcpListener,
+        udp: Option<UdpSocket>,
+        stop: impl Future<Output = ()>,
+    ) -> io::Result<()> {
+        let endpoint = udp.map(|udp| self.endpoint(udp)).transpose()?;
         let slots = Arc::new(Semaphore::new(self.limits.max_connections));
+        let handshakes = Arc::new(Semaphore::new(self.limits.quic_handshakes));
         // Dropping this future closes every connection with it.
         let mut connections = JoinSet::new();
-        // The semaphore is never closed, so this only ends with the task.
-        while let Ok(slot) = Arc::clone(&slots).acquire_owned().await {
-            match listener.accept().await {
-                Ok((tcp, peer)) => {
-                    let relay = Arc::clone(&self);
-                    while connections.try_join_next().is_some() {}
-                    connections.spawn(async move {
-                        let _slot = slot;
-                        if let Err(error) = relay.handle(tcp, peer).await {
-                            log::debug!("connection ended: {error}");
-                        }
-                    });
+        tokio::pin!(stop);
+        loop {
+            tokio::select! {
+                () = &mut stop => break,
+                // The semaphore is never closed, so this only ends with the task.
+                (slot, accepted) = async {
+                    let slot = Arc::clone(&slots).acquire_owned().await;
+                    (slot, listener.accept().await)
+                } => match accepted {
+                    Ok((tcp, peer)) => {
+                        let relay = Arc::clone(&self);
+                        connections.spawn(async move {
+                            let _slot = slot;
+                            if let Err(error) = relay.handle(tcp, peer).await {
+                                log::debug!("connection ended: {error}");
+                            }
+                        });
+                    }
+                    Err(error) => {
+                        // Usually out of file descriptors: give connections time to close.
+                        log::warn!("accept failed: {error}");
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                },
+                Some(incoming) = async { endpoint.as_ref()?.accept().await } => {
+                    if let Some((incoming, slot)) = self.admit(incoming, &handshakes) {
+                        let relay = Arc::clone(&self);
+                        connections.spawn(async move {
+                            if let Err(error) = relay.handle_quic(incoming, slot).await {
+                                log::debug!("QUIC connection ended: {error}");
+                            }
+                        });
+                    }
                 }
-                Err(error) => {
-                    // Usually out of file descriptors: give connections time to close.
-                    log::warn!("accept failed: {error}");
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
+                Some(_) = connections.join_next() => {}
             }
         }
+        if let Some(endpoint) = endpoint {
+            endpoint.close(0_u8.into(), b"stopping");
+            let _ = timeout(LAST_WORDS, endpoint.wait_idle()).await;
+        }
+        Ok(())
+    }
+
+    fn endpoint(&self, udp: UdpSocket) -> io::Result<quinn::Endpoint> {
+        // The same secret after a restart, so that a home server still sending to the relay before it is told at once.
+        let secret = self.names.reset_secret().map_err(io::Error::other)?;
+        let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, &secret);
+        let mut config = quinn::EndpointConfig::new(Arc::new(key));
+        config.cid_generator(|| Box::new(Ids));
+        quinn::Endpoint::new(
+            config,
+            Some(self.quic.clone()),
+            udp,
+            Arc::new(quinn::TokioRuntime),
+        )
+    }
+
+    /// A handshake slot for this attempt, or nothing for it: then it is asked to prove its address, or ignored.
+    fn admit(
+        &self,
+        incoming: quinn::Incoming,
+        handshakes: &Arc<Semaphore>,
+    ) -> Option<(quinn::Incoming, OwnedSemaphorePermit)> {
+        let crowded = handshakes.available_permits() <= self.limits.quic_handshakes / 2;
+        if crowded && !incoming.remote_address_validated() {
+            // Fails only for one that has proven it already.
+            let _ = incoming.retry();
+            return None;
+        }
+        match Arc::clone(handshakes).try_acquire_owned() {
+            Ok(slot) => Some((incoming, slot)),
+            Err(_) => {
+                incoming.ignore();
+                None
+            }
+        }
+    }
+
+    /// A home server over QUIC, the only thing that comes that way.
+    async fn handle_quic(
+        &self,
+        incoming: quinn::Incoming,
+        slot: OwnedSemaphorePermit,
+    ) -> anyhow::Result<()> {
+        let address = source(incoming.remote_address().ip());
+        let _held = self.hold(address, Over::Quic)?;
+        let (connection, control) = timeout(HANDSHAKE, async {
+            let connection = incoming.await?;
+            let control = connection.accept_bi().await?;
+            anyhow::Ok((connection, mux::quic_stream(control, None)))
+        })
+        .await??;
+        drop(slot);
+        let mut exported = [0; 32];
+        connection
+            .export_keying_material(&mut exported, wire::EXPORTER_LABEL, &[])
+            .map_err(|_| anyhow::anyhow!("nothing to export"))?;
+        self.tunnel(Carrier::Quic(connection, control), exported, address)
+            .await
     }
 
     async fn handle(&self, mut tcp: TcpStream, peer: SocketAddr) -> anyhow::Result<()> {
         tcp.set_nodelay(true)?;
         let address = source(peer.ip());
-        let _held = self.hold(address)?;
+        let _held = self.hold(address, Over::Tcp)?;
         let (server_name, seen) = timeout(HANDSHAKE, async {
             let mut acceptor = Acceptor::default();
             let mut seen = Vec::new();
@@ -304,7 +444,14 @@ impl Relay {
         let (read, write) = tcp.into_split();
         let io = tokio::io::join(Cursor::new(seen).chain(read), write);
         if server_name == self.domain {
-            return self.tunnel(io, address).await;
+            let stream = timeout(HANDSHAKE, self.tls.accept(io)).await??;
+            let exported =
+                stream
+                    .get_ref()
+                    .1
+                    .export_keying_material([0u8; 32], wire::EXPORTER_LABEL, None)?;
+            let carrier = Carrier::Tcp(Box::new(stream));
+            return self.tunnel(carrier, exported, address).await;
         }
         match server_name
             .strip_suffix(&self.domain)
@@ -316,21 +463,14 @@ impl Relay {
     }
 
     /// A home server's connection, from registration until it is lost, replaced or revoked.
-    async fn tunnel<T>(&self, io: T, address: IpAddr) -> anyhow::Result<()>
-    where
-        T: AsyncRead + AsyncWrite + Unpin + Send,
-    {
-        let (mut stream, register) = timeout(HANDSHAKE, async {
-            let mut stream = self.tls.accept(io).await?;
-            let register: wire::TunnelRegister = wire::read_message(&mut stream).await?;
-            io::Result::Ok((stream, register))
-        })
-        .await??;
-        let exported =
-            stream
-                .get_ref()
-                .1
-                .export_keying_material([0u8; 32], wire::EXPORTER_LABEL, None)?;
+    async fn tunnel(
+        &self,
+        mut carrier: Carrier,
+        exported: [u8; 32],
+        address: IpAddr,
+    ) -> anyhow::Result<()> {
+        let register: wire::TunnelRegister =
+            timeout(HANDSHAKE, wire::read_message(carrier.hello())).await??;
         let name = register.name.as_str();
         let limits = &self.limits;
         // The key is proven by the signature; without it there is nothing to claim a name with.
@@ -366,14 +506,16 @@ impl Relay {
                 Err(reason) => wire::Answered::Refusal(reason.into()),
             }),
         };
-        timeout(HANDSHAKE, wire::write_message(&mut stream, &answer)).await??;
+        timeout(HANDSHAKE, wire::write_message(carrier.hello(), &answer)).await??;
         let Ok(key) = verdict else {
-            stream.shutdown().await?;
+            carrier.hello().shutdown().await?;
+            // Over QUIC the answer is lost if the connection closes before it arrives: the home server closes first.
+            let _ = timeout(HANDSHAKE, carrier.hello().read(&mut [0])).await;
             return Ok(());
         };
 
-        let (opener, mut inbound, driver) =
-            mux::start(stream, self.multiplexing(), yamux::Mode::Server);
+        let (opener, mut inbound, driver, control) =
+            carrier.streams(self.multiplexing(), yamux::Mode::Server);
         let stop = CancellationToken::new();
         let id = self.sessions.fetch_add(1, Ordering::Relaxed);
         self.link(
@@ -386,7 +528,11 @@ impl Relay {
         );
         log::info!("{name} is online");
         let control = async {
-            let Ok(Some(mut control)) = timeout(SILENT, inbound.next()).await else {
+            let control = match control {
+                Some(control) => Some(control),
+                None => timeout(SILENT, inbound.next()).await.ok().flatten(),
+            };
+            let Some(mut control) = control else {
                 return;
             };
             // A home server has no reason to open another stream; dropping one resets it and frees what it sent.
@@ -534,26 +680,28 @@ impl Relay {
         config
     }
 
-    fn hold(&self, address: IpAddr) -> anyhow::Result<Held<'_>> {
+    fn hold(&self, address: IpAddr, over: Over) -> anyhow::Result<Held<'_>> {
         let held = self.charge(address, |from| {
-            let fits = from.connections < self.limits.address_connections;
-            from.connections += u32::from(fits);
+            let held = &mut from.connections[over as usize];
+            let fits = *held < self.limits.address_connections;
+            *held += u32::from(fits);
             fits
         });
         anyhow::ensure!(held, "too many connections from one address");
         Ok(Held {
             relay: self,
             address,
+            over,
         })
     }
 
     fn charge(&self, address: IpAddr, take: impl FnOnce(&mut Source) -> bool) -> bool {
         let mut sources = self.sources();
         if sources.len() >= ADDRESSES {
-            sources.retain(|_, from| from.connections > 0 || from.names.used > 0);
+            sources.retain(|_, from| from.connections != [0; 2] || from.names.used > 0);
         }
         take(sources.entry(address).or_insert_with(|| Source {
-            connections: 0,
+            connections: [0; 2],
             registrations: Window::new(),
             names: Window::new(),
         }))

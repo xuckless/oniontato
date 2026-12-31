@@ -10,6 +10,7 @@ const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS names (name TEXT PRIMARY KEY, key BLOB, revoked INTEGER NOT NULL DEFAULT 0);
     CREATE TABLE IF NOT EXISTS blocked (key BLOB PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS traffic (name TEXT PRIMARY KEY, day INTEGER NOT NULL, bytes INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS secret (one INTEGER PRIMARY KEY CHECK (one = 1), value BLOB NOT NULL);
 ";
 
 /// Labels that mean something on a domain of their own, or would pass for the relay's operator.
@@ -60,6 +61,20 @@ impl Names {
         let db = Connection::open(path)?;
         db.execute_batch(SCHEMA)?;
         Ok(Self(Mutex::new(db)))
+    }
+
+    /// What QUIC stateless resets are made with: drawn once and kept, so that a restarted relay can still say that it
+    /// no longer knows a connection. Who reads it can end a tunnel, not read one.
+    pub fn reset_secret(&self) -> Result<[u8; 32]> {
+        let mut drawn = [0; 32];
+        aws_lc_rs::rand::fill(&mut drawn)
+            .map_err(|_| rusqlite::Error::ToSqlConversionFailure("no randomness".into()))?;
+        let db = self.db();
+        db.execute(
+            "INSERT OR IGNORE INTO secret (one, value) VALUES (1, ?1)",
+            [drawn],
+        )?;
+        db.query_row("SELECT value FROM secret", [], |row| row.get(0))
     }
 
     /// First come, first served. `None`: `key` holds `name`. `may_take` is asked before a free name is taken.

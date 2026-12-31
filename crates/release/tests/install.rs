@@ -497,6 +497,8 @@ fn a_failed_update_leaves_what_was_there() {
 #[cfg(target_os = "linux")]
 #[test]
 fn nothing_is_changed_under_a_running_program() {
+    use std::os::unix::process::CommandExt as _;
+
     let world = World::new();
     let key = &world.old;
     world.publish("1.0.0", key, key);
@@ -504,7 +506,12 @@ fn nothing_is_changed_under_a_running_program() {
     world.publish("1.1.0", key, key);
     let server = world.dest("server").join("oniontato-server");
     fs::copy("/bin/sleep", &server).expect("a program");
-    let mut running = Command::new(&server).arg("600").spawn().expect("started");
+    // Where one program is all of coreutils, it goes by the name it is called.
+    let mut running = Command::new(&server)
+        .arg0("sleep")
+        .arg("600")
+        .spawn()
+        .expect("started");
     for args in [&["--update"][..], &["--uninstall", "--delete-data"]] {
         let ran = world.kept("server", args);
         expect(
@@ -517,6 +524,7 @@ fn nothing_is_changed_under_a_running_program() {
             Some("1.0.0"),
         );
     }
+    assert_eq!(running.try_wait().expect("asked"), None, "it ran all along");
     running.kill().expect("stopped");
     running.wait().expect("ended");
     let ran = world.kept("server", &["--update"]);

@@ -8,7 +8,7 @@ use std::{path::Path, sync::Arc, time::Duration};
 
 use futures::StreamExt as _;
 use oniontato_admin_api::{
-    CONTENT_TYPE, CreatedInvite, CreatedOrg, NewInvite, NewOrg, prost::Message as Proto,
+    ApiError, CONTENT_TYPE, CreatedInvite, CreatedOrg, NewInvite, NewOrg, prost::Message as Proto,
 };
 use oniontato_client_core::{
     AccountId, Action, AppState, Client, ClientConfig, Id,
@@ -22,6 +22,7 @@ use oniontato_policy::Value as Setting;
 use oniontato_server::{
     App, Db, admin,
     config::Config,
+    helper::Programs,
     limits::{Limits, Rates},
     reach, router,
 };
@@ -29,7 +30,8 @@ use oniontato_tunnel::Options;
 use tempfile::TempDir;
 use tokio::runtime::Runtime;
 
-pub const PATIENCE: Duration = Duration::from_secs(10);
+/// Only a failure waits this long. A hosted test machine is several times slower than a desk.
+pub const PATIENCE: Duration = Duration::from_secs(30);
 
 pub struct Server {
     pub app: Arc<App>,
@@ -37,6 +39,8 @@ pub struct Server {
     /// Its own, so that a crash ends everything it does.
     runtime: Option<Runtime>,
     options: Options,
+    /// What the server may run as a tunnel, in place of the pinned programs.
+    programs: Option<Programs>,
     http: reqwest::Client,
 }
 
@@ -55,13 +59,33 @@ impl Server {
     /// say.
     pub async fn start_with(configure: impl FnOnce(&mut Config, &Path), options: Options) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        Self::open(dir, free_port(), configure, options, Rates::default()).await
+        Self::open(dir, free_port(), configure, options, Rates::default(), None).await
+    }
+
+    /// A server that may run `programs` as its tunnels, over a data folder that may hold one already.
+    pub async fn start_running(
+        dir: TempDir,
+        port: u16,
+        configure: impl FnOnce(&mut Config, &Path),
+        programs: Programs,
+    ) -> Self {
+        let options = Options::default();
+        Self::open(
+            dir,
+            port,
+            configure,
+            options,
+            Rates::default(),
+            Some(programs),
+        )
+        .await
     }
 
     /// A server with its own rate limits.
     pub async fn start_limited(rates: Rates) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        Self::open(dir, free_port(), |_, _| {}, Options::default(), rates).await
+        let options = Options::default();
+        Self::open(dir, free_port(), |_, _| {}, options, rates, None).await
     }
 
     /// A server over a data folder that may hold one already.
@@ -71,7 +95,7 @@ impl Server {
         configure: impl FnOnce(&mut Config, &Path),
         options: Options,
     ) -> Self {
-        Self::open(dir, port, configure, options, Rates::default()).await
+        Self::open(dir, port, configure, options, Rates::default(), None).await
     }
 
     async fn open(
@@ -80,6 +104,7 @@ impl Server {
         configure: impl FnOnce(&mut Config, &Path),
         options: Options,
         rates: Rates,
+        programs: Option<Programs>,
     ) -> Self {
         // `RUST_LOG=warn` shows what both sides say; a second start keeps the first logger.
         let _ = env_logger::builder().is_test(true).try_init();
@@ -88,12 +113,14 @@ impl Server {
         config.0.data_dir = dir.path().to_string_lossy().into_owned();
         config.0.max_orgs = 4;
         configure(&mut config, dir.path());
-        let (app, runtime) = Self::run(config, dir.path(), rates, options.clone()).await;
+        let run = Self::run(config, dir.path(), rates, options.clone(), programs.clone());
+        let (app, runtime) = run.await;
         let server = Self {
             app,
             dir,
             runtime: Some(runtime),
             options,
+            programs,
             http: {
                 // As the programs do before they build one.
                 let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
@@ -109,6 +136,7 @@ impl Server {
         dir: &Path,
         rates: Rates,
         options: Options,
+        programs: Option<Programs>,
     ) -> (Arc<App>, Runtime) {
         let runtime = Runtime::new().unwrap();
         let dir = dir.to_owned();
@@ -121,6 +149,9 @@ impl Server {
             })
             .await
             .unwrap();
+        if let Some(programs) = programs {
+            app.tunnels.programs.set(programs).unwrap();
+        }
         let serving = app.clone();
         runtime.spawn(async move {
             // The port may still be held by the one before.
@@ -156,7 +187,8 @@ impl Server {
         self.crash();
         let config = Config(self.app.cfg.0.clone());
         let rates = self.app.limits.rates;
-        let (app, runtime) = Self::run(config, self.dir.path(), rates, self.options.clone()).await;
+        let (options, programs) = (self.options.clone(), self.programs.clone());
+        let (app, runtime) = Self::run(config, self.dir.path(), rates, options, programs).await;
         (self.app, self.runtime) = (app, Some(runtime));
         self.answers().await;
     }
@@ -185,20 +217,19 @@ impl Server {
         path: &str,
         body: impl Proto,
     ) -> T {
-        let token = admin::token(self.dir.path()).unwrap();
-        let answer = self
-            .http
-            .request(method, self.url(path))
-            .bearer_auth(token)
-            .header(reqwest::header::CONTENT_TYPE, CONTENT_TYPE)
-            .body(body.encode_to_vec())
-            .send()
-            .await
-            .unwrap();
-        let status = answer.status();
-        let bytes = answer.bytes().await.unwrap();
-        assert!(status.is_success(), "{path}: {status}");
-        T::decode(bytes).unwrap()
+        let answer = self.try_admin(method, path, body).await;
+        answer.unwrap_or_else(|(status, error)| panic!("{path}: {status} {}", error.message))
+    }
+
+    /// One admin request that may be refused: then the status and why.
+    pub async fn try_admin<T: Proto + Default>(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: impl Proto,
+    ) -> Result<T, (u16, ApiError)> {
+        let listen = &self.app.cfg.listen;
+        admin_at(&self.http, listen, self.dir.path(), method, path, body).await
     }
 
     /// Makes an org and returns its owner's invite.
@@ -221,7 +252,32 @@ impl Server {
     }
 }
 
-fn free_port() -> u16 {
+/// One admin request to the server listening at `listen` over the data folder `dir`.
+pub async fn admin_at<T: Proto + Default>(
+    http: &reqwest::Client,
+    listen: &str,
+    dir: &Path,
+    method: reqwest::Method,
+    path: &str,
+    body: impl Proto,
+) -> Result<T, (u16, ApiError)> {
+    let answer = http
+        .request(method, format!("http://{listen}/admin/api/{path}"))
+        .bearer_auth(admin::token(dir).unwrap())
+        .header(reqwest::header::CONTENT_TYPE, CONTENT_TYPE)
+        .body(body.encode_to_vec())
+        .send()
+        .await
+        .unwrap();
+    let status = answer.status();
+    let bytes = answer.bytes().await.unwrap();
+    match status.is_success() {
+        true => Ok(T::decode(bytes).unwrap()),
+        false => Err((status.as_u16(), ApiError::decode(bytes).unwrap())),
+    }
+}
+
+pub fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()

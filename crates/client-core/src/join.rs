@@ -73,6 +73,24 @@ impl Facts {
         }
     }
 
+    /// Addresses from a link someone handed over: tried only after those already known, so that a link can't draw the
+    /// app away from a server it still finds.
+    fn also(&mut self, given: &[String]) {
+        let mut new: Vec<String> = Vec::new();
+        for origin in given {
+            if new.len() < ADDRESSES_KEPT
+                && address::span(origin).is_ok()
+                && !self.addresses.contains(origin)
+                && !new.contains(origin)
+            {
+                new.push(origin.clone());
+            }
+        }
+        // The new ones are kept, and as many of the old as fit.
+        self.addresses.truncate(ADDRESSES_KEPT - new.len());
+        self.addresses.append(&mut new);
+    }
+
     fn set_org(&mut self, org: Option<&protocol::OrgInfo>) {
         if let Some(org) = org {
             self.org_name.clone_from(&org.name);
@@ -139,6 +157,26 @@ pub(crate) fn invite_link(to: &protocol::InviteLink) -> String {
         "{INVITE_PREFIX}{}",
         URL_SAFE_NO_PAD.encode(to.encode_to_vec())
     )
+}
+
+/// A newer link to an org this account is in already: it says where the server is reached now, and nothing is joined.
+/// None: the link is to another org or server. Else the org's name, and the addresses to go by from now on, which are
+/// none while connected, as the server says itself then.
+pub(crate) fn newer(
+    db: &Db,
+    link: &protocol::InviteLink,
+    connected: bool,
+) -> Result<Option<(String, Vec<String>)>, Error> {
+    let mut facts = Facts::load(db)?;
+    if facts.org != link.org || facts.server_key != link.server_key[..] {
+        return Ok(None);
+    }
+    if connected {
+        return Ok(Some((facts.org_name, Vec::new())));
+    }
+    facts.also(&link.addresses);
+    facts.save(db)?;
+    Ok(Some((facts.org_name, facts.addresses)))
 }
 
 /// What the link leads to, asked of the server itself. `problem`: why joining by it was just refused.
@@ -517,6 +555,47 @@ mod tests {
         };
         facts.learn(&list(&many));
         assert_eq!(facts.addresses, list(&many[..ADDRESSES_KEPT]));
+    }
+
+    #[test]
+    fn a_link_s_addresses_are_tried_last() {
+        let list = |addresses: &[&str]| addresses.iter().map(|a| (*a).to_owned()).collect();
+        const A: &str = "https://a.example.org";
+        const B: &str = "https://b.example.org";
+        const C: &str = "https://c.example.org";
+        type Addresses = &'static [&'static str];
+        let rows: [(&str, Addresses, Addresses, Addresses); 3] = [
+            ("nothing new", &[A, B], &[B, A], &[A, B]),
+            ("a new one goes last", &[A, B], &[C, A, C], &[A, B, C]),
+            (
+                "plain HTTP abroad is dropped",
+                &[A],
+                &["http://evil.example.org"],
+                &[A],
+            ),
+        ];
+        for (name, known, given, kept) in rows {
+            let mut facts = Facts {
+                addresses: list(known),
+                ..Facts::default()
+            };
+            facts.also(&list(given));
+            assert_eq!(facts.addresses, list(kept), "{name}");
+        }
+        // A full list makes room for them.
+        let many: Vec<String> = (0..ADDRESSES_KEPT)
+            .map(|n| format!("https://{n}.example.org"))
+            .collect();
+        let mut facts = Facts {
+            addresses: many.clone(),
+            ..Facts::default()
+        };
+        facts.also(&list(&[C]));
+        assert_eq!(
+            facts.addresses[..ADDRESSES_KEPT - 1],
+            many[..ADDRESSES_KEPT - 1]
+        );
+        assert_eq!(facts.addresses.last().map(String::as_str), Some(C));
     }
 
     #[test]

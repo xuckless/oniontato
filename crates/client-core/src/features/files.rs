@@ -14,6 +14,7 @@ use std::{
     io::Cursor,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
+    time::Duration,
 };
 
 use oniontato_crypto::{CHUNK_OVERHEAD, FileKey};
@@ -64,6 +65,12 @@ const MIME: &[(&str, &str)] = &[
 const PICTURE_MAX: u64 = 64 * 1024 * 1024;
 /// What the thumbnails of one message may take together.
 const THUMBNAILS_MAX: usize = 128 * 1024;
+/// Pauses before an upload that was cut off is tried again.
+const CUT_OFF: [Duration; 3] = [
+    Duration::from_secs(1),
+    Duration::from_secs(3),
+    Duration::from_secs(9),
+];
 /// Uploads that are not finished, by their message.
 const UPLOAD: &[u8] = b"upload";
 
@@ -237,8 +244,17 @@ pub(crate) fn keep(
 pub(crate) fn start(ctx: &Arc<Ctx>, message: Id) {
     let task = ctx.clone();
     ctx.transfers.start(message, async move {
+        let mut result = run(&task, message).await;
+        // A request with no answer is what a server that is restarting looks like. Trying again waits for it.
+        for pause in CUT_OFF {
+            if !matches!(result, Err(Error::Http(_))) {
+                break;
+            }
+            tokio::time::sleep(pause).await;
+            result = run(&task, message).await;
+        }
         // Without a server it stays `Sending`, and starts again at the next sign-in.
-        if let Err(error) = run(&task, message).await
+        if let Err(error) = result
             && !matches!(error, Error::Offline)
         {
             let why = error.to_string();

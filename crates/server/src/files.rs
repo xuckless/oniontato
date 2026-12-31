@@ -17,6 +17,8 @@ use oniontato_protocol::{
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
+use tokio::io::AsyncWriteExt as _;
+
 use crate::app::{App, hex, random, unhex};
 use crate::conversations::{id16, joined, member_for};
 use crate::session::{self, Session};
@@ -477,9 +479,13 @@ async fn upload(
     tokio::fs::create_dir_all(&folder)
         .await
         .map_err(Error::from)?;
-    tokio::fs::write(&partial, &body)
-        .await
-        .map_err(Error::from)?;
+    // On the disk before the database says it is: a power cut must not leave an empty part behind a kept row.
+    let written = async {
+        let mut file = tokio::fs::File::create(&partial).await?;
+        file.write_all(&body).await?;
+        file.sync_all().await
+    };
+    written.await.map_err(Error::from)?;
     // Put in place within the transaction: a file finished meanwhile keeps the parts it was finished with.
     let (from, to) = (partial.clone(), folder.join(index.to_string()));
     let recorded = app
@@ -491,6 +497,8 @@ async fn upload(
                 params![id, index, size],
             )?;
             std::fs::rename(from, to)?;
+            #[cfg(unix)]
+            std::fs::File::open(folder)?.sync_all()?;
             Ok(())
         })
         .await;

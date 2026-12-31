@@ -8,10 +8,12 @@ use serde_json::json;
 /// Every message and enum of the admin API, with its numbers. A number is never changed or used again.
 const PINNED: &str = "\
 ApiError message=1 field=2
-Status version=1 started_at=2 server_key=3 addresses=4 local_only=5 connecting=6 online=7 problem=8 online_devices=9 active_calls=10 storage_used=11 disk_free=12
+Status version=1 started_at=2 server_key=3 addresses=4 local_only=5 connecting=6 online=7 problem=8 online_devices=9 active_calls=10 storage_used=11 disk_free=12 tunnel=13 led_here=14
+WayChoice tunnel=1 origin=2
+TunnelStatus chosen=1 off=2 starting=3 online=4 problem=5 visit=6 address=7 address_changed=8
 AutomaticCertificate contact_email=1
 CertificateFiles cert=1 key=2
-ServerConfig listen=1 domain=2 automatic=3 files=4 relay=5 call_port=6 max_orgs=7 data_dir=8 keep_disk_free=9 backup_folder=10 backup_every_hours=11 backup_keep=12 backup_encrypted=13 start_at_login=14 log_level=15 bandwidth_bps=16 keep_awake=17 dashboard_access=18 plain_http_for_others=19 proxy=20 public_origins=21
+ServerConfig listen=1 domain=2 automatic=3 files=4 relay=5 call_port=6 max_orgs=7 data_dir=8 keep_disk_free=9 backup_folder=10 backup_every_hours=11 backup_keep=12 backup_encrypted=13 start_at_login=14 log_level=15 bandwidth_bps=16 keep_awake=17 dashboard_access=18 plain_http_for_others=19 proxy=20 public_origins=21 tunnel=22
 OrgSummary slug=1 name=2 description=3 created_at=4 members=5 online=6 channels=7 storage_used=8
 Orgs orgs=1
 NewOrg slug=1 name=2 description=3
@@ -33,6 +35,7 @@ AuditLog entries=1
 BackupRow file=1 at=2 size=3
 Backups backups=1
 BackupKey key=1
+Tunnel TUNNEL_NONE=0 TUNNEL_CLOUDFLARE=1 TUNNEL_TAILSCALE=2
 DashboardAccess DASHBOARD_ACCESS_THIS_COMPUTER=0 DASHBOARD_ACCESS_NETWORK=1
 ";
 
@@ -102,6 +105,7 @@ fn server_json_reads_as_written() {
         let json = serde_json::to_value(&config).unwrap();
         assert_eq!(json["certificate"], written);
         assert_eq!(json["dashboard_access"], access_written);
+        assert_eq!(json["tunnel"], "none");
         assert_eq!(
             serde_json::from_value::<ServerConfig>(json).unwrap(),
             config

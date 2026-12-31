@@ -1,11 +1,15 @@
 //! The dashboard's state: the link to the server, the page shown, what was loaded for it and what is typed.
 
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use oniontato_admin_api::{
     ApiError, AuditLog, AuditRow, BackupRow, Backups, ChannelRow, Channels, CreatedInvite,
     InviteRow, Invites, MemberRow, Members, NewInvite, OrgSummary, Orgs, PolicyValues,
-    ServerConfig,
+    ServerConfig, Status,
 };
 use oniontato_policy::Policy;
 use oniontato_ui_kit::policy_form::PolicyForm;
@@ -16,7 +20,8 @@ use crate::{
     APP_ID,
     api::{Answer, Api, plain},
     computer::Computer,
-    server::{self, Here, Host, Link, LinkEvent, Then},
+    letin::{Invites as LetIn, Setup, Step},
+    server::{self, Ended, Here, Host, Link, LinkEvent, Then},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -155,6 +160,8 @@ pub enum Shown {
         new: NewInvite,
     },
     BackupKey(String),
+    /// What "Let people in" made.
+    LetIn(Box<LetIn>),
 }
 
 pub struct Dashboard {
@@ -177,6 +184,10 @@ pub struct Dashboard {
     pub form: Option<Entity<PolicyForm>>,
     /// Org settings changed and not yet saved.
     pub changes: Policy,
+    /// "Let people in", while it is under way.
+    pub letin: Setup,
+    /// The pause before a crashed server is started again the first time.
+    pub first_pause: Duration,
     heartbeat: Task<()>,
     loader: Task<()>,
 }
@@ -216,6 +227,8 @@ impl Dashboard {
             notice: None,
             form: None,
             changes: Policy::default(),
+            letin: Setup::default(),
+            first_pause: Duration::from_secs(1),
             heartbeat: Task::ready(()),
             loader: Task::ready(()),
         };
@@ -223,6 +236,13 @@ impl Dashboard {
             this.run_here(cx);
         }
         this
+    }
+
+    /// A server could be kept here and none ever was.
+    pub fn never_set_up(&self) -> bool {
+        self.here
+            .as_ref()
+            .is_ok_and(|here| !here.data.join("oniontato.db").exists())
     }
 
     pub fn run_here(&mut self, cx: &mut Context<Self>) {
@@ -257,7 +277,12 @@ impl Dashboard {
                         Err(problem) => (LinkEvent::Missed(problem), 500),
                     };
                     this.send(event, cx);
-                    wait
+                    // What a person is waiting on is looked at more often.
+                    if this.letin.idle() {
+                        wait
+                    } else {
+                        wait.min(300)
+                    }
                 }) else {
                     break;
                 };
@@ -271,6 +296,7 @@ impl Dashboard {
     pub fn send(&mut self, event: LinkEvent, cx: &mut Context<Self>) {
         let was_up = matches!(self.link, Link::Up { .. });
         let was_stopping = matches!(self.link, Link::Stopping { .. });
+        let had_crashed = matches!(self.link, Link::Crashed { .. });
         let start_again = matches!(
             (&self.link, &event),
             (
@@ -292,11 +318,27 @@ impl Dashboard {
         if !was_stopping && matches!(self.link, Link::Stopping { .. }) {
             self.watch_stop(cx);
         }
+        if !had_crashed && matches!(self.link, Link::Crashed { .. }) {
+            self.start_after_a_pause(cx);
+        }
         // Only now is its port free for the next one.
         if start_again {
             self.run_here(cx);
         }
+        self.follow_link(cx);
         cx.notify();
+    }
+
+    /// Tells "Let people in" what became of the server.
+    fn follow_link(&mut self, cx: &mut Context<Self>) {
+        let step = match &self.link {
+            Link::Up { seen, .. } => Step::Seen(Box::new(seen.status.clone())),
+            Link::Off {
+                problem: Some(problem),
+            } => Step::Lost(problem.clone()),
+            _ => return,
+        };
+        self.let_in(step, cx);
     }
 
     /// For a server kept here whose settings ask for it: the computer stays awake while it runs.
@@ -330,6 +372,34 @@ impl Dashboard {
     pub fn problem(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
         self.notice = Some(plain(message));
         cx.notify();
+    }
+
+    /// A crashed server is started again, in place of the heartbeat.
+    fn start_after_a_pause(&mut self, cx: &mut Context<Self>) {
+        let Link::Crashed { crashes, .. } = &self.link else {
+            return;
+        };
+        let pause = crashes.pause(self.first_pause);
+        self.heartbeat = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(pause).await;
+            // Fails only when the dashboard is gone.
+            let _ = this.update(cx, |this, cx| {
+                let Link::Crashed { here, .. } = &this.link else {
+                    return;
+                };
+                match server::start(here.clone()) {
+                    Ok(host) => this.connect(host, cx),
+                    Err(problem) => this.send(
+                        LinkEvent::Exited(Ended {
+                            problem,
+                            again: false,
+                            at: Instant::now(),
+                        }),
+                        cx,
+                    ),
+                }
+            });
+        });
     }
 
     /// Looks for the end of a stopping child, in place of the heartbeat: the window goes on working meanwhile.
@@ -444,16 +514,17 @@ impl Dashboard {
         let api = seen.api.clone();
         let work = cx.background_executor().spawn(async move {
             let done = job(&api)?;
-            // So the org list is right at once, not at the next heartbeat.
-            Ok::<_, ApiError>((done, api.get::<Orgs>("orgs").map_err(plain)?.orgs))
+            // So the org list and the way in are right at once, not at the next heartbeat.
+            let orgs = api.get::<Orgs>("orgs").map_err(plain)?.orgs;
+            Ok::<_, ApiError>((done, orgs, api.get::<Status>("status").map_err(plain)?))
         });
         cx.spawn(async move |this, cx| {
             let done = work.await;
             // Fails only when the dashboard is gone.
             let _ = this.update(cx, |this, cx| match done {
-                Ok((shown, orgs)) => {
+                Ok((shown, orgs, status)) => {
                     if let Link::Up { seen, .. } = &mut this.link {
-                        seen.orgs = orgs;
+                        (seen.orgs, seen.status) = (orgs, status);
                     }
                     this.notice = None;
                     this.shown = shown;

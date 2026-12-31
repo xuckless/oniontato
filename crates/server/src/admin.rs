@@ -14,14 +14,14 @@ use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use oniontato_admin_api::{
     ApiError, AuditLog, BackupKey, BackupRow, Backups, CONTENT_TYPE, ChannelRow, Channels,
     CreatedInvite, CreatedOrg, DashboardAccess, InviteRow, Invites, MemberChange, MemberRow,
     Members, NewChannel, NewInvite, NewOrg, OrgPatch, OrgSummary, Orgs, PATH, PolicyValues,
-    ServerConfig, Status,
+    ServerConfig, Status, TunnelStatus, WayChoice,
 };
 use oniontato_policy::Policy;
 use oniontato_protocol::address::{self, Span};
@@ -33,7 +33,7 @@ use crate::config::Config;
 use crate::limits::per_minute;
 use crate::reach::NoAdmin;
 use crate::session::ct_eq;
-use crate::{Error, audit, backup, conversations, invites, members, orgs, policy, reach};
+use crate::{Error, audit, backup, conversations, helper, invites, members, orgs, policy, reach};
 
 const TOKEN_FILE: &str = "admin-token";
 
@@ -182,6 +182,7 @@ pub fn routes(app: &Arc<App>) -> Router<Arc<App>> {
     let api = Router::new()
         .route("/status", get(status))
         .route("/config", get(get_config).put(put_config))
+        .route("/way", put(put_way))
         .route("/orgs", get(list_orgs).post(create_org))
         .route(
             "/orgs/{slug}",
@@ -252,6 +253,8 @@ async fn status(_: Owner, State(app): State<Arc<App>>) -> Answer<Status> {
         active_calls: app.calls.active(),
         storage_used,
         disk_free,
+        tunnel: Some(reach::tunnel_status(&app)),
+        led_here: reach::led_here(&app),
     }))
 }
 
@@ -274,9 +277,20 @@ async fn put_config(
     }
     // The folder is where this file lives; it is not moved from here.
     config.data_dir.clone_from(&app.cfg.data_dir);
+    // What runs a tunnel is a click of its own, and saving settings read before it must not undo it.
+    config.tunnel = Config::load(Path::new(&app.cfg.data_dir))?.0.tunnel;
     let config = Config(config);
     config.save()?;
     Ok(Proto(config.0))
+}
+
+/// Lets people in by the way the owner clicked, or stops that.
+async fn put_way(
+    _: Owner,
+    State(app): State<Arc<App>>,
+    Proto(choice): Proto<WayChoice>,
+) -> Answer<TunnelStatus> {
+    Ok(Proto(helper::choose(&app, choice).await?))
 }
 
 async fn list_orgs(_: Owner, State(app): State<Arc<App>>) -> Answer<Orgs> {

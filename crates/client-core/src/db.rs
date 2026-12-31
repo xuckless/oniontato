@@ -109,8 +109,13 @@ impl Db {
     fn with(conn: Connection, key: &[u8; 32]) -> Result<Self, Error> {
         conn.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))
             .map_err(storage)?;
-        conn.execute_batch("PRAGMA secure_delete = ON;")
-            .map_err(storage)?;
+        // What waits to be sent is promised to the person, also through a power cut: the log is synced at every
+        // commit, on macOS past the drive's own cache.
+        conn.execute_batch(
+            "PRAGMA secure_delete = ON; PRAGMA synchronous = FULL; PRAGMA fullfsync = ON;
+             PRAGMA checkpoint_fullfsync = ON;",
+        )
+        .map_err(storage)?;
         for table in Table::ALL {
             let name = table.name();
             conn.execute_batch(&format!(
@@ -344,6 +349,17 @@ mod tests {
         // Moved to another key, it no longer opens.
         db.lock().execute("UPDATE meta SET k = x'00'", []).unwrap();
         assert!(db.read(Table::Meta, &[0]).is_err());
+    }
+
+    #[test]
+    fn a_commit_is_on_the_disk_before_it_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("a.db"), &[7; 32]).unwrap();
+        for (pragma, value) in [("synchronous", 2), ("fullfsync", 1)] {
+            let sql = format!("PRAGMA {pragma}");
+            let set: i64 = db.lock().query_row(&sql, [], |r| r.get(0)).unwrap();
+            assert_eq!(set, value, "{pragma}");
+        }
     }
 
     #[test]

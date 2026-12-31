@@ -110,12 +110,29 @@ pub async fn once(app: &Arc<App>) -> Result<(), Error> {
     backup::run_if_due(app).await
 }
 
+/// Removes what a server that was killed left half written. Only before this one serves or makes a backup, so that
+/// nothing under way is taken for a leftover.
+pub fn clean_up(app: &App) -> Result<(), Error> {
+    backup::clean_up(app)?;
+    for folder in std::fs::read_dir(&app.blobs)? {
+        let folder = folder?;
+        // What a file manager leaves there, like `.DS_Store`, isn't ours and stops nothing.
+        if !folder.file_type()?.is_dir() {
+            continue;
+        }
+        for part in std::fs::read_dir(folder.path())? {
+            let part = part?.path();
+            // A part is written as `number.random` and renamed to its number once it is all there.
+            if part.extension().is_some() {
+                std::fs::remove_file(part)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Runs [`once`] now and then every minute, for as long as the server runs.
 pub async fn run(app: Arc<App>) {
-    // Before the first backup of this run, so that none under way is taken for a leftover.
-    if let Err(error) = backup::clean_up(&app) {
-        log::error!("{error}");
-    }
     let mut tick = tokio::time::interval(EVERY);
     loop {
         tick.tick().await;

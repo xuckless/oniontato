@@ -3,7 +3,7 @@
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::{Arc, PoisonError};
+use std::sync::{Arc, PoisonError, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
 
 use axum::Router;
@@ -12,9 +12,12 @@ use axum::extract::{ConnectInfo, Request, State};
 use axum::http::HeaderMap;
 use axum::middleware::{self, Next};
 use axum::response::Response;
+use axum::routing::get;
 use axum::serve::{IncomingStream, Listener};
 use oniontato_admin_api::server_config::Certificate;
 use oniontato_admin_api::status::Reach;
+use oniontato_admin_api::tunnel_status::State as TunnelState;
+use oniontato_admin_api::{Tunnel, TunnelStatus};
 use oniontato_protocol::address::{self, Span, on_tailnet};
 use oniontato_protocol::{Ack, Addresses, server_frame};
 use oniontato_tunnel::{Client, Options, Status, TunnelConfig};
@@ -27,9 +30,10 @@ use tokio::time::{sleep, timeout};
 use tokio_rustls::TlsAcceptor;
 
 use crate::Error;
-use crate::app::App;
+use crate::app::{App, asked_to_stop, hex};
 use crate::bandwidth::{Pace, Paced};
 use crate::config::Config;
+use crate::helper::{self, Programs};
 use crate::tls::{self, CertHash};
 
 const HANDSHAKE: Duration = Duration::from_secs(10);
@@ -39,12 +43,14 @@ const HANDSHAKES: usize = 256;
 const TLS_HANDSHAKE: u8 = 0x16;
 /// How often the relay name is compared with the first org's short name.
 const ORG_POLL: Duration = Duration::from_secs(1);
+/// What an address that leads here answers with.
+const KEY_PATH: &str = "/v2/key";
 
 /// Everything that has a say in whether this server can be reached. Each reports on its own, so that one that works
 /// does not hide one that does not.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Way {
-    /// The owner's domain, and its automatic certificate.
+    /// The owner's own addresses (a domain, a tunnel or proxy of theirs), and the domain's automatic certificate.
     Domain,
     DomainCertificate,
     /// The tunnel to a relay, and the automatic certificate for the name it gave.
@@ -72,6 +78,12 @@ pub struct Reachability {
     ways: [Reach; Way::COUNT],
     /// The origin the relay gave, while the name is this server's.
     relay: Option<String>,
+    /// Addresses the owner gave since the start.
+    added: Vec<String>,
+    /// The owner's own addresses that led back here when last asked.
+    led_here: Vec<String>,
+    /// The tunnel the server runs a program for: its one state, and the address while it has one.
+    tunnel: TunnelStatus,
 }
 
 impl Default for Reachability {
@@ -79,15 +91,26 @@ impl Default for Reachability {
         Self {
             ways: std::array::from_fn(|_| Reach::LocalOnly(Ack {})),
             relay: None,
+            added: Vec::new(),
+            led_here: Vec::new(),
+            tunnel: TunnelStatus {
+                state: Some(TunnelState::Off(Ack {})),
+                ..TunnelStatus::default()
+            },
         }
     }
 }
 
+fn reading(app: &App) -> RwLockReadGuard<'_, Reachability> {
+    app.reach.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn writing(app: &App) -> RwLockWriteGuard<'_, Reachability> {
+    app.reach.write().unwrap_or_else(PoisonError::into_inner)
+}
+
 pub(crate) fn set(app: &App, way: Way, state: Reach) {
-    app.reach
-        .write()
-        .unwrap_or_else(PoisonError::into_inner)
-        .ways[way as usize] = state;
+    writing(app).ways[way as usize] = state;
 }
 
 /// What one way says matters more than another's: a fault more than anything, being reachable more than not trying.
@@ -100,17 +123,124 @@ fn weight(reach: &Reach) -> u8 {
     }
 }
 
+/// The tunnel's state, as the other ways in say theirs.
+fn as_reach(tunnel: &TunnelStatus) -> Reach {
+    match &tunnel.state {
+        Some(TunnelState::Off(_)) | None => Reach::LocalOnly(Ack {}),
+        Some(TunnelState::Starting(_)) => Reach::Connecting(Ack {}),
+        Some(TunnelState::Online(_)) => Reach::Online(Ack {}),
+        Some(TunnelState::Problem(message)) => Reach::Problem(message.clone()),
+        Some(TunnelState::Visit(page)) => {
+            Reach::Problem(format!("Open {page} to allow the tunnel."))
+        }
+    }
+}
+
 pub fn state(app: &App) -> Reach {
-    let reach = app.reach.read().unwrap_or_else(PoisonError::into_inner);
+    let reach = reading(app);
+    let tunnel = as_reach(&reach.tunnel);
     reach
         .ways
         .iter()
+        .chain([&tunnel])
         .max_by_key(|way| weight(way))
         .cloned()
         .unwrap_or(Reach::LocalOnly(Ack {}))
 }
 
-/// Every address the owner or a relay gave this server, best first.
+/// The addresses, the owner's and the tunnel's, that have led back here.
+pub(crate) fn led_here(app: &App) -> Vec<String> {
+    let reach = reading(app);
+    let mut led = reach.led_here.clone();
+    if matches!(reach.tunnel.state, Some(TunnelState::Online(_))) {
+        led.push(reach.tunnel.address.clone());
+    }
+    led
+}
+
+/// The tunnel as the dashboard shows it.
+pub fn tunnel_status(app: &App) -> TunnelStatus {
+    reading(app).tunnel.clone()
+}
+
+/// The owner's choice is now this one: nothing of the one before is true of it.
+pub(crate) fn tunnel_chosen(app: &App, chosen: Tunnel) {
+    let state = match chosen {
+        Tunnel::None => TunnelState::Off(Ack {}),
+        Tunnel::Cloudflare | Tunnel::Tailscale => TunnelState::Starting(Ack {}),
+    };
+    moves(app, |reach| {
+        reach.tunnel = TunnelStatus {
+            chosen: chosen as i32,
+            state: Some(state),
+            address: String::new(),
+            address_changed: false,
+        };
+    });
+}
+
+// A program that is being replaced may still have a word to say: only the chosen one is listened to.
+
+pub(crate) fn tunnel_state(app: &App, from: Tunnel, state: TunnelState) {
+    let mut reach = writing(app);
+    if reach.tunnel.chosen == from as i32 {
+        reach.tunnel.state = Some(state);
+    }
+}
+
+/// The program is gone, and its address with it.
+pub(crate) fn tunnel_ended(app: &App, from: Tunnel, problem: String) {
+    moves(app, |reach| {
+        if reach.tunnel.chosen == from as i32 {
+            reach.tunnel.address.clear();
+            reach.tunnel.state = Some(TunnelState::Problem(problem));
+        }
+    });
+}
+
+/// The program's address leads here from now on. Whether it is another than the last one is remembered across starts.
+pub(crate) async fn tunnel_address(app: &App, from: Tunnel, origin: &str) {
+    let new = origin.to_owned();
+    let changed = app
+        .db
+        .write(move |c| {
+            let before: Option<Vec<u8>> = c
+                .query_row(
+                    "SELECT value FROM meta WHERE key = 'tunnel_address'",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            c.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('tunnel_address', ?1)",
+                [new.as_bytes()],
+            )?;
+            Ok(before.is_some_and(|before| before != new.as_bytes()))
+        })
+        .await
+        .unwrap_or_else(|error| {
+            log::warn!("the tunnel's address: {error}");
+            false
+        });
+    moves(app, |reach| {
+        if reach.tunnel.chosen == from as i32 {
+            origin.clone_into(&mut reach.tunnel.address);
+            reach.tunnel.address_changed |= changed;
+        }
+    });
+}
+
+/// Another address of the owner's own, from now on.
+pub(crate) fn add_origin(app: &App, origin: String) {
+    moves(app, |reach| {
+        // Given again, it is asked again before it counts.
+        reach.led_here.retain(|led| led != &origin);
+        reach.added.push(origin);
+    });
+    app.tunnels.retest.notify_one();
+}
+
+/// Every address the owner, a relay or a tunnel gave this server, best first.
 fn known(app: &App) -> Vec<String> {
     let port = app
         .cfg
@@ -126,17 +256,15 @@ fn known(app: &App) -> Vec<String> {
             Some(Certificate::Files(_)) if port != 443 => format!("https://{domain}:{port}"),
             _ => format!("https://{domain}"),
         });
-    let relay = app
-        .reach
-        .read()
-        .unwrap_or_else(PoisonError::into_inner)
-        .relay
-        .clone();
+    let reach = reading(app);
+    let tunnel = Some(reach.tunnel.address.clone()).filter(|address| !address.is_empty());
     let mut known: Vec<String> = Vec::new();
     for origin in domain
         .into_iter()
         .chain(app.cfg.public_origins.iter().cloned())
-        .chain(relay)
+        .chain(reach.added.iter().cloned())
+        .chain(reach.relay.clone())
+        .chain(tunnel)
     {
         if !known.contains(&origin) {
             known.push(origin);
@@ -174,17 +302,127 @@ pub(crate) fn shareable(app: &App) -> Vec<String> {
     shareable
 }
 
-/// Takes the relay's origin, or none, and tells whoever is signed in when that changes where the server is.
-fn relay_is(app: &App, origin: Option<String>) {
+/// Changes where the server is, and tells whoever is signed in when that changes what they should keep.
+fn moves(app: &App, change: impl FnOnce(&mut Reachability)) {
     let before = shareable(app);
-    app.reach
-        .write()
-        .unwrap_or_else(PoisonError::into_inner)
-        .relay = origin;
+    change(&mut writing(app));
     let addresses = shareable(app);
     if addresses != before {
         app.registry
             .push_all(server_frame::Body::Addresses(Addresses { addresses }));
+    }
+}
+
+/// Takes the relay's origin, or none.
+fn relay_is(app: &App, origin: Option<String>) {
+    moves(app, |reach| reach.relay = origin);
+}
+
+/// The server's id, to whoever asks: it is in every invite. An address that answers with it leads here.
+pub fn routes() -> Router<Arc<App>> {
+    Router::new().route(
+        KEY_PATH,
+        get(|State(app): State<Arc<App>>| async move { hex(&app.key.id()) }),
+    )
+}
+
+/// The client an address is asked with: no redirects, and not for long.
+pub(crate) fn asker(programs: &Programs) -> Result<reqwest::Client, String> {
+    helper::client(programs)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(HANDSHAKE)
+        .build()
+        .map_err(|error| error.to_string())
+}
+
+/// Whether this very server answers at `origin`, which is one of those it announces itself.
+pub(crate) async fn leads_here(
+    http: &reqwest::Client,
+    origin: &str,
+    key: &[u8; 32],
+) -> Result<(), &'static str> {
+    let ours = hex(key);
+    let mut answer = http
+        .get(format!("{origin}{KEY_PATH}"))
+        .send()
+        .await
+        .map_err(|error| match error.is_timeout() {
+            true => "it didn't answer in time",
+            false => "no connection could be made",
+        })?;
+    if !answer.status().is_success() {
+        return Err("something else answers there");
+    }
+    let mut said = Vec::new();
+    while let Some(chunk) = answer.chunk().await.map_err(|_| "the answer broke off")? {
+        said.extend_from_slice(&chunk);
+        if said.len() > ours.len() {
+            break;
+        }
+    }
+    (said == ours.as_bytes())
+        .then_some(())
+        .ok_or("something else answers there")
+}
+
+/// The owner's own addresses that reach further than this computer.
+fn own(app: &App) -> Vec<String> {
+    let theirs = {
+        let reach = reading(app);
+        [reach.relay.clone(), Some(reach.tunnel.address.clone())]
+    };
+    let mut own = shareable(app);
+    own.retain(|origin| !theirs.iter().flatten().any(|other| other == origin));
+    own
+}
+
+/// Says the owner's own addresses work only once one of them has led back here.
+async fn test_own(app: Arc<App>) {
+    let mut failures = 0;
+    loop {
+        let origins = own(&app);
+        if origins.is_empty() {
+            set(&app, Way::Domain, Reach::LocalOnly(Ack {}));
+            app.tunnels.retest.notified().await;
+            continue;
+        }
+        let programs = app.tunnels.programs();
+        let http = match asker(programs) {
+            Ok(http) => http,
+            Err(error) => return log::error!("{error}"),
+        };
+        let (mut led, mut problem) = (Vec::new(), None);
+        for origin in origins {
+            match leads_here(&http, &origin, &app.key.id()).await {
+                Ok(()) => led.push(origin),
+                Err(why) => {
+                    problem.get_or_insert(format!(
+                        "{origin} can't be reached from this computer: {why}. Check the address and what stands in \
+                         front of the server. Some home routers don't let a computer reach itself; try it from a \
+                         phone off your Wi-Fi."
+                    ));
+                }
+            }
+        }
+        let reached = !led.is_empty();
+        writing(&app).led_here = led;
+        // While one of them does not answer, it is asked again soon.
+        failures = if problem.is_some() { failures + 1 } else { 0 };
+        let patient = failures >= helper::PATIENT;
+        match problem {
+            _ if reached => set(&app, Way::Domain, Reach::Online(Ack {})),
+            Some(problem) if patient => set(&app, Way::Domain, Reach::Problem(problem)),
+            _ => set(&app, Way::Domain, Reach::Connecting(Ack {})),
+        }
+        let pause = match failures {
+            0 => programs.pause * helper::PATIENT,
+            _ if patient => programs.pause * helper::PATIENT,
+            _ => programs.pause,
+        };
+        tokio::select! {
+            () = sleep(pause) => {}
+            () = app.tunnels.retest.notified() => failures = 0,
+        }
     }
 }
 
@@ -382,8 +620,14 @@ async fn listen(
     to: Sender,
 ) {
     let plain_for_all = app.cfg.certificate.is_none() && app.cfg.plain_http_for_others;
+    let mut stopping = app.stopping.subscribe();
     while let Ok(permit) = Arc::clone(&slots).acquire_owned().await {
-        let (tcp, address) = match listener.accept().await {
+        let accepted = tokio::select! {
+            accepted = listener.accept() => accepted,
+            // Nothing new from here on: the port closes.
+            () = asked_to_stop(&mut stopping) => return,
+        };
+        let (tcp, address) = match accepted {
             Ok(accepted) => accepted,
             Err(error) => {
                 log::warn!("accept: {error}");
@@ -486,6 +730,9 @@ async fn relayed(app: &Arc<App>, client: &Client, name: &str, slots: &Arc<Semaph
             }
             accepted = client.accept() => {
                 let Ok((stream, address)) = accepted else { return };
+                if *app.stopping.borrow() {
+                    continue;
+                }
                 let (Some(tls), Ok(permit)) = (tls.clone(), Arc::clone(slots).try_acquire_owned()) else { continue };
                 hand_over(permit, to.clone(), visitor_address(address), true, async move {
                     let (stream, certificate) = tls::accept(&tls, stream).await?;
@@ -533,14 +780,12 @@ pub async fn serve(app: Arc<App>, router: Router<()>) -> Result<(), Error> {
     serve_with(app, router, Options::default()).await
 }
 
-/// [`serve`], with the tunnel's options chosen by code: tests trust their own relay this way.
+/// [`serve`], with the tunnel's options chosen by code: tests trust their own relay this way. Returns once
+/// [`App::stopping`] was set and every request under way was answered and every socket closed.
 pub async fn serve_with(app: Arc<App>, router: Router<()>, options: Options) -> Result<(), Error> {
     let listener = TcpListener::bind(&app.cfg.listen).await?;
     let local = listener.local_addr()?;
     let domain = app.cfg.domain.as_deref();
-    if domain.is_some() {
-        set(&app, Way::Domain, Reach::Online(Ack {}));
-    }
     let tls = tls::acceptor(&app, domain, Way::DomainCertificate)?;
     let (to, accepted) = mpsc::channel(64);
     let slots = Arc::new(Semaphore::new(HANDSHAKES));
@@ -553,6 +798,8 @@ pub async fn serve_with(app: Arc<App>, router: Router<()>, options: Options) -> 
         Arc::clone(&slots),
         to.clone(),
     ));
+    ways.spawn(helper::run(Arc::clone(&app), local));
+    ways.spawn(test_own(Arc::clone(&app)));
     if let Some(relay) = app.cfg.relay.clone() {
         ways.spawn(tunnel(Arc::clone(&app), relay, options, slots, to));
     }
@@ -563,6 +810,7 @@ pub async fn serve_with(app: Arc<App>, router: Router<()>, options: Options) -> 
         relayed: false,
     };
     let router = router.layer(middleware::from_fn_with_state(Arc::clone(&app), arrived));
+    let mut stopping = app.stopping.subscribe();
     axum::serve(
         Incoming {
             accepted,
@@ -572,13 +820,31 @@ pub async fn serve_with(app: Arc<App>, router: Router<()>, options: Options) -> 
         },
         router.into_make_service_with_connect_info::<Peer>(),
     )
+    .with_graceful_shutdown(async move { asked_to_stop(&mut stopping).await })
     .await?;
+    // The tunnel to a relay carries sockets until they are closed, so it ends with them.
+    app.stopping.closed().await;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn only_the_chosen_tunnel_is_listened_to() {
+        let dir = tempfile::tempdir().expect("a folder");
+        let cfg = Config::load(dir.path()).expect("settings");
+        let app = App::open(cfg, dir.path()).await.expect("opened");
+        tunnel_chosen(&app, Tunnel::Tailscale);
+        // Late words of the one that was chosen before.
+        tunnel_address(&app, Tunnel::Cloudflare, "https://old.example").await;
+        tunnel_state(&app, Tunnel::Cloudflare, TunnelState::Online(Ack {}));
+        tunnel_ended(&app, Tunnel::Cloudflare, "gone".into());
+        let status = tunnel_status(&app);
+        assert_eq!(status.state, Some(TunnelState::Starting(Ack {})));
+        assert_eq!(status.address, "");
+    }
 
     #[test]
     fn a_relayed_address_never_passes_for_this_computer() {

@@ -10,12 +10,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use oniontato_policy::Policy;
 use oniontato_protocol::{self as protocol, server_frame, sign};
 use rusqlite::OptionalExtension;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::approvals::Lobby;
 use crate::bandwidth::{Pace, Pacer};
 use crate::calls::Calls;
 use crate::config::Config;
+use crate::helper::Tunnels;
 use crate::limits::{Limits, Rate};
 use crate::linking::Links;
 use crate::reach::Reachability;
@@ -37,11 +38,15 @@ pub struct App {
     /// The server's total bandwidth cap, shared by its connections and the calls it relays.
     pub(crate) total: Arc<Pace>,
     pub reach: RwLock<Reachability>,
+    /// The tunnel the owner chose, and what may be run for it.
+    pub tunnels: Tunnels,
     pub(crate) links: Links,
     pub(crate) lobby: Lobby,
     pub(crate) tickets: Tickets,
     pub(crate) policies: Arc<RwLock<HashMap<[u8; 16], Arc<Policy>>>>,
     clock_offset_ms: AtomicI64,
+    /// Set once, when the server is asked to stop. Whoever holds a receiver has something to end first.
+    pub stopping: watch::Sender<bool>,
 }
 
 impl App {
@@ -61,6 +66,7 @@ impl App {
     ) -> Result<Arc<Self>, Error> {
         std::fs::create_dir_all(&blobs)?;
         let key = server_key(&db).await?;
+        let tunnels = Tunnels::new(cfg.tunnel());
         Ok(Arc::new(Self {
             cfg,
             db,
@@ -73,11 +79,13 @@ impl App {
             pacer: Pacer::default(),
             total: Arc::default(),
             reach: RwLock::default(),
+            tunnels,
             links: Links::default(),
             lobby: Lobby::default(),
             tickets: Tickets::default(),
             policies: Arc::default(),
             clock_offset_ms: AtomicI64::new(0),
+            stopping: watch::Sender::new(false),
         }))
     }
 
@@ -94,6 +102,12 @@ impl App {
     pub fn rate(&self, name: &'static str, key: &[u8], rate: Rate) -> Result<(), Error> {
         self.limits.check(name, key, rate, self.now())
     }
+}
+
+/// Completes once the server is stopping.
+pub(crate) async fn asked_to_stop(stopping: &mut watch::Receiver<bool>) {
+    // The server is gone only after that.
+    let _ = stopping.wait_for(|stopping| *stopping).await;
 }
 
 pub fn system_ms() -> i64 {

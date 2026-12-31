@@ -6150,6 +6150,7 @@ dependencies = [
  "oniontato-protocol",
  "oniontato-tunnel",
  "prost",
+ "reqwest",
  "rusqlite",
  "rustls",
  "rustls-acme",
@@ -6191,6 +6192,7 @@ dependencies = [
  "log",
  "oniontato-policy",
  "parallax",
+ "qrcode",
 ]
 
 [[package]]

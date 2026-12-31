@@ -11,6 +11,7 @@ import "oniontato/v2/account.proto";
 // |---------------------------------------|--------------|-------------------------|
 // | GET status                            |              | Status                  |
 // | GET, PUT config                       | ServerConfig | ServerConfig            |
+// | PUT way                               | WayChoice    | TunnelStatus            |
 // | GET orgs                              |              | Orgs                    |
 // | POST orgs                             | NewOrg       | CreatedOrg              |
 // | GET, PATCH, DELETE orgs/{slug}        | OrgPatch     | OrgSummary, Ack         |
@@ -47,6 +48,39 @@ message Status {
   uint32 active_calls = 10;
   uint64 storage_used = 11;
   uint64 disk_free = 12;
+  TunnelStatus tunnel = 13;
+  // `online` rests on an address of the owner's or a tunnel's having led back here, asked from this computer.
+  repeated string led_here = 14;
+}
+
+// A way in that the server itself runs a program for.
+enum Tunnel {
+  TUNNEL_NONE = 0;
+  TUNNEL_CLOUDFLARE = 1;  // a Cloudflare quick tunnel: no account, a new address at every start
+  TUNNEL_TAILSCALE = 2;   // Tailscale Funnel: needs Tailscale installed and signed in
+}
+
+// What the owner clicked. A tunnel replaces the one before; TUNNEL_NONE stops it. An origin is an https address of the
+// owner's own: it is added to `public_origins` and stops the tunnel. Both hold at once, without a restart.
+message WayChoice {
+  oneof way {
+    Tunnel tunnel = 1;
+    string origin = 2;
+  }
+}
+
+message TunnelStatus {
+  Tunnel chosen = 1;
+  oneof state {
+    oniontato.v2.Ack off = 2;
+    oniontato.v2.Ack starting = 3;
+    oniontato.v2.Ack online = 4;  // asked at its address from this computer, and this server answered
+    string problem = 5;           // with a cause and a next step; the server keeps trying
+    string visit = 6;             // a page the owner has to open first
+  }
+  string address = 7;
+  // It is not the address this tunnel had before: people who were away need a new link.
+  bool address_changed = 8;
 }
 
 enum DashboardAccess {
@@ -87,6 +121,8 @@ message ServerConfig {
   optional string proxy = 20;
   // Origins of the owner's own tunnel or proxy, put in invites: https://, or http:// for loopback and tailnet.
   repeated string public_origins = 21;
+  // Changed only by `PUT way`, never by `PUT config`.
+  Tunnel tunnel = 22;
 }
 
 message OrgSummary {

@@ -115,7 +115,10 @@ pub fn launch(cx: &mut App) {
                     })
                     .detach();
                     parallax::on_app_opened(cx, opened);
-                    register_link_scheme(APP_ID, NAME, SCHEME, cx).detach_and_log_err(cx);
+                    // On a Mac the bundle's Info.plist does it.
+                    if !cfg!(target_os = "macos") {
+                        register_link_scheme(APP_ID, NAME, SCHEME, cx).detach_and_log_err(cx);
+                    }
                     open_links(std::env::args().collect(), cx);
                     None
                 }

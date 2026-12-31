@@ -28,6 +28,7 @@ futures.workspace = true
 getrandom.workspace = true
 log.workspace = true
 prost.workspace = true
+reqwest.workspace = true
 rusqlite.workspace = true
 rustls.workspace = true
 rustls-acme.workspace = true

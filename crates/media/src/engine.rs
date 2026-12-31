@@ -1,37 +1,43 @@
 //! The mesh: one task owns every peer connection and takes [`Command`]s in order, so no caller blocks.
 //!
-//! Each connection carries the same three tracks from the start (microphone, camera, screen). Turning one on or off
-//! swaps the sender's track, so nothing is ever negotiated again.
+//! Each connection carries the same three tracks from the start (microphone, camera, screen). One that is off is
+//! disabled: a microphone then sends silence, and a picture nothing at all, because its device is stopped. So nothing
+//! is ever negotiated again. (Taking the track off its sender instead crashes in libwebrtc 0.5.2's bindings.)
 
 use std::collections::HashMap;
 use std::sync::{
     Arc, Mutex, MutexGuard, PoisonError,
     atomic::{AtomicU64, Ordering},
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use libwebrtc::RtcError;
+use libwebrtc::audio_track::RtcAudioTrack;
 use libwebrtc::ice_candidate::IceCandidate;
 use libwebrtc::media_stream_track::MediaStreamTrack;
 use libwebrtc::peer_connection::{
-    AnswerOptions, OfferOptions, PeerConnection, PeerConnectionState,
+    AnswerOptions, OfferOptions, PeerConnection, PeerConnectionState, SignalingState,
 };
 use libwebrtc::peer_connection_factory::{
     IceServer, IceTransportsType, PeerConnectionFactory, RtcConfiguration,
     native::PeerConnectionFactoryExt,
 };
-use libwebrtc::rtp_sender::RtpSender;
 use libwebrtc::session_description::{SdpType, SessionDescription};
 use libwebrtc::stats::RtcStats;
-use libwebrtc::video_frame::{VideoBuffer, VideoFormatType};
+use libwebrtc::video_frame::{
+    I420Buffer, VideoBuffer, VideoFormatType, VideoFrame as VideoFrameOut, VideoRotation,
+};
 use libwebrtc::video_source::{VideoResolution, native::NativeVideoSource};
 use libwebrtc::video_stream::native::NativeVideoStream;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::JoinHandle;
 
 use crate::capture::{self, Capture, Device};
-use crate::{CallMedia, Error, MediaConfig, MediaEvent, Signal, Source, VideoFrame, Watch};
+use crate::{
+    CallMedia, Chosen, DeviceKind, Devices, Error, MediaConfig, MediaEvent, Signal, Source,
+    VideoFrame, Watch,
+};
 
 #[derive(Clone, Copy)]
 enum Track {
@@ -43,6 +49,18 @@ enum Track {
 /// The stream id each [`Track`] travels under, in the order the connections carry them.
 const STREAMS: [&str; 3] = ["microphone", "camera", "screen"];
 const LEVEL_EVERY: Duration = Duration::from_millis(200);
+/// How long a new connection may take before it is tried again.
+const FIRST_TRY: Duration = Duration::from_secs(10);
+/// After the path to a peer is lost: the wait before each new try, and at last before giving up. A change of network
+/// takes the signalling down too, so the first tries may go nowhere.
+const RETRY: [Duration; 4] = [
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+    Duration::from_secs(16),
+];
+/// Candidates held for a description that hasn't come; a connection has a dozen or so.
+const HELD: usize = 256;
 
 type Show = Arc<dyn Fn(VideoFrame) + Send + Sync>;
 type OnEvent = Arc<dyn Fn(MediaEvent) + Send + Sync>;
@@ -107,56 +125,100 @@ enum Command {
     Candidate(Vec<u8>, IceCandidate),
     State(Vec<u8>, PeerConnectionState),
     Remote(Vec<u8>, MediaStreamTrack, String),
+    Restart(Vec<u8>),
     Switch(Track, bool),
+    Choose(DeviceKind, Option<String>),
     HangUp,
 }
 
-/// Where one connection is. Candidates can't be added before the other side's description, so they wait for it.
-enum Link {
-    Waiting(Vec<IceCandidate>),
-    Described,
-    Connected,
+/// Candidates can't be added before the other side's description, so they wait for it.
+enum Remote {
+    Awaited(Vec<IceCandidate>),
+    Known,
 }
 
-enum LinkEvent {
-    Description,
-    Candidate(IceCandidate),
+/// Whether media gets through. Down -> Up -> Down -> ..., and at the end of [`RETRY`] the peer is given up.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Path {
+    Up,
+    Down { tries: usize, next: Instant },
+}
+
+#[derive(Clone, Copy)]
+enum PathEvent {
     State(PeerConnectionState),
+    Tick,
 }
 
+#[derive(Debug, PartialEq)]
 enum Effect {
     Nothing,
-    Add(Vec<IceCandidate>),
-    Up,
-    Down,
+    Connected,
+    Disconnected,
+    Retry,
+    GiveUp,
 }
 
-impl Link {
-    fn on(self, event: LinkEvent) -> (Link, Effect) {
+impl Path {
+    fn on(self, event: PathEvent, now: Instant) -> (Path, Effect) {
         use PeerConnectionState as Pc;
         match (self, event) {
-            (Link::Waiting(mut held), LinkEvent::Candidate(c)) => {
-                held.push(c);
-                (Link::Waiting(held), Effect::Nothing)
+            (Path::Down { .. }, PathEvent::State(Pc::Connected)) => (Path::Up, Effect::Connected),
+            (Path::Up, PathEvent::State(Pc::Disconnected | Pc::Failed)) => {
+                let next = now + RETRY[0];
+                (Path::Down { tries: 0, next }, Effect::Disconnected)
             }
-            (Link::Waiting(held), LinkEvent::Description) => (Link::Described, Effect::Add(held)),
-            (link, LinkEvent::Candidate(c)) => (link, Effect::Add(vec![c])),
-            (Link::Described, LinkEvent::State(Pc::Connected)) => (Link::Connected, Effect::Up),
-            (Link::Connected, LinkEvent::State(Pc::Disconnected | Pc::Failed | Pc::Closed)) => {
-                (Link::Described, Effect::Down)
+            (Path::Down { tries, next }, PathEvent::Tick) if now >= next => {
+                match RETRY.get(tries + 1) {
+                    Some(wait) => (
+                        Path::Down {
+                            tries: tries + 1,
+                            next: now + *wait,
+                        },
+                        Effect::Retry,
+                    ),
+                    None => (self, Effect::GiveUp),
+                }
             }
-            // Never got through.
-            (link, LinkEvent::State(Pc::Failed)) => (link, Effect::Down),
-            (link, _) => (link, Effect::Nothing),
+            // A failure while down is what the next try is for; `Closed` is our own doing.
+            (path, _) => (path, Effect::Nothing),
         }
     }
 }
 
+/// A candidate line as others may see it when the device's address must stay hidden: only relayed ones, without the
+/// address the relay saw. libwebrtc is told the same; this holds even if it is wrong.
+fn hidden(candidate: &str) -> Option<String> {
+    let words: Vec<&str> = candidate.split_whitespace().collect();
+    let after = |key: &str| words.iter().position(|w| *w == key).map(|at| at + 1);
+    if after("typ").and_then(|at| words.get(at)) != Some(&"relay") {
+        return None;
+    }
+    let blanks = [(after("raddr"), "0.0.0.0"), (after("rport"), "0")];
+    let shown = words.iter().enumerate().map(|(at, word)| {
+        let blank = blanks.iter().find(|(place, _)| *place == Some(at));
+        blank.map_or(*word, |(_, blank)| *blank)
+    });
+    Some(shown.collect::<Vec<_>>().join(" "))
+}
+
+/// [`hidden`] for every candidate inside a description.
+fn hidden_description(sdp: &str) -> String {
+    sdp.lines()
+        .filter_map(|line| match line.strip_prefix("a=candidate:") {
+            Some(_) => hidden(line),
+            None => Some(line.to_owned()),
+        })
+        .map(|line| line + "\r\n")
+        .collect()
+}
+
 struct Peer {
     connection: PeerConnection,
-    link: Link,
-    /// In [`STREAMS`] order; empty until the tracks are attached.
-    senders: Vec<RtpSender>,
+    /// Whether this side makes the offers.
+    offers: bool,
+    remote: Remote,
+    path: Path,
     viewing: Vec<JoinHandle<()>>,
 }
 
@@ -172,8 +234,11 @@ impl Drop for Peer {
 struct Mesh {
     factory: PeerConnectionFactory,
     rtc: RtcConfiguration,
-    max_height: u32,
-    max_fps: u32,
+    hide_address: bool,
+    /// Height and frames each second, at most.
+    caps: (u32, u32),
+    run: capture::Run,
+    chosen: Chosen,
     tracks: [MediaStreamTrack; 3],
     videos: [NativeVideoSource; 2],
     on: [bool; 3],
@@ -191,12 +256,24 @@ impl Mesh {
                 command = commands.recv() => match command {
                     None | Some(Command::HangUp) => break,
                     Some(command) => {
-                        if let Err(error) = self.take(command).await {
-                            self.shared.emit(MediaEvent::Problem { message: error.to_string() });
+                        // What a peer sent can fail in ways the person can't help; the next try mends it.
+                        let theirs = matches!(command, Command::Description(..) | Command::Candidate(..));
+                        match self.take(command).await {
+                            Ok(()) => {}
+                            Err(error) if theirs => log::warn!("a call signal: {error}"),
+                            Err(error) => {
+                                self.shared.emit(MediaEvent::Problem { message: error.to_string() });
+                            }
                         }
                     }
                 },
-                _ = levels.tick() => self.levels().await,
+                _ = levels.tick() => {
+                    self.levels().await;
+                    let peers: Vec<_> = self.peers.keys().cloned().collect();
+                    for peer in peers {
+                        self.step(&peer, PathEvent::Tick).await;
+                    }
+                }
             }
         }
         self.peers.clear();
@@ -210,39 +287,28 @@ impl Mesh {
             Command::Remove(peer) => {
                 self.peers.remove(&peer);
             }
-            Command::Description(id, description) => {
+            Command::Description(id, description) => self.describe(id, description).await?,
+            Command::Candidate(id, candidate) => {
                 let Some(peer) = self.peers.get_mut(&id) else {
                     return Ok(());
                 };
-                let offered = description.sdp_type() == SdpType::Offer;
-                peer.connection
-                    .set_remote_description(description)
-                    .await
-                    .map_err(failed)?;
-                if offered {
-                    // Only now: `add_track` takes over the transceivers the offer made.
-                    Self::attach(peer, &self.tracks, self.on)?;
-                    let answer = peer
-                        .connection
-                        .create_answer(AnswerOptions::default())
-                        .await
-                        .map_err(failed)?;
-                    let sdp = answer.to_string();
-                    peer.connection
-                        .set_local_description(answer)
-                        .await
-                        .map_err(failed)?;
-                    self.shared.emit(MediaEvent::Signal {
-                        peer: id.clone(),
-                        signal: Signal::Answer(sdp),
-                    });
+                match &mut peer.remote {
+                    Remote::Awaited(held) if held.len() < HELD => held.push(candidate),
+                    Remote::Awaited(_) => {}
+                    Remote::Known => {
+                        peer.connection
+                            .add_ice_candidate(candidate)
+                            .await
+                            .map_err(failed)?;
+                    }
                 }
-                self.step(&id, LinkEvent::Description).await?;
             }
-            Command::Candidate(peer, candidate) => {
-                self.step(&peer, LinkEvent::Candidate(candidate)).await?
+            Command::State(id, state) => self.step(&id, PathEvent::State(state)).await,
+            Command::Restart(id) => {
+                if self.peers.get(&id).is_some_and(|peer| peer.offers) {
+                    self.offer(&id, true).await?;
+                }
             }
-            Command::State(peer, state) => self.step(&peer, LinkEvent::State(state)).await?,
             Command::Remote(id, MediaStreamTrack::Video(track), stream) => {
                 let Some(peer) = self.peers.get_mut(&id) else {
                     return Ok(());
@@ -262,8 +328,95 @@ impl Mesh {
             }
             // Sound plays by itself through the audio device.
             Command::Remote(_, MediaStreamTrack::Audio(_), _) => {}
-            Command::Switch(track, on) => self.switch(track, on)?,
+            Command::Switch(track, on) => self.switch(track, on),
+            Command::Choose(kind, name) => self.choose(kind, name),
             Command::HangUp => {}
+        }
+        Ok(())
+    }
+
+    fn signal(&self, peer: &[u8], signal: Signal) {
+        let signal = match signal {
+            Signal::Offer(sdp) if self.hide_address => Signal::Offer(hidden_description(&sdp)),
+            Signal::Answer(sdp) if self.hide_address => Signal::Answer(hidden_description(&sdp)),
+            other => other,
+        };
+        self.shared.emit(MediaEvent::Signal {
+            peer: peer.to_vec(),
+            signal,
+        });
+    }
+
+    /// `restart`: with new candidates, because the old path is lost.
+    async fn offer(&self, id: &[u8], restart: bool) -> Result<(), Error> {
+        let Some(peer) = self.peers.get(id) else {
+            return Ok(());
+        };
+        // `None`: the default, `Some(false)`, would stop us receiving.
+        let options = OfferOptions {
+            ice_restart: restart,
+            offer_to_receive_audio: None,
+            offer_to_receive_video: None,
+        };
+        let offer = peer
+            .connection
+            .create_offer(options)
+            .await
+            .map_err(failed)?;
+        let sdp = offer.to_string();
+        peer.connection
+            .set_local_description(offer)
+            .await
+            .map_err(failed)?;
+        self.signal(id, Signal::Offer(sdp));
+        Ok(())
+    }
+
+    async fn describe(
+        &mut self,
+        id: Vec<u8>,
+        description: SessionDescription,
+    ) -> Result<(), Error> {
+        let Some(peer) = self.peers.get_mut(&id) else {
+            return Ok(());
+        };
+        let offered = description.sdp_type() == SdpType::Offer;
+        // Only one side offers, and an answer to an offer that was made again has come too late.
+        let awaited = peer.connection.signaling_state() == SignalingState::HaveLocalOffer;
+        if offered == peer.offers || (!offered && !awaited) {
+            return Ok(());
+        }
+        peer.connection
+            .set_remote_description(description)
+            .await
+            .map_err(failed)?;
+        if offered {
+            // Only now: `add_track` takes over the transceivers the offer made.
+            if matches!(peer.remote, Remote::Awaited(_)) {
+                Self::attach(&peer.connection, &self.tracks)?;
+            }
+            let answer = peer
+                .connection
+                .create_answer(AnswerOptions::default())
+                .await
+                .map_err(failed)?;
+            let sdp = answer.to_string();
+            peer.connection
+                .set_local_description(answer)
+                .await
+                .map_err(failed)?;
+            self.signal(&id, Signal::Answer(sdp));
+        }
+        let Some(peer) = self.peers.get_mut(&id) else {
+            return Ok(());
+        };
+        if let Remote::Awaited(held) = std::mem::replace(&mut peer.remote, Remote::Known) {
+            for candidate in held {
+                peer.connection
+                    .add_ice_candidate(candidate)
+                    .await
+                    .map_err(failed)?;
+            }
         }
         Ok(())
     }
@@ -276,10 +429,14 @@ impl Mesh {
             .factory
             .create_peer_connection(self.rtc.clone())
             .map_err(failed)?;
-        let (shared, peer) = (self.shared.clone(), id.clone());
+        let (shared, peer, hide) = (self.shared.clone(), id.clone(), self.hide_address);
         connection.on_ice_candidate(Some(Box::new(move |c: IceCandidate| {
+            let line = c.candidate();
+            let Some(candidate) = (if hide { hidden(&line) } else { Some(line) }) else {
+                return;
+            };
             let signal = Signal::Candidate {
-                candidate: c.candidate(),
+                candidate,
                 sdp_mid: c.sdp_mid(),
                 sdp_m_line_index: c.sdp_mline_index(),
             };
@@ -297,108 +454,99 @@ impl Mesh {
             let stream = event.streams.first().map(|s| s.id()).unwrap_or_default();
             let _ = commands.send(Command::Remote(peer.clone(), event.track, stream));
         })));
-        let mut new = Peer {
+        let new = Peer {
             connection,
-            link: Link::Waiting(Vec::new()),
-            senders: Vec::new(),
+            offers: offer,
+            remote: Remote::Awaited(Vec::new()),
+            path: Path::Down {
+                tries: 0,
+                next: Instant::now() + FIRST_TRY,
+            },
             viewing: Vec::new(),
         };
         if offer {
-            Self::attach(&mut new, &self.tracks, self.on)?;
-            // `None`: the default, `Some(false)`, would stop us receiving.
-            let options = OfferOptions {
-                ice_restart: false,
-                offer_to_receive_audio: None,
-                offer_to_receive_video: None,
-            };
-            let description = new.connection.create_offer(options).await.map_err(failed)?;
-            let sdp = description.to_string();
-            new.connection
-                .set_local_description(description)
-                .await
-                .map_err(failed)?;
-            self.shared.emit(MediaEvent::Signal {
-                peer: id.clone(),
-                signal: Signal::Offer(sdp),
-            });
+            Self::attach(&new.connection, &self.tracks)?;
         }
-        self.peers.insert(id, new);
+        self.peers.insert(id.clone(), new);
+        if offer {
+            self.offer(&id, false).await?;
+        }
         Ok(())
     }
 
-    fn attach(peer: &mut Peer, tracks: &[MediaStreamTrack; 3], on: [bool; 3]) -> Result<(), Error> {
-        if !peer.senders.is_empty() {
-            return Ok(());
-        }
-        // All three are added before any is taken off again, or a later one would reuse its place.
+    /// Once for each connection, in [`STREAMS`] order.
+    fn attach(connection: &PeerConnection, tracks: &[MediaStreamTrack; 3]) -> Result<(), Error> {
         for (track, stream) in tracks.iter().zip(STREAMS) {
-            peer.senders.push(
-                peer.connection
-                    .add_track(track.clone(), &[stream])
-                    .map_err(failed)?,
-            );
-        }
-        for (sender, _) in peer.senders.iter().zip(on).filter(|(_, on)| !on) {
-            sender.set_track(None).map_err(failed)?;
+            connection
+                .add_track(track.clone(), &[stream])
+                .map_err(failed)?;
         }
         Ok(())
     }
 
-    fn switch(&mut self, track: Track, on: bool) -> Result<(), Error> {
+    fn switch(&mut self, track: Track, on: bool) {
         let slot = track as usize;
-        if self.on[slot] == on {
-            return Ok(());
+        if self.on[slot] != on {
+            self.on[slot] = on;
+            self.tracks[slot].set_enabled(on);
+            self.capture(track);
         }
-        self.on[slot] = on;
-        let device = match track {
-            Track::Microphone => None,
-            Track::Camera => Some((Device::Camera, &self.videos[0])),
-            Track::Screen => Some((Device::Screen, &self.videos[1])),
+    }
+
+    /// Starts or stops the device behind a picture, as `on` says. The microphone is the audio device's own.
+    fn capture(&mut self, track: Track) {
+        let (device, video, name) = match track {
+            Track::Microphone => return,
+            Track::Camera => (Device::Camera, &self.videos[0], &self.chosen.camera),
+            Track::Screen => (Device::Screen, &self.videos[1], &self.chosen.screen),
         };
-        self.captures[slot] = device.filter(|_| on).map(|(device, video)| {
+        let slot = track as usize;
+        // The old one goes first: many cameras open only once.
+        self.captures[slot] = None;
+        self.captures[slot] = self.on[slot].then(|| {
             capture::start(
+                self.run,
                 device,
+                name.clone(),
                 video.clone(),
-                self.max_height,
-                self.max_fps,
+                self.caps,
                 self.shared.clone(),
             )
         });
-        for peer in self.peers.values() {
-            if let Some(sender) = peer.senders.get(slot) {
-                sender
-                    .set_track(on.then(|| self.tracks[slot].clone()))
-                    .map_err(failed)?;
-            }
-        }
-        Ok(())
     }
 
-    async fn step(&mut self, id: &[u8], event: LinkEvent) -> Result<(), Error> {
+    fn choose(&mut self, kind: DeviceKind, name: Option<String>) {
+        *self.chosen.of(kind) = name;
+        match kind {
+            DeviceKind::Camera => self.capture(Track::Camera),
+            DeviceKind::Screen => self.capture(Track::Screen),
+            DeviceKind::Microphone => listen_with(&self.factory, self.chosen.microphone.as_ref()),
+            DeviceKind::Speaker => speak_with(&self.factory, self.chosen.speaker.as_ref()),
+        }
+    }
+
+    async fn step(&mut self, id: &[u8], event: PathEvent) {
         let Some(peer) = self.peers.get_mut(id) else {
-            return Ok(());
+            return;
         };
-        let link = std::mem::replace(&mut peer.link, Link::Described);
-        let (link, effect) = link.on(event);
-        peer.link = link;
+        let (path, effect) = peer.path.on(event, Instant::now());
+        peer.path = path;
+        let peer = id.to_vec();
         match effect {
             Effect::Nothing => {}
-            Effect::Add(candidates) => {
-                for candidate in candidates {
-                    peer.connection
-                        .add_ice_candidate(candidate)
-                        .await
-                        .map_err(failed)?;
+            Effect::Connected => self.shared.emit(MediaEvent::Connected { peer }),
+            Effect::Disconnected => self.shared.emit(MediaEvent::Disconnected { peer }),
+            Effect::Retry if self.peers[id].offers => {
+                if let Err(error) = self.offer(id, true).await {
+                    log::warn!("looking for another path: {error}");
                 }
             }
-            Effect::Up => self
-                .shared
-                .emit(MediaEvent::Connected { peer: id.to_vec() }),
-            Effect::Down => self
-                .shared
-                .emit(MediaEvent::Disconnected { peer: id.to_vec() }),
+            Effect::Retry => self.signal(id, Signal::Restart),
+            Effect::GiveUp => {
+                self.peers.remove(id);
+                self.shared.emit(MediaEvent::Lost { peer });
+            }
         }
-        Ok(())
     }
 
     /// Each peer's loudness, and ours, which every connection measures alike.
@@ -436,7 +584,91 @@ impl Mesh {
     }
 }
 
+fn microphones(factory: &PeerConnectionFactory) -> Vec<String> {
+    let count = factory.recording_devices().max(0) as u16;
+    capture::numbered((0..count).map(|at| factory.recording_device_name(at)))
+}
+
+fn speakers(factory: &PeerConnectionFactory) -> Vec<String> {
+    let count = factory.playout_devices().max(0) as u16;
+    capture::numbered((0..count).map(|at| factory.playout_device_name(at)))
+}
+
+/// The audio device takes another microphone only while it is stopped.
+fn listen_with(factory: &PeerConnectionFactory, name: Option<&String>) {
+    let at = capture::position(&microphones(factory), name).unwrap_or(0);
+    let running = factory.recording_is_initialized();
+    if running {
+        factory.stop_recording();
+    }
+    factory.set_recording_device(at as u16);
+    if running {
+        factory.init_recording();
+        factory.start_recording();
+    }
+}
+
+/// [`listen_with`], for the other direction.
+fn speak_with(factory: &PeerConnectionFactory, name: Option<&String>) {
+    let at = capture::position(&speakers(factory), name).unwrap_or(0);
+    let running = factory.playout_is_initialized();
+    if running {
+        factory.stop_playout();
+    }
+    factory.set_playout_device(at as u16);
+    if running {
+        factory.init_playout();
+        factory.start_playout();
+    }
+}
+
+/// What stands behind a call's tracks: this computer's devices, or in tests stand-ins.
+struct Backing {
+    run: capture::Run,
+    /// Made inside the engine's runtime.
+    microphone: fn(&PeerConnectionFactory) -> RtcAudioTrack,
+    microphones: fn(&PeerConnectionFactory) -> Vec<String>,
+    devices: fn(&PeerConnectionFactory) -> Devices,
+}
+
+const REAL: Backing = Backing {
+    run: capture::real,
+    // The system's microphone and speakers, with libwebrtc's echo cancellation. Without them a call still shows video.
+    microphone: |factory| {
+        if factory.acquire_platform_adm() {
+            factory.set_adm_recording_enabled(true);
+            factory.set_adm_playout_enabled(true);
+        }
+        factory.create_device_audio_track(STREAMS[0])
+    },
+    microphones,
+    devices: |factory| {
+        let (cameras, screens) = capture::names();
+        Devices {
+            cameras,
+            microphones: microphones(factory),
+            speakers: speakers(factory),
+            screens,
+        }
+    },
+};
+
+#[cfg(any(test, feature = "synthetic"))]
+const SYNTHETIC: Backing = Backing {
+    run: crate::synthetic::pictures,
+    microphone: |factory| factory.create_audio_track(STREAMS[0], crate::synthetic::tone()),
+    microphones: |_| crate::synthetic::names(),
+    devices: |_| Devices {
+        cameras: crate::synthetic::names(),
+        microphones: crate::synthetic::names(),
+        speakers: crate::synthetic::names(),
+        screens: crate::synthetic::names(),
+    },
+};
+
 struct Engine {
+    microphones: fn(&PeerConnectionFactory) -> Vec<String>,
+    devices: fn(&PeerConnectionFactory) -> Devices,
     factory: PeerConnectionFactory,
     commands: UnboundedSender<Command>,
     shared: Arc<Shared>,
@@ -444,17 +676,31 @@ struct Engine {
 
 /// A call's media. `max_height` and `max_fps` of 0 mean 1080 and 30.
 pub fn engine(config: MediaConfig) -> Result<Box<dyn CallMedia>, Error> {
+    start(config, REAL)
+}
+
+/// [`engine`] with a test pattern and a tone in place of this computer's devices, and no sound played.
+#[cfg(any(test, feature = "synthetic"))]
+pub fn synthetic(config: MediaConfig) -> Result<Box<dyn CallMedia>, Error> {
+    start(config, SYNTHETIC)
+}
+
+fn start(config: MediaConfig, backing: Backing) -> Result<Box<dyn CallMedia>, Error> {
+    // libwebrtc has its own threads; these only turn frames into pictures to show.
     let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
         .enable_all()
         .build()
         .map_err(|e| Error::Failed(e.to_string()))?;
     // libwebrtc's video sources spawn a task when they are made.
     let entered = runtime.enter();
     let factory = PeerConnectionFactory::default();
-    // The system's microphone and speakers, with libwebrtc's echo cancellation. Without them a call still shows video.
-    if factory.acquire_platform_adm() {
-        factory.set_adm_recording_enabled(true);
-        factory.set_adm_playout_enabled(true);
+    let microphone = (backing.microphone)(&factory);
+    if config.chosen.microphone.is_some() {
+        listen_with(&factory, config.chosen.microphone.as_ref());
+    }
+    if config.chosen.speaker.is_some() {
+        speak_with(&factory, config.chosen.speaker.as_ref());
     }
     let mut rtc = RtcConfiguration::default();
     rtc.ice_servers = config
@@ -478,8 +724,13 @@ pub fn engine(config: MediaConfig) -> Result<Box<dyn CallMedia>, Error> {
             screencast,
         )
     });
-    let tracks = [
-        factory.create_device_audio_track(STREAMS[0]).into(),
+    // Until its first picture a source sends black ones by itself; after this one it doesn't.
+    for video in &videos {
+        let black = I420Buffer::new_black(2, 2);
+        video.capture_frame(&VideoFrameOut::new(VideoRotation::VideoRotation0, black));
+    }
+    let tracks: [MediaStreamTrack; 3] = [
+        microphone.into(),
         factory
             .create_video_track(STREAMS[1], videos[0].clone())
             .into(),
@@ -487,6 +738,9 @@ pub fn engine(config: MediaConfig) -> Result<Box<dyn CallMedia>, Error> {
             .create_video_track(STREAMS[2], videos[1].clone())
             .into(),
     ];
+    for track in &tracks {
+        track.set_enabled(false);
+    }
     drop(entered);
 
     let (commands, inbox) = unbounded_channel();
@@ -495,8 +749,10 @@ pub fn engine(config: MediaConfig) -> Result<Box<dyn CallMedia>, Error> {
     let mesh = Mesh {
         factory: factory.clone(),
         rtc,
-        max_height: or(config.max_height, 1080),
-        max_fps: or(config.max_fps, 30),
+        hide_address: config.relay_only,
+        caps: (or(config.max_height, 1080), or(config.max_fps, 30)),
+        run: backing.run,
+        chosen: config.chosen,
         tracks,
         videos,
         on: [false; 3],
@@ -510,6 +766,8 @@ pub fn engine(config: MediaConfig) -> Result<Box<dyn CallMedia>, Error> {
         .spawn(move || runtime.block_on(mesh.run(inbox)))
         .map_err(|e| Error::Failed(e.to_string()))?;
     Ok(Box::new(Engine {
+        microphones: backing.microphones,
+        devices: backing.devices,
         factory,
         commands,
         shared,
@@ -545,6 +803,7 @@ impl CallMedia for Engine {
         let peer = peer.to_vec();
         let unreadable = |_| Error::Failed("unreadable call signal".into());
         self.send(match signal {
+            Signal::Restart => Command::Restart(peer),
             Signal::Offer(sdp) => Command::Description(
                 peer,
                 SessionDescription::parse(&sdp, SdpType::Offer).map_err(unreadable)?,
@@ -565,7 +824,7 @@ impl CallMedia for Engine {
     }
 
     fn set_microphone(&self, on: bool) -> Result<(), Error> {
-        if on && self.factory.recording_devices() <= 0 {
+        if on && (self.microphones)(&self.factory).is_empty() {
             return Err(Error::NotFound("microphone"));
         }
         self.send(Command::Switch(Track::Microphone, on))
@@ -577,6 +836,14 @@ impl CallMedia for Engine {
 
     fn set_screen(&self, on: bool) -> Result<(), Error> {
         self.send(Command::Switch(Track::Screen, on))
+    }
+
+    fn devices(&self) -> Devices {
+        (self.devices)(&self.factory)
+    }
+
+    fn choose(&self, kind: DeviceKind, name: Option<String>) -> Result<(), Error> {
+        self.send(Command::Choose(kind, name))
     }
 
     fn watch(&self, source: Source, show: Box<dyn Fn(VideoFrame) + Send + Sync>) -> Watch {
@@ -602,5 +869,117 @@ impl CallMedia for Engine {
 impl Drop for Engine {
     fn drop(&mut self) {
         self.hang_up();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lost_path_is_looked_for_and_then_given_up() {
+        use Effect::{Connected, Disconnected, GiveUp, Nothing, Retry};
+        use PathEvent::{State, Tick};
+        use PeerConnectionState as Pc;
+        let start = Instant::now();
+        // Each row: seconds since the start, the event, what follows from it.
+        type Row = (u64, PathEvent, Effect);
+        let run = |name: &str, path: Path, rows: &[Row]| {
+            rows.iter().fold(path, |path, (at, event, wanted)| {
+                let (path, effect) = path.on(*event, start + Duration::from_secs(*at));
+                assert_eq!(effect, *wanted, "{name}, at {at} s");
+                path
+            });
+        };
+        let new = Path::Down {
+            tries: 0,
+            next: start + FIRST_TRY,
+        };
+        run(
+            "never connects",
+            new,
+            &[
+                (1, State(Pc::Connecting), Nothing),
+                (9, Tick, Nothing),
+                (10, Tick, Retry),
+                (11, State(Pc::Failed), Nothing),
+                (13, Tick, Nothing),
+                (14, Tick, Retry),
+                (22, Tick, Retry),
+                (37, Tick, Nothing),
+                (38, Tick, GiveUp),
+            ],
+        );
+        run(
+            "is lost and found",
+            new,
+            &[
+                (1, State(Pc::Connected), Connected),
+                (60, Tick, Nothing),
+                (61, State(Pc::Disconnected), Disconnected),
+                (62, Tick, Nothing),
+                (63, Tick, Retry),
+                (64, State(Pc::Connected), Connected),
+                (90, Tick, Nothing),
+                (91, State(Pc::Failed), Disconnected),
+                (93, Tick, Retry),
+                (97, Tick, Retry),
+                (105, Tick, Retry),
+                (121, Tick, GiveUp),
+            ],
+        );
+        run(
+            "is closed by us",
+            Path::Up,
+            &[(1, State(Pc::Closed), Nothing)],
+        );
+    }
+
+    #[test]
+    fn a_hidden_address_stays_hidden() {
+        let relayed = "candidate:7 1 udp 41885695 192.0.2.1 40000 typ relay raddr 0.0.0.0 rport 0 generation 0";
+        for (name, line, shown) in [
+            (
+                "host",
+                "candidate:1 1 udp 2122260223 192.168.1.5 5000 typ host generation 0",
+                None,
+            ),
+            (
+                "ipv6 host",
+                "candidate:1 1 udp 2122260223 2001:db8::5 5000 typ host",
+                None,
+            ),
+            (
+                "tcp host",
+                "candidate:1 1 tcp 1518280447 192.168.1.5 9 typ host tcptype active",
+                None,
+            ),
+            (
+                "reflexive",
+                "candidate:2 1 udp 1686052607 203.0.113.9 5000 typ srflx raddr 192.168.1.5 rport 5000",
+                None,
+            ),
+            (
+                "peer reflexive",
+                "candidate:2 1 udp 1 203.0.113.9 5000 typ prflx raddr 192.168.1.5 rport 5000",
+                None,
+            ),
+            ("relayed", relayed, Some(relayed)),
+            (
+                "relayed, saying what the relay saw",
+                "candidate:7 1 udp 41885695 192.0.2.1 40000 typ relay raddr 203.0.113.9 rport 5000 generation 0",
+                Some(relayed),
+            ),
+            ("nonsense", "typ", None),
+        ] {
+            assert_eq!(hidden(line).as_deref(), shown, "{name}");
+        }
+        let sdp = format!(
+            "v=0\r\nm=audio 9\r\na=candidate:1 1 udp 1 192.168.1.5 5 typ host\r\na={relayed}\r\na=end\r\n"
+        );
+        assert_eq!(
+            hidden_description(&sdp),
+            format!("v=0\r\nm=audio 9\r\na={relayed}\r\na=end\r\n")
+        );
     }
 }

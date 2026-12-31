@@ -26,6 +26,9 @@ pub mod context {
     pub const DEVICE_CERT: &[u8] = b"oniontato-device-cert-v2";
     /// HPKE info for the linking bundle.
     pub const LINK: &[u8] = b"oniontato-link-v2";
+    /// Device key signs: call_id(16) conversation_id(16) epoch(8, big endian) from_device(32) to_device(32), then the
+    /// encoded `CallSignalContent`: the one part of any length, and the last.
+    pub const CALL_SIGNAL: &[u8] = b"oniontato-call-signal-v2";
     /// MLS exporter label for call signalling keys.
     pub const CALL_EXPORT: &str = "oniontato call v2";
 }

@@ -18,6 +18,7 @@ use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep_until};
 
 use crate::app::{App, Outbound, QUEUE, asked_to_stop};
+use crate::directory::{self, Holder};
 use crate::reach::Door;
 use crate::session::{self, Entry, Greeting, Session, SignedIn};
 use crate::tls::CertHash;
@@ -288,7 +289,9 @@ async fn handle(
                     *conn = Conn::Waiting(greeting.clone(), device, id, rx);
                     // An admin may have been faster than this socket.
                     settled(app, device).await?;
-                    return Ok(server_frame::Body::JoinPending(protocol::JoinPending {}));
+                    let directory = directory::share(app, &Holder::Device(device));
+                    let waits = protocol::JoinPending { directory };
+                    return Ok(server_frame::Body::JoinPending(waits));
                 }
             };
             let Session {
@@ -359,6 +362,7 @@ async fn handle(
                 B::ListDevices(r) => devices::list_devices(app, &s, r).await,
                 B::RevokeDevice(r) => devices::revoke_device(app, &s, r).await,
                 B::SignOut(r) => devices::sign_out(app, &s, r).await,
+                B::GetKitDirectory(_) => directory::kit(app, &s).await,
                 B::LinkOffer(r) => linking::link_offer(app, &s, r).await,
                 B::UploadKeyPackages(r) => key_packages::upload_key_packages(app, &s, r).await,
                 B::ClaimKeyPackages(r) => key_packages::claim_key_packages(app, &s, r).await,

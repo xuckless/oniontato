@@ -887,7 +887,8 @@ impl Link {
         self.facts.token.clone_from(&session.token);
         self.facts.recovery = None;
         self.facts.learn(&session.addresses);
-        self.facts.keep_directory(session.directory.as_ref());
+        self.facts
+            .keep_directory(session.directory.as_ref(), session.link_directory.as_ref());
         // Before this socket carries anything, or counts as online: a group made meanwhile would be marked with the
         // floor from before a restore, and never be spoken in, though the server took it.
         self.db.write(
@@ -968,7 +969,10 @@ impl Link {
                         // Where to come back to, should this socket drop.
                         if let server_frame::Body::Addresses(moved) = &body {
                             self.facts.learn(&moved.addresses);
-                            self.facts.keep_directory(moved.directory.as_ref());
+                            self.facts.keep_directory(
+                                moved.directory.as_ref(),
+                                moved.link_directory.as_ref(),
+                            );
                         }
                         let _ = self.jobs.send(Job::Push(Box::new(body)));
                     }

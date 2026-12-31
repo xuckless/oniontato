@@ -104,14 +104,25 @@ pub(super) async fn signed_in(ctx: &Ctx, role: Role) -> Result<(), Error> {
     Ok(())
 }
 
-fn link(facts: &Facts, addresses: Vec<String>, code: String) -> String {
+fn link(
+    facts: &Facts,
+    addresses: Vec<String>,
+    code: String,
+    directory: Option<protocol::Directory>,
+) -> String {
     join::invite_link(&protocol::InviteLink {
         addresses,
         org: facts.org.clone(),
         code,
         server_key: facts.server_key.clone().into(),
-        directory: facts.directory(),
+        directory,
     })
+}
+
+/// The link without an invite: to ask to be let in by, or to link a device with.
+fn open_link(facts: &Facts) -> String {
+    let addresses = facts.addresses.clone();
+    link(facts, addresses, String::new(), facts.link_directory())
 }
 
 pub(crate) async fn devices(ctx: &Ctx) -> Result<(), Error> {
@@ -156,7 +167,7 @@ pub(super) async fn handle(ctx: Arc<Ctx>, action: OrgAction) -> Result<(), Error
     match action {
         OrgAction::Open(OrgPage::Devices) => {
             let facts = Facts::load(&ctx.db)?;
-            let own = link(&facts, facts.addresses.clone(), String::new());
+            let own = open_link(&facts);
             tell(&ctx, FeatureEvent::Org(Event::OwnLink(own)));
             devices(&ctx).await?;
         }
@@ -193,7 +204,13 @@ pub(super) async fn handle(ctx: Arc<Ctx>, action: OrgAction) -> Result<(), Error
                 true => facts.addresses.clone(),
                 false => invite.addresses,
             };
-            let link = link(&facts, addresses, invite.code);
+            // The invite's own keys, never this device's: whoever gets the link would keep them. A server that
+            // gives no link keys gives none for invites either, and has the one directory for all.
+            let directory = invite.directory.or_else(|| {
+                let old = facts.link_directory.is_empty();
+                facts.directory().filter(|_| old)
+            });
+            let link = link(&facts, addresses, invite.code, directory);
             if !invite.warning.is_empty() {
                 ctx.emit.problem(invite.warning);
             }
@@ -224,7 +241,7 @@ pub(super) async fn handle(ctx: Arc<Ctx>, action: OrgAction) -> Result<(), Error
         }
         OrgAction::ShareLink => {
             let facts = Facts::load(&ctx.db)?;
-            let link = link(&facts, facts.addresses.clone(), String::new());
+            let link = open_link(&facts);
             tell(&ctx, FeatureEvent::Org(Event::InviteLink(link)));
         }
         OrgAction::AnswerJoinRequest { request, accept } => {

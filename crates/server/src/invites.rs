@@ -8,6 +8,8 @@ use oniontato_protocol::{self as protocol, ErrorCode, Role, server_frame};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::app::{App, hex, random, unhex};
+use crate::conversations::id16;
+use crate::directory::{Holder, share};
 use crate::members::{given_role, role_from};
 use crate::session::{Session, hash_secret, new_secret};
 use crate::{Error, Reply, audit, members, policy, reach};
@@ -215,6 +217,9 @@ pub async fn create_invite(app: &Arc<App>, s: &Session, req: protocol::CreateInv
             Ok(invite)
         })
         .await?;
+    invite.directory = id16(&invite.invite_id)
+        .ok()
+        .and_then(|id| share(app, &Holder::Invite(id)));
     invite.addresses = reach::addresses(app);
     invite.warning = reach::invite_warning(&invite.addresses)
         .unwrap_or_default()
@@ -272,12 +277,12 @@ pub async fn revoke_invite(app: &Arc<App>, s: &Session, req: protocol::RevokeInv
     Ok(server_frame::Body::Ack(protocol::Ack {}))
 }
 
-/// An invite made from the dashboard, with its code. The dashboard may give any role, owner included.
+/// An invite made from the dashboard, with its code and id. The dashboard may give any role, owner included.
 pub async fn admin_create(
     app: &App,
     org: [u8; 16],
     new: NewInvite,
-) -> Result<(InviteRow, String), Error> {
+) -> Result<(InviteRow, protocol::Invite), Error> {
     let role = new.role.map(given_role).transpose()?;
     let terms = terms(
         &*policy::of(app, org).await?,
@@ -290,7 +295,7 @@ pub async fn admin_create(
         .write(move |c| {
             let (invite, row) = insert(c, org, None, "", terms, now)?;
             audit::record(c, org, "", "created an invite", now)?;
-            Ok((row, invite.code))
+            Ok((row, invite))
         })
         .await
 }

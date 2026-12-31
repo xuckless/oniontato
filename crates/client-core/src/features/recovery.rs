@@ -7,12 +7,12 @@ use std::path::Path;
 use std::sync::Arc;
 
 use oniontato_crypto::{KIT_MOST, KitAccount, KitError, code_group_is, open_kit, seal_kit};
-use oniontato_protocol::server_frame;
+use oniontato_protocol::{self as protocol, client_frame, prost::Message as _, server_frame};
 use zeroize::Zeroizing;
 
 use crate::{
     AccountId, conversations,
-    ctx::{Ctx, Error, random},
+    ctx::{Ctx, Error, random, reply},
     db::{Db, Table},
     event::Change,
     join::{Begun, Facts, Joined, Recovering},
@@ -35,7 +35,7 @@ pub(crate) enum Held {
 }
 
 /// A kit for every account that can be in one: those kept on this device that their server knows.
-pub(crate) fn make<'a>(accounts: impl Iterator<Item = &'a Arc<Ctx>>) -> Result<Held, Error> {
+pub(crate) async fn make<'a>(accounts: impl Iterator<Item = &'a Arc<Ctx>>) -> Result<Held, Error> {
     let (mut entries, mut ids) = (Vec::new(), Vec::new());
     for ctx in accounts {
         let facts = Facts::load(&ctx.db)?;
@@ -44,13 +44,20 @@ pub(crate) fn make<'a>(accounts: impl Iterator<Item = &'a Arc<Ctx>>) -> Result<H
         }
         let mut verified = conversations::known_keys(&ctx.db)?;
         verified.retain(|known| known.verified);
+        // The member's own keys for a kit. A server that can't be asked, or gives none: what this device has.
+        let ask = client_frame::Body::GetKitDirectory(protocol::GetKitDirectory {});
+        let told = ctx.conn.request(ask).await;
+        let directory = match told.and_then(|body| reply!(body, KitDirectory)) {
+            Ok(told) if !told.key.is_empty() => told.encode_to_vec(),
+            _ => facts.directory,
+        };
         entries.push(ctx.core().kit_account(
             facts.server_key,
             facts.org,
             facts.org_name,
             facts.addresses,
             verified,
-            facts.directory,
+            directory,
         )?);
         ids.push(ctx.account);
     }

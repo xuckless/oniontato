@@ -52,6 +52,9 @@ pub(crate) struct Facts {
     /// The wire `Directory`: where to look when every address has failed. Secret, never logged.
     #[serde(default)]
     pub directory: Vec<u8>,
+    /// The same, for links without an invite. None from a server that gives no device keys of its own.
+    #[serde(default)]
+    pub link_directory: Vec<u8>,
     /// The address the last session was at, and the port it offered QUIC on.
     #[serde(default)]
     pub quic: Option<(String, u16)>,
@@ -61,6 +64,11 @@ pub(crate) struct Facts {
 pub(crate) struct Recovering {
     pub replace_devices: bool,
     pub device_name: String,
+}
+
+fn read_directory(kept: &[u8]) -> Option<protocol::Directory> {
+    let wire = protocol::Directory::decode(kept).ok()?;
+    (!wire.key.is_empty()).then_some(wire)
 }
 
 impl Facts {
@@ -88,15 +96,29 @@ impl Facts {
     }
 
     pub(crate) fn directory(&self) -> Option<protocol::Directory> {
-        let wire = protocol::Directory::decode(self.directory.as_slice()).ok()?;
-        (!wire.key.is_empty()).then_some(wire)
+        read_directory(&self.directory)
     }
 
-    /// The server's place in the directory, as it last said it. It says none while it lets nobody in, which takes
-    /// nothing back.
-    pub(crate) fn keep_directory(&mut self, told: Option<&protocol::Directory>) {
-        if let Some(told) = told {
-            self.directory = told.encode_to_vec();
+    /// What a link without an invite says. A server from before there were link keys has one directory for all.
+    pub(crate) fn link_directory(&self) -> Option<protocol::Directory> {
+        read_directory(&self.link_directory).or_else(|| self.directory())
+    }
+
+    /// The server's places in the directory, this device's and the links', as it last said them. It says none while
+    /// it lets nobody in, which takes nothing back.
+    pub(crate) fn keep_directory(
+        &mut self,
+        own: Option<&protocol::Directory>,
+        links: Option<&protocol::Directory>,
+    ) {
+        let kept = [
+            (&mut self.directory, own),
+            (&mut self.link_directory, links),
+        ];
+        for (kept, told) in kept {
+            if let Some(told) = told {
+                *kept = told.encode_to_vec();
+            }
         }
     }
 
@@ -204,7 +226,7 @@ pub(crate) fn newer(
     facts.also(&link.addresses);
     // As with addresses, a link can't replace what the server itself said.
     if facts.directory().is_none() {
-        facts.keep_directory(link.directory.as_ref());
+        facts.keep_directory(link.directory.as_ref(), None);
     }
     facts.save(db)?;
     Ok(Some((facts.org_name, facts.addresses)))
@@ -390,7 +412,7 @@ pub(crate) async fn register(dir: &Path, key: &[u8; 32], who: Newcomer) -> Resul
         device_id,
         ..Facts::default()
     };
-    facts.keep_directory(to.directory.as_ref());
+    facts.keep_directory(to.directory.as_ref(), None);
     // The one that answered goes first: it may be one the directory gave.
     facts.learn(std::slice::from_ref(&greeted.address));
     facts.set_org(greeted.challenge.org.as_ref());
@@ -400,12 +422,15 @@ pub(crate) async fn register(dir: &Path, key: &[u8; 32], who: Newcomer) -> Resul
         .await?
     {
         // The account is kept: its socket waits for the admin, and signs in when let in.
-        server_frame::Body::JoinPending(_) => begun.db.persist(&mut begun.core)?,
+        server_frame::Body::JoinPending(waits) => {
+            facts.keep_directory(waits.directory.as_ref(), None);
+            begun.db.persist(&mut begun.core)?;
+        }
         body => {
             let session = reply!(body, Session)?;
             let me = session.me.ok_or(Error::Protocol)?;
             introduce(&begun.db, &mut begun.core, &mut facts, &me)?;
-            facts.keep_directory(session.directory.as_ref());
+            facts.keep_directory(session.directory.as_ref(), session.link_directory.as_ref());
             facts.token = session.token;
             facts.policy = protocol::Policy {
                 settings: session.policy,
@@ -484,7 +509,7 @@ pub(crate) fn load(ctx: &Ctx, facts: &Facts) -> Result<Account, Error> {
 pub(crate) fn moved(ctx: &Ctx, told: &protocol::Addresses) -> Result<(), Error> {
     let mut facts = Facts::load(&ctx.db)?;
     facts.learn(&told.addresses);
-    facts.keep_directory(told.directory.as_ref());
+    facts.keep_directory(told.directory.as_ref(), told.link_directory.as_ref());
     facts.save(&ctx.db)
 }
 
@@ -567,7 +592,7 @@ pub(crate) async fn connected(
     facts.keeps = session.keeps.unwrap_or_default().encode_to_vec();
     facts.learn(&session.addresses);
     features::calls_reached(ctx, &session.no_call_help);
-    facts.keep_directory(session.directory.as_ref());
+    facts.keep_directory(session.directory.as_ref(), session.link_directory.as_ref());
     let me = session.me.ok_or(Error::Protocol)?;
     // Let in while it waited: this is its first session.
     if facts.user_id == [0; 16] {

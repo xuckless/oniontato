@@ -476,7 +476,7 @@ fn unpack(from: impl Read, into: &Path) -> Result<(), Error> {
 }
 
 /// What a server that goes back in time has to do for clients that did not.
-fn roll_back(database: &Path) -> Result<(), Error> {
+pub(crate) fn roll_back(database: &Path) -> Result<(), Error> {
     let mut db = rusqlite::Connection::open(database)?;
     db.execute_batch("PRAGMA foreign_keys = OFF")?;
     oniontato_schema::migrate(&mut db, &db::STEPS)?;

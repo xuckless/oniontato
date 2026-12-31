@@ -27,7 +27,7 @@ use serde::Serialize;
 use crate::{
     api::{Answer, Api},
     dashboard::{Dashboard, Data, Job, Load, PAGES, Page},
-    server::{Host, Link, LinkEvent},
+    server::{Host, Link, LinkEvent, Then},
 };
 
 /// Width of the sidebar.
@@ -377,7 +377,7 @@ impl Dashboard {
             "Disconnect"
         };
         body.push(button("stop", leave, cx, |this, cx| {
-            this.send(LinkEvent::Stop, cx)
+            this.send(LinkEvent::Stop(Then::Nothing), cx)
         }));
         body
     }
@@ -759,9 +759,7 @@ impl Dashboard {
             }
         ) {
             body.push(button("restart", "Restart the server", cx, |this, cx| {
-                // The old process must have let go of its port first.
-                this.send(LinkEvent::Stop, cx);
-                this.run_here(cx);
+                this.send(LinkEvent::Stop(Then::StartAgain), cx);
             }));
         }
         body
@@ -911,9 +909,17 @@ impl Render for Dashboard {
                 let mut body = vec![Spinner::new("connecting").into_any_element()];
                 body.extend(problem.clone().map(muted));
                 body.push(button("cancel", "Cancel", cx, |this, cx| {
-                    this.send(LinkEvent::Stop, cx)
+                    this.send(LinkEvent::Stop(Then::Nothing), cx)
                 }));
                 ("Connecting", body)
+            }
+            Link::Stopping { then, .. } => {
+                let words = match then {
+                    Then::Nothing => "The server is stopping…",
+                    Then::StartAgain => "The server is restarting…",
+                };
+                let spinner = Spinner::new("stopping").into_any_element();
+                ("Stopping", vec![spinner, muted(words)])
             }
             Link::Up { .. } => (PAGES[self.page as usize].title, self.body(window, cx)),
         };

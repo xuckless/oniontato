@@ -14,7 +14,7 @@ use parallax_desktop_app_lifecycle::set_start_at_login;
 use crate::{
     APP_ID, NAME,
     api::{Answer, Api},
-    server::{self, Here, Host, Link, LinkEvent},
+    server::{self, Here, Host, Link, LinkEvent, Then},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -155,8 +155,8 @@ pub fn installed() -> Answer<Here> {
 
 impl Dashboard {
     pub fn new(here: Answer<Here>, cx: &mut Context<Self>) -> Self {
-        cx.on_app_quit(|this: &mut Self, cx| {
-            this.send(LinkEvent::Stop, cx);
+        cx.on_app_quit(|this: &mut Self, _| {
+            this.quit();
             async {}
         })
         .detach();
@@ -231,11 +231,54 @@ impl Dashboard {
 
     pub fn send(&mut self, event: LinkEvent, cx: &mut Context<Self>) {
         let was_up = matches!(self.link, Link::Up { .. });
+        let was_stopping = matches!(self.link, Link::Stopping { .. });
+        let start_again = matches!(
+            (&self.link, &event),
+            (
+                Link::Stopping {
+                    then: Then::StartAgain,
+                    ..
+                },
+                LinkEvent::Gone
+            )
+        );
         self.link = std::mem::take(&mut self.link).on(event);
         if !was_up && matches!(self.link, Link::Up { .. }) {
             self.reload(cx);
         }
+        if !was_stopping && matches!(self.link, Link::Stopping { .. }) {
+            self.watch_stop(cx);
+        }
+        // Only now is its port free for the next one.
+        if start_again {
+            self.run_here(cx);
+        }
         cx.notify();
+    }
+
+    /// Looks for the end of a stopping child, in place of the heartbeat: the window goes on working meanwhile.
+    fn watch_stop(&mut self, cx: &mut Context<Self>) {
+        self.heartbeat = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(50))
+                    .await;
+                let waiting = this.update(cx, |this, cx| {
+                    if this.link.stopped() {
+                        this.send(LinkEvent::Gone, cx);
+                    }
+                    matches!(this.link, Link::Stopping { .. })
+                });
+                if !waiting.unwrap_or(false) {
+                    break;
+                }
+            }
+        });
+    }
+
+    /// The app is ending: here the server is waited for, as nothing would be left to do it later.
+    pub fn quit(&mut self) {
+        self.link = Link::default();
     }
 
     pub fn orgs(&self) -> &[OrgSummary] {

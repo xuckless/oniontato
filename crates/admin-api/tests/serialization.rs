@@ -42,6 +42,7 @@ fn invite() -> CreatedInvite {
     CreatedInvite {
         invite,
         link: "oniontato://join/x".into(),
+        warning: None,
     }
 }
 

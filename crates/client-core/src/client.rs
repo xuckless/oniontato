@@ -169,7 +169,7 @@ async fn run(
         emit,
         publish,
         media,
-        http: reqwest::Client::new(),
+        http: crate::trust::http(),
         accounts: BTreeMap::new(),
         order: Vec::new(),
         attempt: None,

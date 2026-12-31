@@ -7,26 +7,34 @@ use std::{
 };
 
 use oniontato_admin_api::{
-    ApiError, AuditLog, AuditRow, BackupRow, Backups, ChannelRow, Channels, CreatedInvite,
-    InviteRow, Invites, MemberRow, Members, NewInvite, OrgSummary, Orgs, PolicyValues,
-    ServerConfig, Status,
+    ApiError, AuditLog, AuditRow, BackupRow, Backups, ChannelRow, Channels, Check, CreatedInvite,
+    Health, InviteRow, Invites, Live, LogLines, MemberRow, Members, NewInvite, OrgSummary, Orgs,
+    PolicyValues, ServerConfig, Status,
 };
 use oniontato_policy::Policy;
 use oniontato_ui_kit::policy_form::PolicyForm;
-use parallax::{gpui::Task, prelude::*};
+use parallax::{
+    gpui::{AsyncApp, Task},
+    prelude::*,
+};
 use parallax_app_storage::app_folders;
 
 use crate::{
     APP_ID,
     api::{Answer, Api, plain},
     computer::Computer,
+    leave::{Choice, Leave},
     letin::{Invites as LetIn, Setup, Step},
+    live::{MINUTES, SECONDS},
     server::{self, Ended, Here, Host, Link, LinkEvent, Then},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Page {
     Overview,
+    Live,
+    Health,
+    Logs,
     Orgs,
     Members,
     Invites,
@@ -42,7 +50,11 @@ pub enum Page {
 #[allow(clippy::large_enum_variant)]
 pub enum Data {
     /// The page draws from the link alone.
-    Live,
+    Link,
+    /// What the server counts, asked for again and again.
+    Numbers(Box<Live>),
+    Checks(Vec<Check>),
+    Logs(LogLines),
     Members(Vec<MemberRow>),
     Invites(Vec<InviteRow>),
     Channels(Vec<ChannelRow>),
@@ -52,6 +64,37 @@ pub enum Data {
     Backups(Vec<BackupRow>, ServerConfig),
     /// Edited in place until saved.
     Config(ServerConfig),
+}
+
+impl Data {
+    /// The number to go on from, when a page asks for what is new since it last asked.
+    fn since(&self) -> Option<u64> {
+        match self {
+            Self::Numbers(live) => live.seconds.last().map(|sample| sample.n),
+            Self::Logs(logs) => logs.lines.last().map(|line| line.n),
+            _ => None,
+        }
+    }
+
+    /// Takes in what was asked for again: samples and lines are added to, the rest is replaced.
+    fn take(&mut self, mut newer: Self) {
+        if let (Self::Numbers(had), Self::Numbers(new)) = (&mut *self, &mut newer) {
+            for (had, new, most) in [
+                (&mut had.seconds, &mut new.seconds, SECONDS),
+                (&mut had.minutes, &mut new.minutes, MINUTES),
+            ] {
+                had.append(new);
+                had.drain(..had.len().saturating_sub(most));
+                std::mem::swap(had, new);
+            }
+        }
+        if let (Self::Logs(had), Self::Logs(new)) = (&mut *self, &mut newer) {
+            had.lines.append(&mut new.lines);
+            had.lines.drain(..had.lines.len().saturating_sub(LINES));
+            std::mem::swap(&mut had.lines, &mut new.lines);
+        }
+        *self = newer;
+    }
 }
 
 // One value for the whole window: its size doesn't matter.
@@ -67,23 +110,65 @@ pub struct PageRow {
     pub title: &'static str,
     /// It shows one org's things.
     pub of_org: bool,
-    /// Arguments: the org's slug and, for the audit log, the entry to go back from.
+    /// Arguments: the org's slug and a number: for the audit log the entry to go back from, for a page that asks
+    /// again the one to go on from.
     load: fn(&Api, &str, Option<u64>) -> Answer<Data>,
+    /// How often it is asked again while it is shown.
+    every: Option<Duration>,
+}
+
+const EVERY_SECOND: Option<Duration> = Some(Duration::from_secs(1));
+
+/// As many lines as the server keeps.
+const LINES: usize = 2000;
+
+fn numbers(api: &Api, _: &str, since: Option<u64>) -> Answer<Data> {
+    api.get(&format!("live?since={}", since.unwrap_or(0)))
+        .map(|live: Live| Data::Numbers(Box::new(live)))
 }
 
 /// Every page, in the order of the sidebar, which is the order of [`Page`].
-pub static PAGES: [PageRow; 9] = [
+pub static PAGES: [PageRow; 12] = [
     PageRow {
         page: Page::Overview,
         title: "Overview",
         of_org: false,
-        load: |_, _, _| Ok(Data::Live),
+        load: numbers,
+        every: EVERY_SECOND,
+    },
+    PageRow {
+        page: Page::Live,
+        title: "Live",
+        of_org: false,
+        load: numbers,
+        every: EVERY_SECOND,
+    },
+    PageRow {
+        page: Page::Health,
+        title: "Health",
+        of_org: false,
+        load: |api, _, _| {
+            api.get("health")
+                .map(|health: Health| Data::Checks(health.checks))
+        },
+        every: Some(Duration::from_secs(5)),
+    },
+    PageRow {
+        page: Page::Logs,
+        title: "Logs",
+        of_org: false,
+        load: |api, _, since| {
+            api.get(&format!("logs?since={}", since.unwrap_or(0)))
+                .map(Data::Logs)
+        },
+        every: EVERY_SECOND,
     },
     PageRow {
         page: Page::Orgs,
         title: "Orgs",
         of_org: false,
-        load: |_, _, _| Ok(Data::Live),
+        load: |_, _, _| Ok(Data::Link),
+        every: None,
     },
     PageRow {
         page: Page::Members,
@@ -93,6 +178,7 @@ pub static PAGES: [PageRow; 9] = [
             api.get(&format!("orgs/{org}/members"))
                 .map(|list: Members| Data::Members(list.members))
         },
+        every: None,
     },
     PageRow {
         page: Page::Invites,
@@ -102,6 +188,7 @@ pub static PAGES: [PageRow; 9] = [
             api.get(&format!("orgs/{org}/invites"))
                 .map(|list: Invites| Data::Invites(list.invites))
         },
+        every: None,
     },
     PageRow {
         page: Page::Channels,
@@ -111,12 +198,14 @@ pub static PAGES: [PageRow; 9] = [
             api.get(&format!("orgs/{org}/channels"))
                 .map(|list: Channels| Data::Channels(list.channels))
         },
+        every: None,
     },
     PageRow {
         page: Page::Settings,
         title: "Org settings",
         of_org: true,
         load: |api, org, _| api.get(&format!("orgs/{org}/policy")).map(Data::Policy),
+        every: None,
     },
     PageRow {
         page: Page::Audit,
@@ -127,6 +216,7 @@ pub static PAGES: [PageRow; 9] = [
             api.get(&format!("orgs/{org}/audit{query}"))
                 .map(|log: AuditLog| Data::Audit(log.entries))
         },
+        every: None,
     },
     PageRow {
         page: Page::Backups,
@@ -136,12 +226,14 @@ pub static PAGES: [PageRow; 9] = [
             let list: Backups = api.get("backups")?;
             Ok(Data::Backups(list.backups, api.get("config")?))
         },
+        every: None,
     },
     PageRow {
         page: Page::Server,
         title: "Server settings",
         of_org: false,
         load: |api, _, _| api.get("config").map(Data::Config),
+        every: None,
     },
 ];
 
@@ -184,6 +276,8 @@ pub struct Dashboard {
     pub form: Option<Entity<PolicyForm>>,
     /// Org settings changed and not yet saved.
     pub changes: Policy,
+    /// A stop or restart that is asked about, or waits.
+    pub leaving: Leave,
     /// "Let people in", while it is under way.
     pub letin: Setup,
     /// The pause before a crashed server is started again the first time.
@@ -227,6 +321,7 @@ impl Dashboard {
             notice: None,
             form: None,
             changes: Policy::default(),
+            leaving: Leave::default(),
             letin: Setup::default(),
             first_pause: Duration::from_secs(1),
             heartbeat: Task::ready(()),
@@ -326,7 +421,11 @@ impl Dashboard {
             self.run_here(cx);
         }
         self.follow_link(cx);
-        cx.notify();
+        // What was asked about or waited for may be due, or past.
+        match self.link {
+            Link::Up { .. } => self.leave(Choice::Seen, cx),
+            _ => self.leave(Choice::Gone, cx),
+        }
     }
 
     /// Tells "Let people in" what became of the server.
@@ -476,34 +575,63 @@ impl Dashboard {
             self.load = Load::Failed("Create an org first, on the Orgs page.".to_owned());
             return;
         }
-        let (api, load, before) = (seen.api.clone(), row.load, self.before);
-        let job = cx
-            .background_executor()
-            .spawn(async move { load(&api, &slug.unwrap_or_default(), before) });
+        let (api, load, every) = (seen.api.clone(), row.load, row.every);
+        let (slug, before) = (slug.unwrap_or_default(), self.before);
+        let ask = move |since, cx: &mut AsyncApp| {
+            let (api, slug) = (api.clone(), slug.clone());
+            cx.background_executor()
+                .spawn(async move { load(&api, &slug, since) })
+        };
         self.loader = cx.spawn(async move |this, cx| {
-            let data = job.await;
+            let data = ask(before, cx).await;
             // Fails only when the dashboard is gone.
-            let _ = this.update(cx, |this, cx| {
-                if let Ok(Data::Policy(values)) = &data {
-                    let values: &PolicyValues = values;
-                    let mut shown = Policy::from_wire(&values.settings);
-                    // What was changed and not yet saved stays on the form.
-                    shown.values.extend(this.changes.values.clone());
-                    let dashboard = cx.weak_entity();
-                    this.form = Some(cx.new(|_| {
-                        PolicyForm::new(shown, move |key, value, _, cx| {
-                            // Fails only when the dashboard is gone.
-                            let _ = dashboard.update(cx, |this, cx| {
-                                this.changes.values.insert(key.to_owned(), value);
-                                cx.notify();
-                            });
-                        })
-                    }));
+            let _ = this.update(cx, |this, cx| this.loaded(data, cx));
+            let Some(every) = every else { return };
+            loop {
+                cx.background_executor().timer(every).await;
+                // Not while nobody can see it, and not from a server that is gone: the link loads the page again.
+                let Ok(Some(since)) = this.update(cx, |this, cx| {
+                    let seen = !cx.windows().is_empty() && this.picked("pause") == 0;
+                    matches!(this.link, Link::Up { .. }).then(|| match &this.load {
+                        Load::Ready(data) if seen => Some(data.since()),
+                        _ => None,
+                    })
+                }) else {
+                    break;
+                };
+                let Some(since) = since else { continue };
+                // One answer missed leaves what is shown.
+                if let Ok(newer) = ask(since, cx).await {
+                    let _ = this.update(cx, |this, cx| {
+                        if let Load::Ready(data) = &mut this.load {
+                            data.take(newer);
+                            cx.notify();
+                        }
+                    });
                 }
-                this.load = data.map_or_else(Load::Failed, Load::Ready);
-                cx.notify();
-            });
+            }
         });
+    }
+
+    fn loaded(&mut self, data: Answer<Data>, cx: &mut Context<Self>) {
+        if let Ok(Data::Policy(values)) = &data {
+            let values: &PolicyValues = values;
+            let mut shown = Policy::from_wire(&values.settings);
+            // What was changed and not yet saved stays on the form.
+            shown.values.extend(self.changes.values.clone());
+            let dashboard = cx.weak_entity();
+            self.form = Some(cx.new(|_| {
+                PolicyForm::new(shown, move |key, value, _, cx| {
+                    // Fails only when the dashboard is gone.
+                    let _ = dashboard.update(cx, |this, cx| {
+                        this.changes.values.insert(key.to_owned(), value);
+                        cx.notify();
+                    });
+                })
+            }));
+        }
+        self.load = data.map_or_else(Load::Failed, Load::Ready);
+        cx.notify();
     }
 
     /// Asks the server for a change, then loads the page again.

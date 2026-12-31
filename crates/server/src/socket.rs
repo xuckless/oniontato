@@ -2,6 +2,7 @@
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use axum::Router;
@@ -141,7 +142,13 @@ async fn serve(
                 let Some(body) = frame.body else { break };
                 // Typing is never answered.
                 let silent = matches!(body, client_frame::Body::Typing(_));
+                // Pings and typing take no time and would hide what does.
+                let timed = !silent && !matches!(body, client_frame::Body::Ping(_));
+                let asked = Instant::now();
                 let reply = handle(&app, &mut conn, body, address, web).await;
+                if timed {
+                    app.stats.answers.add(asked.elapsed());
+                }
                 deadline = Instant::now() + conn.patience();
                 if silent {
                     continue;
@@ -254,11 +261,14 @@ async fn handle(
         (Conn::Greeted(greeting), body @ (B::Authenticate(_) | B::Resume(_) | B::Register(_))) => {
             let joined = matches!(body, B::Register(_));
             let entry = match body {
-                B::Authenticate(req) => session::authenticate(app, greeting, req, address).await?,
-                B::Resume(req) => session::resume(app, greeting, req, address).await?,
-                B::Register(req) => session::register(app, greeting, req, address).await?,
+                B::Authenticate(req) => session::authenticate(app, greeting, req, address).await,
+                B::Resume(req) => session::resume(app, greeting, req, address).await,
+                B::Register(req) => session::register(app, greeting, req, address).await,
                 _ => return Err(Error::internal("not a sign-in")),
             };
+            let entry = entry.inspect_err(|_| {
+                app.stats.sign_ins_refused.fetch_add(1, Ordering::Relaxed);
+            })?;
             let (signed, reply) = match entry {
                 Entry::SignedIn(signed, reply) => (signed, reply),
                 Entry::Waits(device) => {
@@ -343,7 +353,9 @@ async fn handle(
                     conversations::get_conversation_devices(app, &s, r).await
                 }
                 B::SendCommit(r) => delivery::send_commit(app, &s, r).await,
-                B::SendMessage(r) => delivery::send_message(app, &s, r).await,
+                B::SendMessage(r) => delivery::send_message(app, &s, r).await.inspect(|_| {
+                    app.stats.messages.fetch_add(1, Ordering::Relaxed);
+                }),
                 B::RemoveMessage(r) => delivery::remove_message(app, &s, r).await,
                 B::Typing(r) => delivery::typing(app, &s, r).await,
                 B::GetHistory(r) => history::get_history(app, &s, r).await,

@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv6Addr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::Error;
@@ -94,6 +95,8 @@ struct State {
 pub struct Limits {
     pub rates: Rates,
     state: Arc<Mutex<State>>,
+    /// Requests and connections turned away since the start.
+    pub(crate) refused: AtomicU64,
 }
 
 impl Limits {
@@ -101,6 +104,7 @@ impl Limits {
         Self {
             rates,
             state: Arc::default(),
+            refused: AtomicU64::new(0),
         }
     }
 
@@ -143,10 +147,17 @@ impl Limits {
             };
         }
         if window.used >= rate.limit {
+            self.refused.fetch_add(1, Ordering::Relaxed);
             return Err(Error::rate_limited(window.ends - now));
         }
         window.used += cost;
         Ok(())
+    }
+
+    /// The sockets apps hold open.
+    pub(crate) fn open_connections(&self) -> u32 {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.connections.values().sum()
     }
 
     /// A slot for one socket from `address`, freed when dropped.
@@ -155,6 +166,7 @@ impl Limits {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let open = state.connections.entry(address).or_insert(0);
         if *open >= self.rates.connections_per_address {
+            self.refused.fetch_add(1, Ordering::Relaxed);
             return Err(Error::rate_limited(60_000));
         }
         *open += 1;

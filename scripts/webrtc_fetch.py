@@ -35,8 +35,8 @@ def fetch(name, pins, into, archive=None):
             raise SystemExit(f"{name} has no https address to fetch it from. Give the zip's path instead.")
         archive = into / f"webrtc-{name}.zip"
         urllib.request.urlretrieve(pin["url"], archive)
-    with open(archive, "rb") as file:
-        sha256 = hashlib.file_digest(file, "sha256").hexdigest()
+    # Not `hashlib.file_digest`: the Python of the release's Linux runner is too old for it.
+    sha256 = hashlib.sha256(Path(archive).read_bytes()).hexdigest()
     if sha256 != pin["sha256"]:
         raise SystemExit(f"{archive} is not the pinned library: its SHA-256 is {sha256}. It was not unpacked.")
     unpacked = into / sha256

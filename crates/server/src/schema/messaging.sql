@@ -27,8 +27,8 @@ CREATE TABLE commits (
     PRIMARY KEY (conversation_id, epoch)
 );
 
--- Devices that missed a commit for good. They are left out until a commit took them out of the group; then they are
--- added again.
+-- Devices that can't follow their group: they missed a commit for good, or left and came back before a commit took
+-- them out. They are not listed until the next commit has taken them out; then they are added again.
 CREATE TABLE lost_devices (
     conversation_id BLOB NOT NULL REFERENCES conversations (id) ON DELETE CASCADE,
     device_id       BLOB NOT NULL REFERENCES devices (id) ON DELETE CASCADE,

@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 
 use crate::app::App;
 use crate::conversations::{
-    Room, audience, check_direct, found_again, id16, joined, member_devices, member_for,
+    Room, audience, check_direct, found_again, id16, joined, listed, member_devices, member_for,
 };
 use crate::limits::per_minute;
 use crate::mailbox::{self, Post};
@@ -70,7 +70,15 @@ pub async fn send_commit(app: &Arc<App>, s: &Session, req: protocol::SendCommit)
         if req.commit.is_empty() && req.epoch != 0 {
             return Err(Error::bad_request("The commit is missing."));
         }
-        let mut devices = member_devices(c, conversation, s.user)?;
+        // One made for an older list would leave out who joined since, or keep who left.
+        let current = listed(c, conversation)?
+            .iter()
+            .fold(Sha256::new(), |hash, device| hash.chain_update(device))
+            .finalize();
+        if req.devices_sha256[..] != current[..] {
+            return Err(Error::conflict("The members have changed. Look again."));
+        }
+        let mut devices = audience(c, conversation)?;
         let welcomed = req
             .welcome_device_ids
             .iter()

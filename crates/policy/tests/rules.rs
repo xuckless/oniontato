@@ -6,7 +6,7 @@ use oniontato_protocol::{
 fn policy(values: &[(&str, Value)]) -> Policy {
     let mut policy = Policy::default();
     for (key, value) in values {
-        policy.set(key, value.clone()).unwrap();
+        assert_eq!(policy.set(key, value.clone()), Ok(()), "{key}");
     }
     policy
 }

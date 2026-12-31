@@ -73,7 +73,10 @@ message SendCommit {
   bytes commit = 3;               // empty when creating a group of one
   bytes welcome = 4;
   repeated bytes welcome_device_ids = 5;
+  bytes devices_sha256 = 6;       // of the listed device ids, sorted, end to end; CONFLICT if the list has changed
 }  // reply: CommitAccepted
+// This device can't follow its group any more. The others take it out and add it again. Reply: Ack
+message RejoinGroup { bytes conversation_id = 1; }
 message CommitAccepted { uint64 epoch = 1; }
 
 message SendMessage {

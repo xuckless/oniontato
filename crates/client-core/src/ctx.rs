@@ -82,6 +82,8 @@ pub(crate) fn random<const N: usize>() -> Result<[u8; N], Error> {
 pub(crate) enum Due {
     /// Compare a conversation's group with its members.
     Reconcile(Id),
+    /// The group is ahead of this device, and what would bring it there has not come: ask to be added again.
+    Rejoin(Id),
     /// Send what waits.
     Flush,
 }
@@ -116,6 +118,14 @@ impl Ctx {
         });
     }
 
+    /// Whether it was due; it no longer is.
+    pub(crate) fn cancel(&self, what: Due) -> bool {
+        let mut was = false;
+        self.due
+            .send_modify(|due| was = due.remove(&what).is_some());
+        was
+    }
+
     /// Waits for the next thing that is due, and takes it. Safe to drop while waiting.
     pub(crate) async fn next_due(&self) -> Due {
         let mut changes = self.due.subscribe();
@@ -130,9 +140,7 @@ impl Ctx {
                 None => drop(changes.changed().await),
                 Some((at, what)) => tokio::select! {
                     () = tokio::time::sleep_until(at) => {
-                        self.due.send_modify(|due| {
-                            due.remove(&what);
-                        });
+                        self.cancel(what);
                         return what;
                     }
                     _ = changes.changed() => {}

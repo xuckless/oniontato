@@ -622,9 +622,19 @@ async fn deliver(
         client_id: key.0.to_vec().into(),
         ..Default::default()
     };
-    if Chat::load(&ctx.db, conversation)?.server_readable() {
+    let chat = Chat::load(&ctx.db, conversation)?;
+    if chat.server_readable() {
         send.plaintext = bytes.to_vec().into();
     } else {
+        // The members changed: first the group follows, so that nobody who left can open this.
+        let reconcile = Due::Reconcile(conversation);
+        let due = ctx.due.borrow().contains_key(&reconcile);
+        if due {
+            ctx.later(reconcile, Duration::ZERO);
+        }
+        if due || chat.unreached {
+            return Ok(None);
+        }
         // Waits in the outbox until someone adds this device, and while a commit of ours has no answer.
         let settled = ctx.db.read(Table::Commits, &conversation.0)?.is_none();
         let Some(epoch) = ctx

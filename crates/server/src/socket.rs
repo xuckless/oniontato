@@ -247,6 +247,7 @@ async fn handle(
                 B::GetHistory(r) => history::get_history(app, &s, r).await,
                 B::SearchHistory(r) => history::search_history(app, &s, r).await,
                 B::AckEvents(r) => mailbox::ack_events(app, &s, r).await,
+                B::RejoinGroup(r) => conversations::rejoin_group(app, &s, r).await,
                 B::PinMessage(r) => conversations::pin_message(app, &s, r).await,
                 B::ReportMessage(r) => reports::report_message(app, &s, r).await,
                 B::ListReports(r) => reports::list_reports(app, &s, r).await,

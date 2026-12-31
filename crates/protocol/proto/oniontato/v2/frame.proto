@@ -57,6 +57,7 @@ message ClientFrame {
     ReportMessage report_message = 81;
     ListReports list_reports = 82;
     CloseReport close_report = 83;
+    RejoinGroup rejoin_group = 84;
   }
 }
 message ServerFrame {

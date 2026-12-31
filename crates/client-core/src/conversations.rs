@@ -6,6 +6,7 @@ use oniontato_crypto::MemberDevice;
 use oniontato_policy::{DAY_MS, keys};
 use oniontato_protocol::{self as protocol, client_frame, prost::Message as _};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::{
     Id,
@@ -22,8 +23,8 @@ use crate::{
 const MEMBERS_PAGE: u32 = 200;
 /// How much each member adds to the span in which devices take their turn at a commit.
 const TURN_MS: u32 = 20;
-/// Only a commit or a welcome should end the wait.
-const WAIT_FOR_COMMITS: Duration = Duration::from_secs(3600);
+/// How long a commit or a welcome that should be on its way may take.
+const PATIENCE: Duration = Duration::from_secs(30);
 /// By wire value, from `ROLE_GUEST` = 1.
 const ROLES: [Role; 5] = [
     Role::Guest,
@@ -178,6 +179,8 @@ pub(crate) struct Chat {
     pub receipt_sent: u64,
     pub typed_at: i64,
     pub draft: String,
+    /// A direct one whose other person has no device in the group yet: they could never open what is said now.
+    pub unreached: bool,
 }
 
 impl Chat {
@@ -294,9 +297,9 @@ fn turn(wire: &protocol::Conversation) -> Result<Duration, Error> {
     ))
 }
 
-/// A commit was applied: a check that waited for it can go ahead.
+/// A commit or a welcome was applied: a check that waited for it can go ahead.
 pub(crate) fn caught_up(ctx: &Ctx, id: Id) -> Result<(), Error> {
-    if ctx.due.borrow().contains_key(&Due::Reconcile(id)) {
+    if ctx.cancel(Due::Rejoin(id)) {
         ctx.later(Due::Reconcile(id), turn(&Chat::load(&ctx.db, id)?.wire())?);
     }
     Ok(())
@@ -426,8 +429,16 @@ pub(crate) async fn settle(ctx: &Ctx, id: Id) -> Result<(), Error> {
         Err(error) if error.code().is_none() => return Err(error),
         Err(error) => {
             ctx.crypto(|core| core.commit_refused(id.0))?;
-            // The winner's commit arrives as an event.
-            Some(error).filter(|error| error.code() != Some(protocol::ErrorCode::StaleEpoch))
+            // Another commit won and arrives as an event, or the members changed meanwhile.
+            let again = matches!(
+                error.code(),
+                Some(protocol::ErrorCode::StaleEpoch | protocol::ErrorCode::Conflict)
+            );
+            if again {
+                let wait = turn(&Chat::load(&ctx.db, id)?.wire())?;
+                ctx.later(Due::Reconcile(id), wait);
+            }
+            if again { None } else { Some(error) }
         }
     };
     ctx.db.remove(Table::Commits, &id.0)?;
@@ -440,6 +451,7 @@ pub(crate) async fn reconcile(ctx: &Ctx, id: Id) -> Result<(), Error> {
     if chat.server_readable() || !chat.wire().joined {
         return Ok(());
     }
+    ctx.cancel(Due::Reconcile(id));
     settle(ctx, id).await?;
     let list = devices(ctx, id).await?;
     // A new group starts at 0, and so does one that everybody left.
@@ -447,7 +459,7 @@ pub(crate) async fn reconcile(ctx: &Ctx, id: Id) -> Result<(), Error> {
     match epoch.unwrap_or(0).cmp(&list.epoch) {
         // Others are ahead. Their commits or a welcome are on the way; see `caught_up`.
         Ordering::Less => {
-            ctx.later(Due::Reconcile(id), WAIT_FOR_COMMITS);
+            ctx.later(Due::Rejoin(id), PATIENCE);
             return Ok(());
         }
         Ordering::Greater => {
@@ -457,12 +469,16 @@ pub(crate) async fn reconcile(ctx: &Ctx, id: Id) -> Result<(), Error> {
         Ordering::Equal if epoch.is_none() => ctx.crypto(|core| core.create_group(id.0))?,
         Ordering::Equal => {}
     }
+    // The others have to take this device out first; then they add it again.
+    if !listed(ctx, &list)? {
+        return Ok(());
+    }
     let missing = ctx.core().missing_devices(id.0, &list.devices)?;
     let mut packages = Vec::new();
     if !missing.is_empty() {
         let claim = protocol::ClaimKeyPackages {
             conversation_id: id.0.to_vec().into(),
-            device_ids: missing.into_iter().map(Into::into).collect(),
+            device_ids: missing.iter().cloned().map(Into::into).collect(),
         };
         let body = client_frame::Body::ClaimKeyPackages(claim);
         let claimed = reply!(ctx.conn.request(body).await?, ClaimedKeyPackages)?;
@@ -473,7 +489,24 @@ pub(crate) async fn reconcile(ctx: &Ctx, id: Id) -> Result<(), Error> {
                 .map(|p| (p.device_id.to_vec(), p.key_package.to_vec())),
         );
     }
-    let Some(pending) = ctx.crypto(|core| core.reconcile(id.0, &list.devices, &packages))? else {
+    let pending = ctx.crypto(|core| core.reconcile(id.0, &list.devices, &packages))?;
+    let me = ctx.core().identity()?.map(|identity| identity.user_id);
+    // Of the other people's devices: whether each is in the group, or can be added now.
+    let mut reached = Vec::new();
+    for one in &list.devices {
+        if let Some(device) = &one.device
+            && Some(&one.user_id[..]) != me.as_deref()
+        {
+            let id = device.device_id.to_vec();
+            reached.push(!missing.contains(&id) || packages.iter().any(|(added, _)| *added == id));
+        }
+    }
+    let mut chat = Chat::load(&ctx.db, id)?;
+    chat.unreached = chat.wire().kind() == protocol::ConversationKind::Direct
+        && !reached.is_empty()
+        && !reached.contains(&true);
+    chat.store(&ctx.db, id)?;
+    let Some(pending) = pending else {
         return Ok(());
     };
     let commit = protocol::SendCommit {
@@ -486,11 +519,49 @@ pub(crate) async fn reconcile(ctx: &Ctx, id: Id) -> Result<(), Error> {
             .into_iter()
             .map(Into::into)
             .collect(),
+        devices_sha256: print(&list).into(),
     };
     ctx.db
         .write(Table::Commits, &id.0, 0, &commit.encode_to_vec())?;
     settle(ctx, id).await?;
     // It may have stopped waiting for keys.
+    Chat::load(&ctx.db, id)?.save(ctx, id)
+}
+
+fn listed(ctx: &Ctx, list: &protocol::ConversationDevices) -> Result<bool, Error> {
+    let own = ctx.core().identity()?.map(|identity| identity.device_id);
+    let mut devices = list.devices.iter().filter_map(|one| one.device.as_ref());
+    Ok(devices.any(|device| Some(&device.device_id[..]) == own.as_deref()))
+}
+
+/// Tells the server which list a commit was made for.
+fn print(list: &protocol::ConversationDevices) -> Vec<u8> {
+    let mut ids: Vec<_> = list
+        .devices
+        .iter()
+        .filter_map(|one| Some(&one.device.as_ref()?.device_id))
+        .collect();
+    ids.sort_unstable();
+    ids.into_iter()
+        .fold(Sha256::new(), |hash, id| hash.chain_update(id))
+        .finalize()
+        .to_vec()
+}
+
+/// Asks to be added again, if this device still can't follow its group.
+pub(crate) async fn rejoin(ctx: &Ctx, id: Id) -> Result<(), Error> {
+    let list = devices(ctx, id).await?;
+    let behind = ctx.core().epoch(id.0).unwrap_or(0) < list.epoch;
+    if !behind || !listed(ctx, &list)? {
+        return Ok(());
+    }
+    let rejoin = protocol::RejoinGroup {
+        conversation_id: id.0.to_vec().into(),
+    };
+    ctx.conn
+        .request(client_frame::Body::RejoinGroup(rejoin))
+        .await?;
+    ctx.crypto(|core| core.forget_group(id.0))?;
     Chat::load(&ctx.db, id)?.save(ctx, id)
 }
 
@@ -608,7 +679,7 @@ pub(crate) async fn handle(ctx: &Ctx, action: OrgAction) -> Result<(), Error> {
             ctx.conn
                 .request(client_frame::Body::LeaveConversation(leave))
                 .await?;
-            remove(ctx, conversation)?;
+            // The server's event removes it here, in order with everything else about it.
         }
         OrgAction::DeleteConversation(conversation) => {
             let delete = protocol::DeleteConversation {
@@ -617,7 +688,6 @@ pub(crate) async fn handle(ctx: &Ctx, action: OrgAction) -> Result<(), Error> {
             ctx.conn
                 .request(client_frame::Body::DeleteConversation(delete))
                 .await?;
-            remove(ctx, conversation)?;
         }
         OrgAction::Mute {
             conversation,

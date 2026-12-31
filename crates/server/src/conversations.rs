@@ -11,12 +11,14 @@ use oniontato_protocol::{
 use rusqlite::{Connection, Row, ToSql, params};
 
 use crate::app::{App, hex, random};
+use crate::limits::per_hour;
 use crate::mailbox::{self, Post};
 use crate::members::{role_from, valid_name};
 use crate::session::Session;
 use crate::{Error, Reply, audit, keys as key_packages, policy};
 
 const TOPIC_MAX: usize = 500;
+const REJOINS_PER_HOUR: u32 = 60;
 
 pub(crate) fn id16(bytes: &[u8]) -> Result<[u8; 16], Error> {
     bytes
@@ -336,14 +338,7 @@ fn changed(c: &Connection, conversation: [u8; 16], now: i64) -> Result<Vec<Post>
 }
 
 /// Tells these devices that the conversation is gone for them.
-/// The one that asked for it learns it from the reply: an event could arrive after it joined again.
-fn left(
-    conversation: [u8; 16],
-    mut devices: Vec<[u8; 32]>,
-    asked: Option<[u8; 32]>,
-    now: i64,
-) -> Post {
-    devices.retain(|device| Some(*device) != asked);
+fn left(conversation: [u8; 16], devices: Vec<[u8; 32]>, now: i64) -> Post {
     let id: oniontato_protocol::prost::bytes::Bytes = conversation.to_vec().into();
     Post {
         devices,
@@ -374,13 +369,8 @@ fn add(c: &Connection, room: &Room, user: [u8; 16]) -> Result<(), Error> {
 }
 
 /// Takes a user out. An empty direct or group chat ends; an empty channel starts a new group for whoever comes next.
-fn remove(
-    c: &Connection,
-    room: &Room,
-    user: [u8; 16],
-    asked: Option<[u8; 32]>,
-    now: i64,
-) -> Result<Vec<Post>, Error> {
+fn remove(c: &Connection, room: &Room, user: [u8; 16], now: i64) -> Result<Vec<Post>, Error> {
+    let devices = devices_of(c, user)?;
     let gone = c.execute(
         "DELETE FROM conversation_members WHERE conversation_id = ?1 AND user_id = ?2",
         params![room.id, user],
@@ -389,21 +379,17 @@ fn remove(
         return Ok(Vec::new());
     }
     if member_ids(c, room.id)?.is_empty() {
-        let end: &[&str] = if room.kind == Kind::Channel {
-            &[
-                "UPDATE conversations SET epoch = 0 WHERE id = ?1",
-                "DELETE FROM commits WHERE conversation_id = ?1",
-            ]
+        if room.kind == Kind::Channel {
+            start_over(c, room.id)?;
         } else {
-            &["DELETE FROM conversations WHERE id = ?1"]
-        };
-        for sql in end {
-            c.execute(sql, [room.id])?;
+            c.execute("DELETE FROM conversations WHERE id = ?1", [room.id])?;
+            key_packages::spend(c, room.id, i64::MAX)?;
         }
-        key_packages::spend(c, room.id, i64::MAX)?;
+    } else if room.epoch > 0 {
+        lose(c, room.id, &devices)?;
     }
     let mut posts = changed(c, room.id, now)?;
-    posts.push(left(room.id, devices_of(c, user)?, asked, now));
+    posts.push(left(room.id, devices, now));
     Ok(posts)
 }
 
@@ -691,7 +677,7 @@ pub async fn change_members(app: &Arc<App>, s: &Session, req: protocol::ChangeMe
         check_group_size(c, &policy::load(c, s.org)?, &room)?;
         let mut posts = Vec::new();
         for user in removed {
-            posts.extend(remove(c, &room, user, None, now)?);
+            posts.extend(remove(c, &room, user, now)?);
         }
         let reply = room.wire(c, s.user)?;
         posts.extend(changed(c, room.id, now)?);
@@ -725,10 +711,10 @@ pub async fn leave_conversation(
     req: protocol::LeaveConversation,
 ) -> Reply {
     let conversation = id16(&req.conversation_id)?;
-    let (user, device, now) = (s.user, s.device, app.now());
+    let (user, now) = (s.user, app.now());
     mailbox::commit(app, move |c| {
         let room = joined(c, conversation, user)?;
-        Ok(((), remove(c, &room, user, Some(device), now)?))
+        Ok(((), remove(c, &room, user, now)?))
     })
     .await?;
     Ok(server_frame::Body::Ack(protocol::Ack {}))
@@ -744,7 +730,7 @@ pub async fn delete_conversation(
     mailbox::commit(app, move |c| {
         let room = joined(c, conversation, s.user)?;
         room.permit(&s, Op::Delete)?;
-        let gone = left(room.id, audience(c, room.id)?, Some(s.device), now);
+        let gone = left(room.id, audience(c, room.id)?, now);
         c.execute("DELETE FROM conversations WHERE id = ?1", [room.id])?;
         key_packages::spend(c, room.id, i64::MAX)?;
         if room.kind == Kind::Channel {
@@ -873,7 +859,7 @@ pub(crate) async fn member_removed(app: &App, org: [u8; 16], user: [u8; 16]) -> 
     mailbox::commit(app, move |c| {
         let mut posts = Vec::new();
         for room in of_user(c, org, user)? {
-            posts.extend(remove(c, &room, user, None, now)?);
+            posts.extend(remove(c, &room, user, now)?);
         }
         Ok(((), posts))
     })
@@ -895,6 +881,59 @@ pub(crate) async fn devices_changed(app: &App, org: [u8; 16], user: [u8; 16]) ->
         Ok(((), posts))
     })
     .await
+}
+
+/// Nobody holds the group's keys any more: the next device makes a new one.
+fn start_over(c: &Connection, conversation: [u8; 16]) -> Result<(), Error> {
+    for sql in [
+        "UPDATE conversations SET epoch = 0 WHERE id = ?1",
+        "DELETE FROM commits WHERE conversation_id = ?1",
+        "DELETE FROM lost_devices WHERE conversation_id = ?1",
+        "DELETE FROM mailbox WHERE conversation_id = ?1 AND seq = -1",
+    ] {
+        c.execute(sql, [conversation])?;
+    }
+    key_packages::spend(c, conversation, i64::MAX)
+}
+
+/// These devices need to be taken out of the group before they can be in it again.
+fn lose(c: &Connection, conversation: [u8; 16], devices: &[[u8; 32]]) -> Result<(), Error> {
+    for sql in [
+        "INSERT OR IGNORE INTO lost_devices (conversation_id, device_id) VALUES (?1, ?2)",
+        "DELETE FROM mailbox WHERE conversation_id = ?1 AND device_id = ?2 AND seq = -1",
+    ] {
+        for device in devices {
+            c.execute(sql, params![conversation, device])?;
+        }
+    }
+    if listed(c, conversation)?.is_empty() {
+        start_over(c, conversation)?;
+    }
+    Ok(())
+}
+
+/// The devices that a commit must make the group's leaves, sorted.
+pub(crate) fn listed(c: &Connection, conversation: [u8; 16]) -> Result<Vec<[u8; 32]>, Error> {
+    let mut statement = c.prepare_cached(
+        "SELECT d.id FROM conversation_members m JOIN devices d ON d.user_id = m.user_id
+         WHERE m.conversation_id = ?1 AND d.revoked_at IS NULL AND d.id NOT IN
+         (SELECT device_id FROM lost_devices WHERE conversation_id = ?1) ORDER BY d.id",
+    )?;
+    let rows = statement.query_map([conversation], |row| row.get(0))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+pub async fn rejoin_group(app: &Arc<App>, s: &Session, req: protocol::RejoinGroup) -> Reply {
+    app.rate("rejoin", &s.device, per_hour(REJOINS_PER_HOUR))?;
+    let conversation = id16(&req.conversation_id)?;
+    let (user, device, now) = (s.user, s.device, app.now());
+    mailbox::commit(app, move |c| {
+        let room = joined(c, conversation, user)?;
+        lose(c, room.id, &[device])?;
+        Ok(((), changed(c, room.id, now)?))
+    })
+    .await?;
+    Ok(server_frame::Body::Ack(protocol::Ack {}))
 }
 
 /// Devices whose commits or welcomes are about to be deleted undelivered can't follow their groups any more. The others
@@ -919,13 +958,8 @@ pub(crate) async fn lose_devices(app: &App) -> Result<(), Error> {
                     Ok((row.get(0)?, row.get(1)?))
                 })?
                 .collect::<Result<_, _>>()?;
-            for sql in [
-                "INSERT OR IGNORE INTO lost_devices (conversation_id, device_id) VALUES (?1, ?2)",
-                "DELETE FROM mailbox WHERE conversation_id = ?1 AND device_id = ?2 AND seq = -1",
-            ] {
-                for (conversation, device) in &lost {
-                    c.execute(sql, params![conversation, device])?;
-                }
+            for (conversation, device) in &lost {
+                lose(c, *conversation, &[*device])?;
             }
             let mut rooms: Vec<[u8; 16]> = lost.into_iter().map(|(room, _)| room).collect();
             rooms.dedup();
@@ -938,7 +972,7 @@ pub(crate) async fn lose_devices(app: &App) -> Result<(), Error> {
     .await
 }
 
-/// After a commit: those left out by [`lose_devices`] have no leaf now and may be added again.
+/// After a commit: those left out by [`lose`] have no leaf now and may be added again.
 pub(crate) fn found_again(
     c: &Connection,
     conversation: [u8; 16],

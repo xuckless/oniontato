@@ -486,8 +486,10 @@ async fn do_due(ctx: &Ctx, due: Due) -> Result<(), Error> {
     if !ctx.conn.online() {
         return Ok(());
     }
-    if let Due::Reconcile(conversation) = due {
-        conversations::reconcile(ctx, conversation).await?;
+    match due {
+        Due::Reconcile(conversation) => conversations::reconcile(ctx, conversation).await?,
+        Due::Rejoin(conversation) => conversations::rejoin(ctx, conversation).await?,
+        Due::Flush => {}
     }
     messages::flush(ctx).await
 }

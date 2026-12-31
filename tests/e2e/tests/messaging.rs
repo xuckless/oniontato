@@ -5,21 +5,18 @@ mod common;
 use std::sync::{Arc, Mutex};
 
 use common::{
-    Person, Seat, Server,
+    Seat, Server,
     proxy::{Proxy, Verdict, events},
     said,
 };
 use oniontato_client_core::{
     Id,
     action::OrgAction,
-    state::{AsideKind, Body, Connection, Conversation, Delivery, Older, Role},
+    state::{AsideKind, Body, Connection, Delivery, Role},
 };
-use oniontato_policy::{DAY_MS, HOUR_MS, MINUTE_MS, Value, keys};
+use oniontato_policy::{DAY_MS, HOUR_MS, Value, keys};
 use oniontato_protocol::{Event, event, server_frame};
-use oniontato_server::{
-    jobs,
-    limits::{Rates, per_hour, per_minute},
-};
+use oniontato_server::jobs;
 
 fn on(key: &'static str) -> (&'static str, Value) {
     (key, Value::Flag(true))
@@ -41,13 +38,6 @@ fn choice(key: &'static str, value: &str) -> (&'static str, Value) {
 async fn stored(server: &Server, sql: &'static str) -> i64 {
     let count = move |c: &rusqlite::Connection| Ok(c.query_row(sql, [], |row| row.get(0))?);
     server.app.db.read(count).await.unwrap()
-}
-
-fn find(seat: &Seat, conversation: Id) -> Conversation {
-    let state = seat.person.client.state();
-    let account = common::in_account(&state, seat.account).unwrap();
-    let found = account.conversations.iter().find(|c| c.id == conversation);
-    found.unwrap().clone()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -110,7 +100,11 @@ async fn a_late_joiner_reads_what_came_before_only_where_the_server_can() {
         cat.act(OrgAction::LoadOlder(channel));
     }
     cat.reads(open, "before").await;
-    let onion = cat.reads(open, "onion").await;
+    let onion = cat
+        .finds(open, "the edited message and its reaction", |m| {
+            said(m) == Some("onion") && !m.reactions.is_empty()
+        })
+        .await;
     assert!(onion.edited);
     assert_eq!(
         onion.reactions,

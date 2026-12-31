@@ -20,7 +20,11 @@ impl Sealer {
     }
 
     pub fn seal(&self, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
-        let nonce = random::<NONCE>()?;
+        self.seal_at(random()?, aad, plaintext)
+    }
+
+    /// With the nonce given, which must be fresh for this key: for formats with known answers.
+    pub fn seal_at(&self, nonce: [u8; NONCE], aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
         let ciphertext = self
             .0
             .encrypt(

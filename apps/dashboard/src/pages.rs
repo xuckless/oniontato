@@ -8,8 +8,11 @@ use oniontato_admin_api::{
     member_change, prost::Message, status::Reach,
 };
 use oniontato_policy::SETTINGS;
+use oniontato_protocol::invite;
 use oniontato_ui_kit::{
-    choice, note, page_header, row, section_label,
+    choice, note, page_header,
+    qr::qr_code,
+    row, section_label,
     text::{bytes, date},
 };
 use parallax::{
@@ -95,6 +98,24 @@ pub(crate) fn mono(content: String) -> AnyElement {
     words(Text::mono(content.clone()), content)
 }
 
+/// An invite link as text, as a picture and as what copies it, with the web form beside it once there is a page.
+pub(crate) fn link(id: &'static str, link: &str) -> Vec<AnyElement> {
+    let mut shown: Vec<AnyElement> = [
+        Some(mono(link.to_owned())),
+        qr_code(link),
+        Some(copy(id, "Copy link", link.to_owned())),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if let Some(web) = invite::web(link).filter(|_| invite::SITE_IS_UP) {
+        shown.push(muted("For somebody who doesn't have the app yet:"));
+        shown.push(mono(web.clone()));
+        shown.push(copy((id, 1_usize), "Copy web link", web));
+    }
+    shown
+}
+
 /// The invite just made, which isn't shown again.
 fn new_invite(
     org: &str,
@@ -102,12 +123,9 @@ fn new_invite(
     new: NewInvite,
     cx: &mut Context<Dashboard>,
 ) -> Vec<AnyElement> {
-    let mut shown = vec![
-        text("New invite link: copy it now, it isn't shown again"),
-        mono(made.link.clone()),
-    ];
+    let mut shown = vec![text("New invite link: copy it now, it isn't shown again")];
     shown.extend(made.warning.clone().map(text));
-    shown.push(copy("copy-invite", "Copy link", made.link.clone()));
+    shown.extend(link("copy-invite", &made.link));
     let path = format!("orgs/{org}/invites");
     let old = made.invite.as_ref().map(|invite| invite.id.clone());
     let org = org.to_owned();

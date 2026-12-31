@@ -21,7 +21,6 @@ use crate::{
     state::{Account, Join, Keeps},
 };
 
-pub(crate) const INVITE_PREFIX: &str = "oniontato://join/";
 /// Uploaded at joining, and again when the server says fewer than `FEW` are left.
 const KEY_PACKAGES: u32 = 50;
 const FEW: u32 = 10;
@@ -162,8 +161,7 @@ pub(crate) fn open(dir: &Path, key: &[u8; 32], account: AccountId) -> Result<(Db
 }
 
 pub(crate) fn invite(link: &str) -> Result<protocol::InviteLink, Error> {
-    link.trim()
-        .strip_prefix(INVITE_PREFIX)
+    protocol::invite::code(link)
         .and_then(|code| URL_SAFE_NO_PAD.decode(code).ok())
         .and_then(|bytes| protocol::InviteLink::decode(bytes.as_slice()).ok())
         .ok_or(Error::Invalid("That is not an invite link."))
@@ -171,7 +169,8 @@ pub(crate) fn invite(link: &str) -> Result<protocol::InviteLink, Error> {
 
 pub(crate) fn invite_link(to: &protocol::InviteLink) -> String {
     format!(
-        "{INVITE_PREFIX}{}",
+        "{}{}",
+        protocol::invite::APP,
         URL_SAFE_NO_PAD.encode(to.encode_to_vec())
     )
 }

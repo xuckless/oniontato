@@ -2,8 +2,8 @@
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use oniontato_protocol::{
-    Challenge, DeviceCert, KnownKey, LinkBundle, LinkOffer, LinkOffered, LinkPayload, SealedBox,
-    context, sign,
+    Challenge, DeviceCert, KnownKey, LinkBundle, LinkOffer, LinkOffered, LinkPayload, Recover,
+    SealedBox, context, sign,
 };
 use openmls::prelude::{
     HpkeAeadType, HpkeCiphertext, HpkeConfig, HpkeKdfType, HpkeKemType, OpenMlsCrypto as _,
@@ -13,7 +13,7 @@ use prost::Message;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::{
-    Core, Error, Result,
+    Core, Error, KitAccount, Result,
     identity::{
         challenge_parts, keys, new_key_seed, new_seed, safety_number, sign_device_cert, signed,
     },
@@ -236,6 +236,84 @@ impl Core {
             context::AUTH,
             &[&server, org_id, client_nonce, server_nonce],
         )
+    }
+
+    /// This account for a recovery kit: where it is, and whom the person verified there.
+    pub fn kit_account(
+        &self,
+        server_id: Vec<u8>,
+        org: String,
+        org_name: String,
+        addresses: Vec<String>,
+        verified: Vec<KnownKey>,
+    ) -> Result<KitAccount> {
+        let account = self.account()?;
+        if account.user_id.is_empty() {
+            return Err(Error::State("account info not set yet"));
+        }
+        Ok(KitAccount {
+            seed: account.seed.clone(),
+            server_id,
+            org_id: account.org_id.clone(),
+            org,
+            org_name,
+            addresses,
+            username: account.username.clone(),
+            verified,
+            directory: Vec::new(),
+        })
+    }
+
+    /// A new device for an account out of a recovery kit. The server registers it when it takes [`Core::recovery`].
+    pub fn restore(&mut self, kit: &KitAccount) -> Result<Identity> {
+        let device_seed = new_key_seed()?;
+        self.step(Step::Enroll(
+            DeviceRecord {
+                seed: device_seed.to_vec(),
+            },
+            AccountRecord {
+                seed: kit.seed.clone(),
+                user_id: vec![],
+                username: kit.username.clone(),
+                org_id: kit.org_id.clone(),
+            },
+        ))?;
+        self.identity()?.ok_or(Error::State("no account"))
+    }
+
+    /// For `Recover`: the account certifies this device and proves itself to the greeted server, for this connection.
+    /// Verify the challenge first ([`crate::verify_server_hello`]).
+    pub fn recovery(
+        &self,
+        challenge: &Challenge,
+        client_nonce: &[u8; 32],
+        replace_devices: bool,
+    ) -> Result<Recover> {
+        let (server_key, org_id, server_nonce) = challenge_parts(challenge)?;
+        let account = self.account()?;
+        let account_keys = keys(&account.seed)?;
+        let device = self.device_keys()?;
+        let (server, device_id) = (sign::id(server_key), device.id());
+        let proof = sign::recovery_parts(
+            &server,
+            org_id,
+            client_nonce,
+            server_nonce,
+            &device_id,
+            replace_devices,
+        );
+        Ok(Recover {
+            account_key: account_keys.public().to_vec().into(),
+            device: Some(DeviceCert {
+                device_id: device.id().to_vec().into(),
+                cert: self.device_cert_for(&device.id())?.into(),
+                key: device.public().to_vec().into(),
+            }),
+            signature: self.sign_challenge(challenge, client_nonce)?.into(),
+            proof: signed(&account_keys, context::RECOVERY, &proof)?.into(),
+            replace_devices,
+            ..Default::default()
+        })
     }
 
     pub fn device_cert_for(&self, device_id: &[u8]) -> Result<Vec<u8>> {

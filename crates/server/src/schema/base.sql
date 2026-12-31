@@ -61,7 +61,8 @@ CREATE TABLE devices (
     platform     INTEGER NOT NULL,
     created_at   INTEGER NOT NULL,
     last_seen_at INTEGER NOT NULL,
-    revoked_at   INTEGER
+    revoked_at   INTEGER,
+    recovered_at INTEGER                    -- added by a recovery kit, at this time
 );
 CREATE INDEX devices_by_user ON devices (user_id);
 
@@ -78,7 +79,8 @@ CREATE TABLE approvals (
     cert         BLOB NOT NULL,
     device_name  TEXT NOT NULL,
     platform     INTEGER NOT NULL,
-    created_at   INTEGER NOT NULL
+    created_at   INTEGER NOT NULL,
+    recovery     INTEGER                    -- came with a recovery kit; 1: the other devices go once it is in
 );
 CREATE INDEX approvals_by_org ON approvals (org_id, created_at);
 

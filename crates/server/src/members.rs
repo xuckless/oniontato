@@ -326,6 +326,29 @@ pub(crate) fn enroll(
     Ok(user)
 }
 
+/// The member whose account key this is, unless they were removed.
+pub(crate) fn by_account(
+    c: &Connection,
+    org: [u8; 16],
+    account_key: &[u8],
+) -> Result<Option<UserRow>, Error> {
+    Ok(select(
+        c,
+        org,
+        "removed_at IS NULL AND account_key = ?2",
+        &account_key,
+    )?
+    .pop())
+}
+
+pub(crate) fn banned(c: &Connection, org: [u8; 16], account_key: &[u8]) -> Result<bool, Error> {
+    Ok(c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM bans WHERE org_id = ?1 AND account_key = ?2)",
+        params![org, account_key],
+        |row| row.get(0),
+    )?)
+}
+
 /// The admins and owners who can act.
 pub(crate) fn admins(c: &Connection, org: [u8; 16]) -> Result<Vec<[u8; 16]>, Error> {
     let filter = "removed_at IS NULL AND suspended = 0 AND role >= ?2";
@@ -363,7 +386,7 @@ fn select(
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
-fn find(c: &Connection, org: [u8; 16], user: [u8; 16]) -> Result<UserRow, Error> {
+pub(crate) fn find(c: &Connection, org: [u8; 16], user: [u8; 16]) -> Result<UserRow, Error> {
     select(c, org, "id = ?2", &user)?
         .pop()
         .ok_or_else(|| Error::not_found("There is no such member."))

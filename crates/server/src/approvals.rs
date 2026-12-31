@@ -12,7 +12,7 @@ use crate::app::{App, Outbound, QUEUE, random};
 use crate::conversations::id16;
 use crate::members::{self, Newcomer};
 use crate::session::Session;
-use crate::{Error, Reply, audit, conversations, devices, policy};
+use crate::{Error, Reply, audit, conversations, devices, policy, recovery};
 
 /// Open requests in one org. How long one stays is `retention.join_request_days`.
 const MOST: i64 = 200;
@@ -65,6 +65,8 @@ struct Request {
     user: Option<[u8; 16]>,
     who: Newcomer,
     created_at: i64,
+    /// Came with a recovery kit; true: the member's other devices go when it is let in.
+    recovery: Option<bool>,
 }
 
 const COLUMNS: &str = "id, user_id, username, display_name, account_key, device_id, device_key, cert, device_name, platform, created_at";
@@ -85,6 +87,7 @@ impl Request {
                 platform: row.get(9)?,
             },
             created_at: row.get(10)?,
+            recovery: row.get(11)?,
         })
     }
 
@@ -96,6 +99,7 @@ impl Request {
             display_name: self.who.display_name,
             device_name: self.who.device_name,
             created_at: self.created_at,
+            recovery: self.recovery.is_some(),
         }
     }
 }
@@ -182,26 +186,31 @@ pub(crate) fn withdraw(
 /// Takes back the request of one waiting device, at its own asking.
 pub(crate) async fn withdraw_own(app: &App, org: [u8; 16], device: [u8; 32]) -> Reply {
     let now = app.now();
-    app.db
+    let member = app
+        .db
         .write(move |c| {
-            let username: String = c
+            let (username, member): (String, Option<[u8; 16]>) = c
                 .query_row(
-                    "DELETE FROM approvals WHERE org_id = ?1 AND device_id = ?2 RETURNING username",
+                    "DELETE FROM approvals WHERE org_id = ?1 AND device_id = ?2 RETURNING username, user_id",
                     params![org, device],
-                    |row| row.get(0),
+                    |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .optional()?
                 .ok_or_else(|| Error::not_found("Someone has already answered this."))?;
-            audit::record(c, org, &username, "withdrew a request", now)
+            audit::record(c, org, &username, "withdrew a request", now)?;
+            Ok(member)
         })
         .await?;
+    if let Some(member) = member {
+        recovery::warn(app, member).await?;
+    }
     tell_admins(app, org).await?;
     Ok(server_frame::Body::Ack(protocol::Ack {}))
 }
 
 fn list(c: &Connection, org: [u8; 16]) -> Result<server_frame::Body, Error> {
     let mut statement = c.prepare(&format!(
-        "SELECT {COLUMNS} FROM approvals WHERE org_id = ?1 ORDER BY created_at, id"
+        "SELECT {COLUMNS}, recovery FROM approvals WHERE org_id = ?1 ORDER BY created_at, id"
     ))?;
     let rows = statement.query_map([org], |row| Ok(Request::read(row)?.wire()))?;
     Ok(server_frame::Body::JoinRequests(protocol::JoinRequests {
@@ -238,13 +247,13 @@ pub async fn answer_join_request(
     policy::require_role(s, Role::Admin)?;
     let (id, accept) = (id16(&req.request_id)?, req.accept);
     let (org, admin, now) = (s.org, s.username.clone(), app.now());
-    let (user, known, device) = app
+    let (user, known, device, gone) = app
         .db
         .write(move |c| {
             let request = c
                 .query_row(
                     &format!(
-                        "DELETE FROM approvals WHERE id = ?1 AND org_id = ?2 RETURNING {COLUMNS}"
+                        "DELETE FROM approvals WHERE id = ?1 AND org_id = ?2 RETURNING {COLUMNS}, recovery"
                     ),
                     params![id, org],
                     Request::read,
@@ -256,10 +265,20 @@ pub async fn answer_join_request(
                 Some(_) => format!("a device of {}", who.username),
                 None => who.username.clone(),
             };
+            let mut gone = Vec::new();
             let user = match (accept, known) {
                 (false, _) => None,
                 (true, Some(user)) => {
-                    devices::insert(c, org, user, &who, now)?;
+                    if let Some(replace) = request.recovery {
+                        if members::find(c, org, user)?.check_standing(now).is_err() {
+                            return Err(Error::forbidden(
+                                "That account can't sign in now. Restore it first, or turn the request away.",
+                            ));
+                        }
+                        gone = recovery::admit(c, org, user, &who, replace, now)?;
+                    } else {
+                        devices::insert(c, org, user, &who, now)?;
+                    }
                     Some(user)
                 }
                 (true, None) => {
@@ -270,11 +289,15 @@ pub async fn answer_join_request(
             };
             let verb = if accept { "let in" } else { "turned away" };
             audit::record(c, org, &admin, &format!("{verb} {what}"), now)?;
-            Ok((user, known.is_some(), who.device))
+            Ok((user, known.map(|user| (user, request.recovery)), who.device, gone))
         })
         .await?;
+    // Also when turned away: the warning about the request goes.
+    if let Some((member, Some(_))) = known {
+        recovery::tell(app, org, member, &gone).await?;
+    }
     match user {
-        Some(user) if known => conversations::devices_changed(app, org, user).await?,
+        Some(user) if known.is_some() => conversations::devices_changed(app, org, user).await?,
         Some(user) => {
             conversations::member_joined(app, org, user).await?;
             members::announce(app, org, user).await?;

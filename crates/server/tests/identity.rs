@@ -38,6 +38,8 @@ fn open_rates() -> Rates {
     Rates {
         hello: many,
         register: many,
+        recover: many,
+        recover_account: many,
         link_open: many,
         requests: many,
         invites: many,
@@ -399,6 +401,35 @@ impl Sock {
     async fn register(&mut self, keys: &Keys, invite: &str, name: &str) -> Body {
         let request = self.registration(keys, invite, name);
         self.call(Ask::Register(request)).await
+    }
+
+    /// A recovery kit's way in, as a real client makes it, for a test to spoil.
+    fn recovery(&self, keys: &Keys, replace_devices: bool) -> protocol::Recover {
+        let c = &self.challenge;
+        let parts = sign::recovery_parts(
+            &sign::id(&c.server_key),
+            &c.org_id,
+            &self.client_nonce,
+            &c.server_nonce,
+            &keys.device.id(),
+            replace_devices,
+        )
+        .concat();
+        protocol::Recover {
+            account_key: keys.account_key(),
+            device: Some(keys.cert(self.org())),
+            signature: self.auth(&keys.device),
+            proof: signed(&keys.account, context::RECOVERY, &[&parts]),
+            replace_devices,
+            device_name: "Recovered".into(),
+            platform: protocol::Platform::Desktop as i32,
+            client_version: String::new(),
+        }
+    }
+
+    async fn recover(&mut self, keys: &Keys, replace_devices: bool) -> Body {
+        let request = self.recovery(keys, replace_devices);
+        self.call(Ask::Recover(request)).await
     }
 
     async fn authenticate(&mut self, keys: &Keys) -> Body {
@@ -2418,5 +2449,342 @@ async fn a_server_signs_only_its_own_addresses() {
             flip(&mut broken, at);
             assert!(!holds(&broken, address), "{half}");
         }
+    }
+}
+
+/// The last list of recoveries pushed that `wanted` takes.
+async fn warnings(
+    sock: &mut Sock,
+    wanted: impl Fn(&[protocol::RecoveryWarning]) -> bool,
+) -> Vec<protocol::RecoveryWarning> {
+    sock.push(|body| match body {
+        Body::RecoveryWarnings(list) if wanted(&list.warnings) => Some(list.warnings.clone()),
+        _ => None,
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recovery_kit_proves_its_account_to_this_server_org_and_connection_only() {
+    let server = Server::start().await;
+    let other_server = Server::start().await;
+    let home = server.org("home").await;
+    let work = server.org("work").await;
+    let elsewhere = other_server.org("home").await;
+    let ann = server.join(&home, &home.code, "ann").await;
+    let devices = server.count("devices").await;
+    // The rows below fail on purpose, more often than the org lets one address.
+    server
+        .set(
+            &home,
+            &[(keys::SECURITY_FAILED_SIGN_INS_PER_HOUR, Value::Number(1000))],
+        )
+        .await;
+
+    // Proofs made for another connection: an earlier one here, another org, another server.
+    let mut made = Vec::new();
+    for (server, org) in [
+        (&server, &home),
+        (&server, &work),
+        (&other_server, &elsewhere),
+    ] {
+        let sock = Sock::open(server, org).await;
+        made.push(sock.recovery(&ann.keys.sibling(), false));
+    }
+
+    type Spoil = fn(&mut protocol::Recover, &Sock, &Keys);
+    let rows: [(&str, ErrorCode, Spoil); 12] = [
+        ("Ed25519 half of the proof", E::BadSignature, |r, _, _| {
+            flip(&mut r.proof, 0)
+        }),
+        ("ML-DSA half of the proof", E::BadSignature, |r, _, _| {
+            flip(&mut r.proof, sign::CLASSICAL_SIGNATURE)
+        }),
+        ("no proof", E::BadSignature, |r, _, _| {
+            r.proof = Default::default()
+        }),
+        ("the cert as the proof", E::BadSignature, |r, _, _| {
+            r.proof = r.device.as_ref().unwrap().cert.clone()
+        }),
+        (
+            "another account's proof",
+            E::BadSignature,
+            |r, sock, keys| {
+                let thief = Keys {
+                    account: key(),
+                    device: keys.device.clone(),
+                };
+                r.proof = sock.recovery(&thief, false).proof;
+            },
+        ),
+        (
+            "signing the others out, which wasn't signed",
+            E::BadSignature,
+            |r, _, _| r.replace_devices = true,
+        ),
+        ("the device's signature", E::BadSignature, |r, _, _| {
+            flip(&mut r.signature, 0)
+        }),
+        ("the device's cert", E::BadSignature, |r, _, _| {
+            flip(&mut r.device.as_mut().unwrap().cert, 0)
+        }),
+        ("another device's id", E::BadSignature, |r, _, _| {
+            r.device.as_mut().unwrap().device_id = vec![9; 32].into()
+        }),
+        ("no device", E::BadRequest, |r, _, _| r.device = None),
+        ("a short device id", E::BadRequest, |r, _, _| {
+            r.device.as_mut().unwrap().device_id = vec![9; 8].into()
+        }),
+        ("a name that is none", E::BadRequest, |r, _, _| {
+            r.device_name = " ".into()
+        }),
+    ];
+    for (name, expected, spoil) in rows {
+        let keys = ann.keys.sibling();
+        let mut sock = Sock::open(&server, &home).await;
+        let mut request = sock.recovery(&keys, false);
+        spoil(&mut request, &sock, &keys);
+        let reply = sock.call(Ask::Recover(request)).await;
+        assert_eq!(code(&reply), Some(expected), "{name}: {reply:?}");
+    }
+    for (name, request) in ["replayed", "for another org", "for another server"]
+        .into_iter()
+        .zip(made)
+    {
+        let mut sock = Sock::open(&server, &home).await;
+        let reply = sock.call(Ask::Recover(request)).await;
+        assert_eq!(code(&reply), Some(E::BadSignature), "{name}: {reply:?}");
+    }
+    // A sound proof of an account this org doesn't have.
+    let mut sock = Sock::open(&server, &home).await;
+    refused(&sock.recover(&Keys::new(), false).await, E::Unauthenticated);
+    let mut sock = Sock::open(&server, &work).await;
+    refused(
+        &sock.recover(&ann.keys.sibling(), false).await,
+        E::Unauthenticated,
+    );
+    // Not before the greeting.
+    let mut bare = Sock::connect(&server.url).await;
+    refused(
+        &bare.call(Ask::Recover(Default::default())).await,
+        E::Unauthenticated,
+    );
+    assert_eq!(server.count("devices").await, devices, "nothing was added");
+
+    // And the sound one, once: its socket is signed in, and the same words open nothing on another one.
+    let keys = ann.keys.sibling();
+    let mut sock = Sock::open(&server, &home).await;
+    let request = sock.recovery(&keys, false);
+    let reply = done(sock.call(Ask::Recover(request.clone())).await);
+    refused(
+        &sock.call(Ask::Recover(request.clone())).await,
+        E::BadRequest,
+    );
+    let mut again = Sock::open(&server, &home).await;
+    refused(&again.call(Ask::Recover(request)).await, E::BadSignature);
+    assert_eq!(User::of(sock, keys, reply).id, ann.id);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recovery_kit_opens_nothing_for_someone_shut_out() {
+    let server = Server::start().await;
+    let home = server.org("home").await;
+    let [mut owner, mut bob] = server.people(&home, ["olga", "bob"]).await;
+    let recover = async |refusal: Option<ErrorCode>| {
+        let mut sock = Sock::open(&server, &home).await;
+        let reply = sock.recover(&bob.keys.sibling(), false).await;
+        assert_eq!(code(&reply), refusal, "{reply:?}");
+    };
+    done(owner.moderate(&bob.id, ModerationAction::Suspend).await);
+    bob.sock.closed().await;
+    // Using the kit again changes nothing about it.
+    for _ in 0..3 {
+        recover(Some(E::Forbidden)).await;
+    }
+    done(owner.moderate(&bob.id, ModerationAction::Restore).await);
+    recover(None).await;
+    done(owner.moderate(&bob.id, ModerationAction::Kick).await);
+    recover(Some(E::Unauthenticated)).await;
+    done(owner.moderate(&bob.id, ModerationAction::Ban).await);
+    recover(Some(E::Forbidden)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recovery_is_told_to_the_other_devices_and_noted() {
+    let server = Server::start().await;
+    let home = server.org("home").await;
+    server
+        .set(&home, &[(keys::RETENTION_AUDIT_LOG, Value::Flag(true))])
+        .await;
+    let mut ann = server.join(&home, &home.code, "ann").await;
+
+    // Used twice: each device that was there before hears of each one after it, and no device of itself.
+    let mut first = Sock::open(&server, &home).await;
+    let first_keys = ann.keys.sibling();
+    done(first.recover(&first_keys, false).await);
+    let told = warnings(&mut ann.sock, |w| w.len() == 1).await;
+    assert_eq!(told[0].device_id, first_keys.id());
+    assert_eq!(
+        (told[0].device_name.as_str(), told[0].pending),
+        ("Recovered", false)
+    );
+    let mut second = Sock::open(&server, &home).await;
+    done(second.recover(&ann.keys.sibling(), false).await);
+    warnings(&mut ann.sock, |w| w.len() == 2).await;
+    assert_eq!(warnings(&mut first, |w| w.len() == 1).await.len(), 1);
+    assert_eq!(server.count("devices").await, 3);
+
+    // A device that was away hears it when it comes back.
+    let mut back = Sock::open(&server, &home).await;
+    done(back.authenticate(&ann.keys).await);
+    warnings(&mut back, |w| w.len() == 2).await;
+
+    // Removing a recovered device ends its warning.
+    done(ann.call(revoke_device(&first_keys)).await);
+    warnings(&mut ann.sock, |w| w.len() == 1).await;
+
+    let noted: i64 = server
+        .app
+        .db
+        .read(|c| {
+            let sql = "SELECT count(*) FROM audit_log WHERE who = 'ann' AND what = 'signed in with a recovery kit'";
+            Ok(c.query_row(sql, [], |row| row.get(0))?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(noted, 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recovery_can_sign_every_other_device_out_within_the_device_limit() {
+    let server = Server::start().await;
+    let home = server.org("home").await;
+    server
+        .set(
+            &home,
+            &[(keys::SECURITY_DEVICES_PER_MEMBER, Value::Number(1))],
+        )
+        .await;
+    let mut ann = server.join(&home, &home.code, "ann").await;
+    let mut sock = Sock::open(&server, &home).await;
+    let reply = sock.recover(&ann.keys.sibling(), false).await;
+    refused(&reply, E::Policy);
+    let new = ann.keys.sibling();
+    done(sock.recover(&new, true).await);
+
+    // Both ways a removed device finds out say what happened and what to do, at once and ever after.
+    let says = |body: &Body| match body {
+        Body::Error(error) if error.code() == E::Recovery => Some(error.message.clone()),
+        _ => None,
+    };
+    let told = ann.sock.push(says).await;
+    assert_eq!(
+        told,
+        "Someone signed in as you with your recovery kit and signed this device out. If that wasn't you, ask an admin \
+         of home to suspend your account now."
+    );
+    ann.sock.closed().await;
+    for _ in 0..2 {
+        let mut back = Sock::open(&server, &home).await;
+        refused(&back.resume(&ann.token).await, E::Unauthenticated);
+        let reply = back.authenticate(&ann.keys).await;
+        assert_eq!(says(&reply), Some(told.clone()), "{reply:?}");
+    }
+    // A device its owner removed is only told it is out.
+    let mut again = Sock::open(&server, &home).await;
+    done(again.authenticate(&new).await);
+    done(again.call(revoke_device(&new)).await);
+    again.closed().await;
+    let mut back = Sock::open(&server, &home).await;
+    refused(&back.authenticate(&new).await, E::Unauthenticated);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recovery_waits_for_an_admin_where_new_devices_do() {
+    let server = Server::start().await;
+    let home = server.org("home").await;
+    let [mut owner, mut bob] = server.people(&home, ["olga", "bob"]).await;
+    server
+        .set(
+            &home,
+            &[
+                (keys::SECURITY_DEVICE_APPROVAL, Value::Flag(true)),
+                (keys::SECURITY_DEVICES_PER_MEMBER, Value::Number(1)),
+            ],
+        )
+        .await;
+    let new = bob.keys.sibling();
+    let mut sock = Sock::open(&server, &home).await;
+    let reply = sock.recover(&new, true).await;
+    assert!(matches!(reply, Body::JoinPending(_)), "{reply:?}");
+    // Until an admin decides, nothing is signed out, and the owner of the account hears of it.
+    let told = warnings(&mut bob.sock, |w| w.len() == 1).await;
+    assert!(told[0].pending);
+    done(bob.call(list_devices()).await);
+    let request = owner
+        .sock
+        .push(|body| match body {
+            Body::JoinRequests(list) => list.requests.first().cloned(),
+            _ => None,
+        })
+        .await;
+    assert!(request.recovery);
+    assert_eq!(request.username, "bob");
+    done(
+        owner
+            .call(Ask::AnswerJoinRequest(protocol::AnswerJoinRequest {
+                request_id: request.request_id,
+                accept: true,
+            }))
+            .await,
+    );
+    bob.sock
+        .push(|body| (code(body) == Some(E::Recovery)).then_some(()))
+        .await;
+    let accepted = sock
+        .push(|body| match body {
+            Body::JoinDecided(decided) => Some(decided.accepted),
+            _ => None,
+        })
+        .await;
+    assert!(accepted);
+    done(sock.authenticate(&new).await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recovery_is_limited_by_address_and_by_account_once_proven() {
+    let server = Server::with(Rates {
+        recover_account: per_hour(1),
+        ..open_rates()
+    })
+    .await;
+    let home = server.org("home").await;
+    let [ann, bob] = server.people(&home, ["ann", "bob"]).await;
+    // Anyone in the org knows ann's public key: without her private one, it can't use up her tries.
+    for _ in 0..3 {
+        let mut sock = Sock::open(&server, &home).await;
+        let mut request = sock.recovery(&ann.keys.sibling(), false);
+        flip(&mut request.proof, 0);
+        refused(&sock.call(Ask::Recover(request)).await, E::BadSignature);
+    }
+    for (keys, refusal) in [
+        (&ann.keys, None),
+        (&ann.keys, Some(E::RateLimited)),
+        (&bob.keys, None),
+    ] {
+        let mut sock = Sock::open(&server, &home).await;
+        let reply = sock.recover(&keys.sibling(), false).await;
+        assert_eq!(code(&reply), refusal, "{reply:?}");
+    }
+
+    let server = Server::with(Rates {
+        recover: per_hour(1),
+        ..open_rates()
+    })
+    .await;
+    let home = server.org("home").await;
+    for refusal in [E::Unauthenticated, E::RateLimited] {
+        let mut sock = Sock::open(&server, &home).await;
+        refused(&sock.recover(&Keys::new(), false).await, refusal);
     }
 }

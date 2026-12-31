@@ -9,7 +9,7 @@ use rusqlite::{Connection, params};
 use crate::app::App;
 use crate::members::Newcomer;
 use crate::session::Session;
-use crate::{Error, Reply, approvals, audit, conversations, policy};
+use crate::{Error, Reply, approvals, audit, conversations, policy, recovery};
 
 /// Adds a certified device, within the org's limit. Call inside the sign-up's or link's transaction.
 pub(crate) fn insert(
@@ -19,7 +19,7 @@ pub(crate) fn insert(
     who: &Newcomer,
     now: i64,
 ) -> Result<(), Error> {
-    check_room(c, org, user, &who.device)?;
+    check_room(c, org, user, &who.device, false)?;
     // Signing in records when it was last seen, if the org keeps that.
     c.execute(
         "INSERT INTO devices (id, user_id, org_id, cert, name, platform, created_at, last_seen_at, key)
@@ -38,19 +38,21 @@ pub(crate) fn insert(
     Ok(())
 }
 
-/// Whether the member may have one more device, and this one is new. Those waiting for approval count.
+/// Whether the member may have one more device, and this one is new. Those waiting for approval count; those signed
+/// in don't when they are `leaving` for this one.
 pub(crate) fn check_room(
     c: &Connection,
     org: [u8; 16],
     user: [u8; 16],
     device: &[u8; 32],
+    leaving: bool,
 ) -> Result<(), Error> {
     let (held, known): (i64, bool) = c.query_row(
-        "SELECT (SELECT count(*) FROM devices WHERE user_id = ?1 AND revoked_at IS NULL)
+        "SELECT (SELECT count(*) FROM devices WHERE user_id = ?1 AND revoked_at IS NULL AND NOT ?3)
               + (SELECT count(*) FROM approvals WHERE user_id = ?1),
                 EXISTS (SELECT 1 FROM devices WHERE id = ?2)
              OR EXISTS (SELECT 1 FROM approvals WHERE device_id = ?2)",
-        params![user, device],
+        params![user, device, leaving],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     if known {
@@ -124,6 +126,7 @@ async fn remove(app: &Arc<App>, s: &Session, device: [u8; 32]) -> Result<(), Err
         .await?;
     if waited {
         app.lobby.decided(&device, false);
+        recovery::warn(app, user).await?;
         return approvals::tell_admins(app, org).await;
     }
     app.registry.push_device(
@@ -131,6 +134,7 @@ async fn remove(app: &Arc<App>, s: &Session, device: [u8; 32]) -> Result<(), Err
         server_frame::Body::DeviceRevoked(device.to_vec().into()),
     );
     app.registry.close_device(&device);
+    recovery::warn(app, user).await?;
     conversations::devices_changed(app, org, user).await
 }
 

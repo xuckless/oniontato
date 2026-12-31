@@ -145,19 +145,27 @@ fn show(secret: &[u8; CODE_BYTES]) -> Zeroizing<String> {
     code
 }
 
+/// The characters of a typed code as they are meant: any case, no spaces or dashes, the letters that look like digits
+/// taken for them.
+fn typed(code: &str) -> Zeroizing<Vec<u8>> {
+    let mut read = Zeroizing::new(Vec::with_capacity(code.len()));
+    read.extend(
+        code.bytes()
+            .filter(|b| !b.is_ascii_whitespace() && *b != b'-')
+            .map(|b| match b.to_ascii_uppercase() {
+                b'O' => b'0',
+                b'I' | b'L' => b'1',
+                other => other,
+            }),
+    );
+    read
+}
+
 /// What a typed code stands for; None: mistyped.
 fn read(code: &str) -> Option<Zeroizing<[u8; CODE_BYTES]>> {
-    let mut symbols = Zeroizing::new(Vec::with_capacity(code.len()));
-    for b in code.bytes() {
-        if b.is_ascii_whitespace() || b == b'-' {
-            continue;
-        }
-        let b = match b.to_ascii_uppercase() {
-            b'O' => b'0',
-            b'I' | b'L' => b'1',
-            other => other,
-        };
-        symbols.push(ALPHABET.iter().position(|&a| a == b)? as u8);
+    let mut symbols = typed(code);
+    for c in symbols.iter_mut() {
+        *c = ALPHABET.iter().position(|a| a == c)? as u8;
     }
     if symbols.len() != SYMBOLS || syndromes(&symbols) != (0, 0) || symbols[DATA - 1] & 3 != 0 {
         return None;
@@ -208,6 +216,13 @@ fn encoded(accounts: Vec<KitAccount>) -> crate::Result<Zeroizing<Vec<u8>>> {
         return Err(crate::Error::InvalidInput("too much for one kit"));
     }
     Ok(Zeroizing::new(kit.encode_to_vec()))
+}
+
+/// Whether `typed` is the group at `index` of this code, as it is read: how the app checks that it was written down.
+pub fn code_group_is(code: &str, index: usize, group: &str) -> bool {
+    code.split('-')
+        .nth(index)
+        .is_some_and(|shown| typed(shown)[..] == typed(group)[..])
 }
 
 /// A new kit: the code to write down, and the file. The code is kept nowhere.
@@ -439,6 +454,21 @@ mod tests {
             ] {
                 assert_eq!(read(&typed).map(|s| *s), Some(secret), "{name}");
             }
+        }
+    }
+
+    #[test]
+    fn a_group_typed_back() {
+        let code = show(&SECRET);
+        for (name, index, group, right) in [
+            ("as shown", 1, "4CSM", true),
+            ("small, spaced, O for zero", 0, " 6o rk ", true),
+            ("another group", 0, "4CSM", false),
+            ("part of it", 1, "4CS", false),
+            ("nothing", 1, "", false),
+            ("no such group", 7, "", false),
+        ] {
+            assert_eq!(code_group_is(&code, index, group), right, "{name}");
         }
     }
 

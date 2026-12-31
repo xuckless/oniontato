@@ -33,11 +33,14 @@ pub struct Rates {
     /// Per address.
     pub hello: Rate,
     pub register: Rate,
+    pub recover: Rate,
     pub link_open: Rate,
     /// Per account: every signed-in request.
     pub requests: Rate,
     /// Per account.
     pub invites: Rate,
+    /// Per account, counted once its recovery kit's proof holds.
+    pub recover_account: Rate,
     pub search: Rate,
     pub key_claims: Rate,
     pub uploads: Rate,
@@ -51,6 +54,8 @@ impl Default for Rates {
         Self {
             hello: per_minute(120),
             register: per_hour(10),
+            recover: per_hour(10),
+            recover_account: per_hour(10),
             link_open: per_hour(30),
             requests: per_minute(1200),
             invites: per_hour(60),

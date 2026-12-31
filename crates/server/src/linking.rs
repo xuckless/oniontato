@@ -138,7 +138,7 @@ pub async fn link_offer(app: &Arc<App>, s: &Session, req: protocol::LinkOffer) -
             };
             let pending = policy::load(c, org)?.flag(keys::SECURITY_DEVICE_APPROVAL);
             if pending {
-                devices::check_room(c, org, user, &who.device)?;
+                devices::check_room(c, org, user, &who.device, false)?;
                 approvals::insert(c, org, Some(user), &who, now)?;
             } else {
                 devices::insert(c, org, user, &who, now)?;

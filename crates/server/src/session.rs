@@ -16,7 +16,7 @@ use crate::app::{App, random};
 use crate::limits::{per_hour, subject};
 use crate::members::Newcomer;
 use crate::tls::CertHash;
-use crate::{Error, approvals, audit, devices, invites, jobs, members, orgs, policy};
+use crate::{Error, approvals, audit, devices, invites, jobs, members, orgs, policy, recovery};
 
 /// Who is asking.
 #[derive(Clone, Debug)]
@@ -75,7 +75,12 @@ pub(crate) fn new_secret<const N: usize>() -> Result<String, Error> {
     Ok(URL_SAFE_NO_PAD.encode(random::<N>()?))
 }
 
-fn auth_valid(app: &App, greeting: &Greeting, device_key: &[u8], signature: &[u8]) -> bool {
+pub(crate) fn auth_valid(
+    app: &App,
+    greeting: &Greeting,
+    device_key: &[u8],
+    signature: &[u8],
+) -> bool {
     let parts: [&[u8]; 4] = [
         &app.key.id(),
         &greeting.org,
@@ -152,7 +157,7 @@ pub(crate) async fn hello(
 }
 
 /// Stops an address that keeps failing to sign in, and counts this attempt if it fails.
-async fn guarded<T>(
+pub(crate) async fn guarded<T>(
     app: &App,
     org: [u8; 16],
     address: IpAddr,
@@ -177,7 +182,7 @@ async fn guarded<T>(
 }
 
 /// A session as it was just made or found, with what the reply needs.
-struct Issued {
+pub(crate) struct Issued {
     token: String,
     signed: SignedIn,
     user: members::UserRow,
@@ -193,7 +198,7 @@ pub(crate) enum Entry {
 }
 
 impl Issued {
-    fn entry(self, app: &App) -> Entry {
+    pub(crate) fn entry(self, app: &App) -> Entry {
         let mut me = self.user.wire(app);
         me.online = self.policy.flag(keys::MESSAGES_PRESENCE);
         let reply = protocol::Session {
@@ -210,7 +215,7 @@ impl Issued {
 }
 
 /// Refuses an app older than the org takes. With no minimum the app doesn't say its version, and isn't asked.
-fn check_version(policy: &Policy, said: &str) -> Result<(), Error> {
+pub(crate) fn check_version(policy: &Policy, said: &str) -> Result<(), Error> {
     let least = policy.text(keys::SECURITY_MIN_CLIENT_VERSION);
     if !least.is_empty() && version(said) < version(&least) {
         return Err(Error::new(
@@ -222,7 +227,7 @@ fn check_version(policy: &Policy, said: &str) -> Result<(), Error> {
 }
 
 /// Makes a session. Call inside the sign-in's transaction.
-fn issue(
+pub(crate) fn issue(
     c: &Connection,
     org: [u8; 16],
     device: [u8; 32],
@@ -310,7 +315,7 @@ pub(crate) async fn authenticate(
                     {
                         Ok(Some(issue(c, org, device, address, now, token)?))
                     }
-                    _ => Err(Error::unauthenticated("This device is not signed up.")),
+                    _ => Err(recovery::why_gone(c, org, &device)?),
                 }
             })
             .await?;

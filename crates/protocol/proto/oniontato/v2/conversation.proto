@@ -60,7 +60,12 @@ message DeleteConversation { bytes conversation_id = 1; }                       
 // Every active device of every member: what the MLS group's leaves must become.
 message GetConversationDevices { bytes conversation_id = 1; bytes after = 2; }  // after: the last device id received
 message ConversationDevices {
-  message One { bytes user_id = 1; bytes account_key = 2; DeviceCert device = 3; }
+  message One {
+    bytes user_id = 1;
+    bytes account_key = 2;
+    DeviceCert device = 3;
+    bool recovery = 4;           // it came with a recovery kit
+  }
   bytes conversation_id = 1;
   repeated One devices = 2;
   uint64 epoch = 3;

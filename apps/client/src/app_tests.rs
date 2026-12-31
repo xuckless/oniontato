@@ -214,6 +214,23 @@ fn notifications_say_no_more_than_allowed(cx: &mut TestAppContext) {
         let last = posted.last().map(|n| (n.title.as_ref(), n.body.as_ref()));
         assert_eq!(last, Some((title, body)), "{org} {show} {privacy:?}");
     }
+    // Being read in the window in front: nothing is posted.
+    let open_there = |unread| {
+        let mut state = state("full", true, Privacy::Standard, unread);
+        state.route = Route::Org {
+            account: home(),
+            page: OrgPage::Conversation(Id([11; 16])),
+        };
+        state
+    };
+    screen.show(open_there(20));
+    screen.draw();
+    let posted = screen.cx.platform().shown_system_notifications().len();
+    screen.show(open_there(21));
+    assert_eq!(
+        screen.cx.platform().shown_system_notifications().len(),
+        posted
+    );
 }
 
 /// The member panel offers exactly what the server would let this person do (`RIGHTS` in its conversations.rs).

@@ -525,3 +525,54 @@ fn what_happens_during_the_call_is_told_in_its_window(cx: &mut TestAppContext) {
     screen.click("Dismiss");
     assert_eq!(screen.taken(), [Action::DismissNotice(2)]);
 }
+
+/// A message read in the call window's chat is read: it rings nowhere else.
+#[gpui::test]
+fn what_is_read_beside_the_call_counts_as_watched(cx: &mut TestAppContext) {
+    let general = Id([10; 16]);
+    let unread = |count: u32| {
+        let mut state = in_call(CallPhase::Connecting, |_| {});
+        let account = Arc::make_mut(&mut state.accounts[0]);
+        for c in account.conversations.iter_mut().filter(|c| c.id == general) {
+            c.unread = count;
+        }
+        state
+    };
+    // The main window stands at the org, not in the conversation.
+    let mut app = open(cx, unread(0), WIDE);
+    let (mut call, _media) = call_window(cx, unread(0));
+    let posted = |call: &mut Screen| call.cx.platform().shown_system_notifications().len();
+    let read = mine(OrgAction::MarkRead(general));
+    // What is done first, whether the message that follows rings, and whether the chat marks it read.
+    type Before = fn(&mut Screen, &mut Screen);
+    let rows: [(&str, Before, bool, bool); 4] = [
+        ("no chat", |_, _| {}, true, false),
+        ("chat open", |call, _| call.click("Chat"), false, true),
+        (
+            "another window in front",
+            |_, app| app.cx.update(|window, _| window.activate_window()),
+            true,
+            false,
+        ),
+        (
+            "chat closed again",
+            |call, _| {
+                call.cx.update(|window, _| window.activate_window());
+                call.cx.run_until_parked();
+                call.click("Hide chat");
+            },
+            true,
+            false,
+        ),
+    ];
+    for (count, (what, before, rings, marks)) in (1..).zip(rows) {
+        before(&mut call, &mut app);
+        call.draw();
+        call.taken();
+        let already = posted(&mut call);
+        call.show(unread(count));
+        call.draw();
+        assert_eq!(posted(&mut call) > already, rings, "{what}");
+        assert_eq!(call.taken().contains(&read), marks, "{what}");
+    }
+}

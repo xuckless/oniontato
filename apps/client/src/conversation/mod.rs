@@ -8,7 +8,7 @@ mod messages;
 mod settings;
 mod timeline;
 
-use std::path::PathBuf;
+use std::{collections::HashMap, path::PathBuf};
 
 use oniontato_client_core::{
     AccountId, Action, AppState, Id,
@@ -17,7 +17,7 @@ use oniontato_client_core::{
 };
 use oniontato_ui_kit::{empty_state, text::now_ms};
 use parallax::{
-    gpui::{DismissEvent, Subscription},
+    gpui::{DismissEvent, EntityId, Global, Subscription},
     prelude::*,
     widgets::text_field::{Chord, Command, TextField, TextFieldEvent, Unit},
 };
@@ -26,6 +26,18 @@ pub use create::open_create_dialog;
 pub use messages::REACTIONS;
 
 use crate::{app::ONE_PANE, store};
+
+/// The conversations someone is looking at: what each pane shows while its window is the active one.
+#[derive(Default)]
+struct Watched(HashMap<EntityId, (AccountId, Id)>);
+
+impl Global for Watched {}
+
+/// Whether what arrives in this conversation is being read as it comes.
+pub fn watched(account: AccountId, conversation: Id, cx: &App) -> bool {
+    cx.try_global::<Watched>()
+        .is_some_and(|w| w.0.values().any(|seen| *seen == (account, conversation)))
+}
 
 pub fn init(cx: &mut App) {
     parallax_rich_text::init(cx);
@@ -154,6 +166,11 @@ impl ConversationPane {
                 pane.update(cx, |pane, cx| pane.changed(window, cx)).ok();
             });
         });
+        let shown = cx.entity_id();
+        cx.on_release(move |_, cx| {
+            cx.default_global::<Watched>().0.remove(&shown);
+        })
+        .detach();
         let mut pane = Self {
             host: Host::Page,
             account,
@@ -210,6 +227,12 @@ impl ConversationPane {
     fn changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let state = store::state(cx);
         cx.notify();
+        let (shown, here) = (cx.entity_id(), (self.account, self.conversation));
+        let watched = &mut cx.default_global::<Watched>().0;
+        match window.is_window_active() {
+            true => watched.insert(shown, here),
+            false => watched.remove(&shown),
+        };
         let Some(account) = account_in(&state, self.account) else {
             return;
         };

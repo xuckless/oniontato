@@ -39,6 +39,11 @@ unused-allowed-license = "allow"
 exceptions = [
     # The fonts built into Parallax.
     { crate = "parallax", allow = ["OFL-1.1"] },
+    # Permissive, approved by the owner for these crates only.
+    { crate = "webpki-roots", allow = ["CDLA-Permissive-2.0"] },
+    { crate = "mozjpeg", allow = ["IJG"] },
+    { crate = "mozjpeg-sys", allow = ["IJG"] },
+    { crate = "ksni", allow = ["Unlicense"] },
     { crate = "oniontato-server", allow = ["AGPL-3.0-only"] },
     { crate = "oniontato-relay", allow = ["AGPL-3.0-only"] },
     # Tests only, never shipped.

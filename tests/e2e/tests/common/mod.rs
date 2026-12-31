@@ -4,7 +4,14 @@
 
 pub mod meddler;
 
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
+    time::Duration,
+};
 
 use futures::StreamExt as _;
 use oniontato_admin_api::{
@@ -277,12 +284,25 @@ pub async fn admin_at<T: Proto + Default>(
     }
 }
 
+/// A port nobody listens on, to be bound a little later. Tests run as many processes at once, so each port is
+/// reserved by holding a second one for as long as the process lives. Both are below those the system hands out by
+/// itself (from 32768), which any connection could take in between.
 pub fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    const PORTS: u16 = 10_000;
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    loop {
+        // Where to start looking differs from process to process, so that few are tried twice.
+        let at = std::process::id() * 16 + NEXT.fetch_add(1, Ordering::Relaxed);
+        let port = PORTS + u16::try_from(at % u32::from(PORTS)).unwrap();
+        let Ok(reserved) = std::net::TcpListener::bind(("127.0.0.1", port + PORTS)) else {
+            continue;
+        };
+        let tcp = std::net::TcpListener::bind(("127.0.0.1", port));
+        if tcp.is_ok() && std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok() {
+            std::mem::forget(reserved);
+            return port;
+        }
+    }
 }
 
 /// A client's engine over this folder, as a restart finds it.

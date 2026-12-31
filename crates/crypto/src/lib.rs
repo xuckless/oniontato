@@ -7,6 +7,7 @@
 mod account;
 mod group;
 mod identity;
+mod recovery;
 mod seal;
 mod store;
 #[cfg(test)]
@@ -15,7 +16,8 @@ mod tests;
 pub use account::{Identity, LinkStart, NewAccount};
 pub use group::{CallRoute, PendingCommit, Received};
 pub use identity::{safety_number, verify_server_hello};
-pub use seal::{CHUNK_OVERHEAD, CallKey, FileKey};
+pub use recovery::{KIT_MOST, KitAccount, KitError, code_group_is, open_kit, seal_kit};
+pub use seal::{CHUNK_OVERHEAD, CallKey, FileKey, passphrase_open, passphrase_seal};
 pub use store::{Core, Record, RecordMutation};
 
 /// A device the server lists in a conversation, with the account that certified it.

@@ -39,6 +39,7 @@ enum ErrorCode {
   ERROR_CODE_POLICY = 15;        // An org setting forbids it; `setting` names which.
   ERROR_CODE_STALE_EPOCH = 16;   // Another commit won: apply it, then try again.
   ERROR_CODE_QUOTA = 17;
+  ERROR_CODE_RECOVERY = 18;      // A recovery kit signed this device out; `message` says what to do.
 }
 
 message Error {

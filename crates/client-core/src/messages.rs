@@ -16,6 +16,7 @@ use crate::{
     db::{Row, Table},
     event::Change,
     features::files,
+    gone,
     state::{Aside, AsideKind, Body, CallOutcome, Delivery, File, Message, Older, Transfer},
 };
 
@@ -347,12 +348,10 @@ fn drop_files(ctx: &Ctx, message: &Stored) -> Result<(), Error> {
     };
     for attachment in text.attachments {
         if let Some(path) = ctx.db.read(Table::LocalFiles, &attachment.file_id)? {
-            match std::fs::remove_file(String::from_utf8_lossy(&path).as_ref()) {
-                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                    return Err(error.into());
-                }
-                _ => ctx.db.remove(Table::LocalFiles, &attachment.file_id)?,
-            }
+            // One that is open in another program goes at a later start.
+            let path = PathBuf::from(String::from_utf8_lossy(&path).as_ref());
+            gone::delete(&ctx.dir, &[path]);
+            ctx.db.remove(Table::LocalFiles, &attachment.file_id)?;
         }
         ctx.db.remove(Table::Files, &attachment.file_id)?;
     }

@@ -7,21 +7,24 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use oniontato_admin_api::{Invites, ServerConfig};
+use oniontato_admin_api::{Invites, MemberRow, ServerConfig};
 use oniontato_policy::{Value, keys};
-use oniontato_ui_kit::testing::{self, Screen};
-use parallax::gpui::{Entity, TestAppContext, px, size};
+use oniontato_ui_kit::{
+    testing::{self, Screen},
+    text::KIT_RESTORE,
+};
+use parallax::gpui::{self, Entity, TestAppContext, px, size};
 use tempfile::TempDir;
 
 use crate::{
     backups::Restore,
     computer::{Awake, Computer},
-    dashboard::{Dashboard, Data, Load, Shown},
+    dashboard::{Dashboard, Data, Load, Page, Shown},
     leave::{Choice, Ending, Leave},
     letin::Setup,
     server::{
         Here, Link, Then,
-        tests::{own_folder, until},
+        tests::{attached, own_folder, seen, until},
     },
     settings::{NETWORK_RISK, PLAIN_BACKUP_RISK, PLAIN_HTTP_RISK, WAYS_IN},
 };
@@ -511,4 +514,28 @@ fn restores(app: &mut Window, here: &Here, key: &str) {
     });
     assert!(chosen.is_dir());
     app.loaded("the backups");
+}
+
+/// Restoring a member whose account a stolen kit opened lets the thief back in: said where it is done.
+#[gpui::test]
+fn a_member_whose_kit_was_used_is_marked(cx: &mut TestAppContext) {
+    let mut app = Window::open(Err("no server here".into()), cx);
+    for kit_used in [true, false] {
+        app.dashboard.update(&mut app.screen.cx, |dashboard, cx| {
+            dashboard.link = Link::Up {
+                host: attached("http://127.0.0.1:1"),
+                seen: seen(),
+            };
+            dashboard.page = Page::Members;
+            dashboard.load = Load::Ready(Data::Members(vec![MemberRow {
+                username: "ann".into(),
+                suspended: kit_used,
+                kit_used,
+                ..Default::default()
+            }]));
+            cx.notify();
+        });
+        app.screen.draw();
+        assert_eq!(app.screen.says(KIT_RESTORE), kit_used, "{kit_used}");
+    }
 }

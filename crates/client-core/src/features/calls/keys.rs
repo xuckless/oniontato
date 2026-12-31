@@ -286,6 +286,7 @@ mod tests {
                 user_id: vec![user; 16].into(),
                 account_key: account.account_key.into(),
                 device: Some(account.device.clone()),
+                recovery: false,
             };
             Self {
                 device: account.device.device_id.to_vec(),

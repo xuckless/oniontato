@@ -10,8 +10,8 @@ use crate::{
     features::FeatureEvent,
     join::Joined,
     state::{
-        Account, Aside, Connection, Conversation, Join, Keeps, Link, LocalSettings, Lock, Member,
-        Message, Older,
+        Account, Aside, Connection, Conversation, Join, Keeps, KitStatus, KitStep, Link,
+        LocalSettings, Lock, Member, Message, Older, RecoveryWarning,
     },
 };
 
@@ -34,6 +34,8 @@ pub(crate) enum Event {
         text: String,
         problem: bool,
     },
+    Kit(KitStatus),
+    KitStep(KitStep),
     Join(Join),
     Link(Link),
     Lock(Lock),
@@ -47,6 +49,12 @@ pub(crate) enum Event {
 pub(crate) enum Change {
     Removed,
     Connection(Connection),
+    Recoveries(Vec<RecoveryWarning>),
+    /// The person said this use of their kit was them.
+    RecoveryAnswered {
+        device: Vec<u8>,
+        at: i64,
+    },
     Org {
         name: String,
         icon: Option<Arc<[u8]>>,

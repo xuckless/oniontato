@@ -32,6 +32,7 @@ pub mod orgs;
 pub mod policy;
 pub mod portmap;
 pub mod reach;
+pub mod recovery;
 pub mod reports;
 pub mod roles;
 pub mod session;

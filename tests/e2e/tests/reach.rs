@@ -7,7 +7,10 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use common::{PATIENCE, Person, Seat, Server, free_port, lan, read_invite, readdressed};
+use common::{
+    PATIENCE, Person, Seat, Server, free_port, kit_file, lan, make_kit, read_invite, readdressed,
+    use_kit,
+};
 use futures::{SinkExt as _, StreamExt as _};
 use mainline::{Dht, MutableItem, SigningKey, Testnet};
 use oniontato_admin_api::Direct;
@@ -486,6 +489,32 @@ async fn a_server_that_moved_is_found_again() {
     })
     .await;
     a_file_arrives(&ben, &ann, ["ben", "ann"], "found you").await;
+}
+
+/// A kit holds where to look too: every address in it can be out of date.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kit_finds_a_server_that_has_moved_since_it_was_made() {
+    let network = Network::new();
+    let mut server = Server::start().await;
+    server.org("home").await;
+    let first = network.opened(&mut server).await;
+    let link = server.invite("home").await;
+    let directory = read_invite(&link).directory.expect("where to look");
+    network.has(&directory, &first).await;
+    let mut ann = Seat::new("ann", link).await;
+    let (_dir, path) = kit_file();
+    let code = make_kit(&ann.person, &path).await;
+    ann.person.stop();
+
+    let second = network.opened(&mut server).await;
+    network.has(&directory, &second).await;
+    let new = Person::new("ann");
+    let account = use_kit(&new, &path, &code, false).await[0];
+    new.until("being signed in where the server is now", |s| {
+        let a = s.accounts.iter().find(|a| a.id == account)?;
+        (a.connection == Connection::Online).then_some(())
+    })
+    .await;
 }
 
 /// At the private level the app asks nobody where the server went until the person says so.

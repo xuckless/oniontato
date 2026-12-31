@@ -6,11 +6,11 @@ use oniontato_client_core::{
     AccountId, Action, Id, fixtures,
     state::{
         Account, AppState, Connection, ConversationKind, Join, Keeps, Link, Member, Membership,
-        OrgPage, Privacy, Role, Route,
+        OrgPage, Privacy, RecoveryWarning, Role, Route,
     },
 };
 use oniontato_policy::{Value, keys};
-use oniontato_ui_kit::text::{READABLE_WARNING, SESSION_ONLY};
+use oniontato_ui_kit::text::{KIT_RESTORE, READABLE_WARNING, SESSION_ONLY};
 use parallax::gpui::{self, TestAppContext};
 use parallax_permissions::PermissionAnswer;
 
@@ -487,6 +487,53 @@ fn what_the_org_says_of_people_and_devices_shows(cx: &mut TestAppContext) {
     // The org's least level counts, whatever the person chose.
     screen.click("Privacy and retention");
     assert!(screen.says("don't see your IP address"));
+}
+
+/// What an admin and the person are told about recovery kits.
+#[gpui::test]
+fn what_is_said_about_recovery_kits_shows(cx: &mut TestAppContext) {
+    let ana = Id([2; 16]);
+    let state = |page: OrgPage, kit: bool| {
+        let mut state = administered(page);
+        let account = Arc::make_mut(&mut state.accounts[0]);
+        account.members.entry(ana).and_modify(|m| {
+            (m.suspended, m.kit_used) = (kit, kit);
+        });
+        account.join_requests[0].member = Some(ana);
+        account.join_requests[0].recovery = kit;
+        account.recoveries = vec![RecoveryWarning {
+            device_id: vec![9; 32],
+            device_name: "Stranger".into(),
+            at: 0,
+            pending: !kit,
+        }];
+        state
+    };
+    let mut screen = open(cx, state(OrgPage::People, true), WIDE);
+    screen.tall();
+    // What a page says, and whether only where a kit was used.
+    for (page, line, with_kit) in [
+        (OrgPage::Profile(ana), KIT_RESTORE, true),
+        (
+            OrgPage::People,
+            "asks for a new device, with a recovery kit",
+            true,
+        ),
+        // A request that waits can't be answered as one's own.
+        (OrgPage::Home, "This was me", true),
+        (OrgPage::Home, "Someone asks to sign in as you", false),
+    ] {
+        for kit in [true, false] {
+            screen.show(state(page.clone(), kit));
+            screen.draw();
+            assert_eq!(
+                screen.says(line),
+                kit == with_kit,
+                "{line}, {kit}: {:#?}",
+                screen.words()
+            );
+        }
+    }
 }
 
 /// macOS may ask the person before it hands out the key: there is a window that says what it waits for.

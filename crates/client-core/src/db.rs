@@ -127,8 +127,8 @@ impl Table {
 pub(crate) struct Db {
     conn: Arc<Mutex<Connection>>,
     cipher: Arc<XChaCha20Poly1305>,
-    /// Keeps another program from updating the file while it is open.
-    _held: Option<Arc<File>>,
+    /// The lock on a database on disk: keeps another program from updating it while it is open.
+    held: Arc<Mutex<Option<File>>>,
 }
 
 fn storage(error: impl std::fmt::Display) -> Error {
@@ -163,7 +163,7 @@ impl Db {
             Opened::OnTrial(trial) => trial.passed().map_err(storage)?,
         };
         let conn = Connection::open(path).map_err(storage)?;
-        Self::with(conn, key, Some(Arc::new(held)))
+        Self::with(conn, key, Some(held))
     }
 
     /// For an account that leaves no trace: nothing of it reaches the disk, temporary tables included.
@@ -175,7 +175,7 @@ impl Db {
         Self::with(conn, key, None)
     }
 
-    fn with(conn: Connection, key: &[u8; 32], held: Option<Arc<File>>) -> Result<Self, Error> {
+    fn with(conn: Connection, key: &[u8; 32], held: Option<File>) -> Result<Self, Error> {
         conn.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))
             .map_err(storage)?;
         // What waits to be sent is promised to the person, also through a power cut: the log is synced at every
@@ -189,8 +189,25 @@ impl Db {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             cipher: Arc::new(cipher),
-            _held: held,
+            held: Arc::new(Mutex::new(held)),
         })
+    }
+
+    /// Lets go of a database's files, in every clone at once: Windows deletes nothing that is held, and a task asked
+    /// to end has not ended yet. What still asks finds an empty database. One in memory has no files and stays.
+    pub(crate) fn close(&self) {
+        let held = self
+            .held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if held.is_none() {
+            return;
+        }
+        match Connection::open_in_memory() {
+            Ok(empty) => drop(std::mem::replace(&mut *self.lock(), empty)),
+            Err(error) => log::error!("closing a database: {error}"),
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, Connection> {

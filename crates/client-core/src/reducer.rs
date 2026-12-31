@@ -8,8 +8,8 @@ use crate::{
     event::{Change, Event},
     features,
     state::{
-        Account, AppState, AsideKind, Conversation, ConversationKind, Join, Link, Lock, Member,
-        Message, Notice, Older, OrgPage, Route, Timeline, Trust,
+        Account, AppState, AsideKind, Conversation, ConversationKind, Join, KitEvent, KitStep,
+        Link, Lock, Member, Message, Notice, Older, OrgPage, Route, Timeline, Trust,
     },
 };
 
@@ -60,6 +60,7 @@ pub(crate) fn act(state: &mut AppState, action: &Action) {
         Action::Lock => {
             *state = AppState {
                 lock: Lock::Locked,
+                kit: std::mem::take(&mut state.kit),
                 settings: std::mem::take(&mut state.settings),
                 ..AppState::default()
             };
@@ -78,7 +79,18 @@ pub(crate) fn act(state: &mut AppState, action: &Action) {
             }
         }
         Action::CancelLink => state.link = Link::Idle,
+        Action::PostponeKit => state.kit = state.kit.after(KitEvent::Later),
+        Action::RefuseKit => state.kit = state.kit.after(KitEvent::Never),
+        Action::CloseKit => state.kit_step = KitStep::Idle,
+        // Their effects say what comes of them.
+        Action::MakeKit
+        | Action::SaveKit { .. }
+        | Action::OpenKit { .. }
+        | Action::Restore { .. } => {}
         Action::Org(account, action) => {
+            if matches!(action, OrgAction::Send { .. }) {
+                state.kit = state.kit.after(KitEvent::Wrote);
+            }
             if let OrgAction::Open(page) = action {
                 state.route = Route::Org {
                     account: *account,
@@ -205,6 +217,8 @@ pub(crate) fn apply(state: &mut AppState, event: Event) {
             state.notices.drain(..extra);
         }
         // A cancelled attempt has nothing to say.
+        Event::Kit(status) => state.kit = status,
+        Event::KitStep(step) => state.kit_step = step,
         Event::Join(next) => {
             if state.join == Join::Working {
                 state.join = next;
@@ -264,6 +278,10 @@ fn apply_change(account: &mut Account, change: Change) {
     match change {
         Change::Removed | Change::Open(_) => {}
         Change::Connection(connection) => account.connection = connection,
+        Change::Recoveries(warnings) => account.recoveries = warnings,
+        Change::RecoveryAnswered { device, at } => account
+            .recoveries
+            .retain(|w| w.pending || w.device_id != device || w.at != at),
         Change::Org {
             name,
             icon,

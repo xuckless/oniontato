@@ -7,7 +7,7 @@ use oniontato_policy::Value;
 
 use crate::{
     AccountId, Id,
-    state::{AsideKind, ConversationKind, LocalSettings, OrgPage, Role, Route},
+    state::{AsideKind, ConversationKind, LocalSettings, OrgPage, Role, Route, Secret},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -47,6 +47,29 @@ pub enum Action {
     },
     ApproveLink,
     CancelLink,
+
+    // The recovery kit
+    /// Makes one and shows its code.
+    MakeKit,
+    /// Writes the file, once the two groups asked for are typed back.
+    SaveKit {
+        typed: [Secret; 2],
+        path: PathBuf,
+    },
+    PostponeKit,
+    /// Never offer it again.
+    RefuseKit,
+    /// Forgets the kit being made or used.
+    CloseKit,
+    OpenKit {
+        path: PathBuf,
+        code: Secret,
+    },
+    /// Brings back the accounts of the opened kit that aren't here.
+    Restore {
+        /// Sign every other device of each account out: lost or stolen ones.
+        sign_out_others: bool,
+    },
 
     // The app lock
     /// Sets or changes the PIN; an empty `new` removes it.
@@ -264,6 +287,12 @@ pub enum OrgAction {
     },
     ChangePolicy(Vec<(String, Value)>),
     RevokeDevice(Vec<u8>),
+    /// The person's own answer to a warning that their recovery kit was used: this device was them. Kept on this
+    /// device alone, since a thief's device could otherwise answer for them.
+    RecoveryWasMine {
+        device: Vec<u8>,
+        at: i64,
+    },
 
     // Calls
     StartCall {

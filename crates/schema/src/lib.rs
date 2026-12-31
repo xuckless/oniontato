@@ -113,6 +113,22 @@ pub fn folder(db: &Path) -> PathBuf {
     suffixed(db, ".before")
 }
 
+/// Tries a removal or a rename again for a second and a half. Windows refuses both while a virus scanner or a search
+/// indexer looks at the file, which it does right after it was written.
+pub fn persist<T>(mut what: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    let mut done = what();
+    for wait in [50, 100, 200, 400, 800] {
+        match &done {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                std::thread::sleep(Duration::from_millis(wait));
+                done = what();
+            }
+            _ => break,
+        }
+    }
+    done
+}
+
 fn suffixed(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(suffix);
@@ -120,7 +136,7 @@ fn suffixed(path: &Path, suffix: &str) -> PathBuf {
 }
 
 fn remove(path: &Path) -> std::io::Result<()> {
-    match fs::remove_file(path) {
+    match persist(|| fs::remove_file(path)) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         removed => removed,
     }
@@ -279,7 +295,7 @@ fn set_aside(conn: &Connection, db: &Path, schema: &Schema, now: i64) -> std::io
                 fs::copy(from, partial.join(name))?;
             }
         }
-        fs::rename(&partial, &into)?;
+        persist(|| fs::rename(&partial, &into))?;
         let marker = folder(db).join(MARKER);
         let half = suffixed(&marker, ".partial");
         fs::write(
@@ -287,7 +303,7 @@ fn set_aside(conn: &Connection, db: &Path, schema: &Schema, now: i64) -> std::io
             into.file_name().unwrap_or_default().as_encoded_bytes(),
         )?;
         File::options().write(true).open(&half)?.sync_all()?;
-        fs::rename(half, marker)
+        persist(|| fs::rename(&half, &marker))
     })();
     if made.is_err() {
         // The error that counts is the one above.
@@ -317,7 +333,7 @@ fn put_back(db: &Path, copy: &Path, beside: &[String]) -> std::io::Result<()> {
             let partial = suffixed(&to, ".partial");
             fs::copy(from, &partial)?;
             File::options().write(true).open(&partial)?.sync_all()?;
-            fs::rename(partial, to)?;
+            persist(|| fs::rename(&partial, &to))?;
         }
     }
     remove(&folder(db).join(MARKER))

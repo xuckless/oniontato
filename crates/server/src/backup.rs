@@ -18,6 +18,7 @@ use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{KeyInit, XChaCha20Poly1305, XNonce};
 use oniontato_admin_api::prost::Message as _;
 use oniontato_admin_api::{BackupHealth, BackupInfo, BackupPlace, BackupRow};
+use oniontato_schema::persist;
 use rusqlite::{OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
@@ -578,7 +579,7 @@ pub fn restore(
         false => data_dir.join("restoring"),
     };
     // Only a restore that was cut off leaves one.
-    match std::fs::remove_dir_all(&staging) {
+    match persist(|| std::fs::remove_dir_all(&staging)) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
         _ => {}
     }
@@ -603,7 +604,7 @@ pub fn restore(
             .collect::<io::Result<_>>()?;
         names.sort_by_key(|name| name == DATABASE);
         for name in names {
-            std::fs::rename(staging.join(&name), data_dir.join(&name))?;
+            persist(|| std::fs::rename(staging.join(&name), data_dir.join(&name)))?;
         }
         std::fs::remove_dir(staging)?;
         return Ok(None);
@@ -614,10 +615,10 @@ pub fn restore(
         .strftime("-before-restore-%Y-%m-%d-%H%M%S")
         .to_string();
     let aside = beside(data_dir, &date);
-    std::fs::rename(data_dir, &aside)?;
-    if let Err(error) = std::fs::rename(&staging, data_dir) {
-        std::fs::rename(&aside, data_dir)?;
-        std::fs::remove_dir_all(&staging)?;
+    persist(|| std::fs::rename(data_dir, &aside))?;
+    if let Err(error) = persist(|| std::fs::rename(&staging, data_dir)) {
+        persist(|| std::fs::rename(&aside, data_dir))?;
+        persist(|| std::fs::remove_dir_all(&staging))?;
         return Err(error.into());
     }
     Ok(Some(aside))

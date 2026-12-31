@@ -7,7 +7,8 @@ use oniontato_client_core::{
     action::OrgAction,
     state::{
         AppState, Aside, AsideKind, Body, CallPhase, Connection, CustomRole, Delivery, Join,
-        JoinRequest, Link, Lock, OrgPage, Report, Role, Route, Transfer,
+        JoinRequest, KitOrg, KitStatus, KitStep, Link, Lock, OrgPage, RecoveryWarning, Report,
+        Role, Route, Transfer,
     },
 };
 use oniontato_policy::{Kind, Policy, SETTINGS, Value, keys};
@@ -38,6 +39,13 @@ fn name(action: &Action) -> &'static str {
         A::ReadLinkCode { .. } => "ReadLinkCode",
         A::ApproveLink => "ApproveLink",
         A::CancelLink => "CancelLink",
+        A::MakeKit => "MakeKit",
+        A::SaveKit { .. } => "SaveKit",
+        A::PostponeKit => "PostponeKit",
+        A::RefuseKit => "RefuseKit",
+        A::CloseKit => "CloseKit",
+        A::OpenKit { .. } => "OpenKit",
+        A::Restore { .. } => "Restore",
         A::SetPin { .. } => "SetPin",
         A::Lock => "Lock",
         A::Unlock { .. } => "Unlock",
@@ -78,6 +86,7 @@ fn name(action: &Action) -> &'static str {
             O::RevokeDevice(_) => "RevokeDevice",
             O::StartCall { .. } => "StartCall",
             O::AnswerCall { .. } => "AnswerCall",
+            O::RecoveryWasMine { .. } => "RecoveryWasMine",
             O::EndCall => "EndCall",
             O::SetMicrophone(_) => "SetMicrophone",
             O::SetCamera(_) => "SetCamera",
@@ -200,12 +209,30 @@ const CALLS: [&str; 9] = [
 ];
 
 const PIN: [&str; 3] = ["SetPin", "Lock", "Unlock"];
+const KIT: [&str; 8] = [
+    "MakeKit",
+    "SaveKit",
+    "PostponeKit",
+    "RefuseKit",
+    "CloseKit",
+    "OpenKit",
+    "Restore",
+    "RecoveryWasMine",
+];
 
 #[test]
 fn no_action_is_left_out_of_every_area() {
-    let areas: [&[&str]; 6] = [&JOINING, &CONVERSATIONS, &MESSAGES, &ORG, &CALLS, &PIN];
+    let areas: [&[&str]; 7] = [
+        &JOINING,
+        &CONVERSATIONS,
+        &MESSAGES,
+        &ORG,
+        &CALLS,
+        &PIN,
+        &KIT,
+    ];
     let names: BTreeSet<_> = areas.into_iter().flatten().collect();
-    assert_eq!(names.len(), 76);
+    assert_eq!(names.len(), 84);
 }
 
 /// Acts out every row, each in a window of its own so that no view keeps what the last row did, and gives what they
@@ -215,10 +242,11 @@ fn acted(cx: &mut TestAppContext, rows: Vec<(AppState, Vec<Step>)>) -> BTreeSet<
     for (row, (state, steps)) in rows.into_iter().enumerate() {
         let long = matches!(
             &state.route,
-            Route::Org {
-                page: OrgPage::OrgSettings,
-                ..
-            }
+            Route::AppSettings
+                | Route::Org {
+                    page: OrgPage::OrgSettings,
+                    ..
+                }
         );
         let mut screen = open(cx, state, WIDE);
         if long {
@@ -517,6 +545,7 @@ pub fn administered(page: OrgPage) -> AppState {
             display_name: "Moss".into(),
             device_name: "Laptop".into(),
             created_at: 0,
+            recovery: false,
         }];
         a.org_icon = Some(vec![0].into());
         let policy = Arc::make_mut(&mut a.policy);
@@ -654,4 +683,143 @@ fn the_lock_has_controls(cx: &mut TestAppContext) {
         (locked, vec![Click("PIN"), Type("1234"), Click("Unlock")]),
     ];
     all_sent(&acted(cx, rows), &PIN);
+}
+
+/// Signing the other devices out asks first, and a no sends nothing.
+#[gpui::test]
+fn signing_the_others_out_with_a_kit_asks_first(cx: &mut TestAppContext) {
+    let mut state = at(OrgPage::Home, |_| {});
+    state.kit_step = KitStep::Opened {
+        orgs: vec![KitOrg {
+            name: "Home".into(),
+            username: "sam".into(),
+            already: false,
+        }],
+    };
+    let mut screen = open(cx, state, WIDE);
+    screen.tall();
+    screen.click("Sign out all my other devices: they are lost or stolen");
+    screen.click("Bring them back");
+    assert!(screen.says("Sign out all your other devices?"));
+    screen.click_over("Cancel");
+    assert_eq!(screen.taken().len(), 0);
+    screen.click("Bring them back");
+    screen.click_over("Sign them out");
+    let restore = Action::Restore {
+        sign_out_others: true,
+    };
+    assert!(matches!(&screen.taken()[..], [sent] if *sent == restore));
+}
+
+/// A call that rings while the code is on screen can be answered, and the code and what was typed stay.
+#[gpui::test]
+fn a_call_is_answered_over_the_kit_panel(cx: &mut TestAppContext) {
+    let code = "AAAA-BBBB-CCCC-DDDD-EEEE-FFFF-GGGG";
+    let state = |phase| {
+        let mut state = in_call(phase, |_| {});
+        state.kit_step = KitStep::Showing {
+            code: code.into(),
+            ask: [1, 3],
+        };
+        state
+    };
+    let mut screen = open(cx, state(CallPhase::RingingIn), WIDE);
+    screen.tall();
+    screen.click("First group asked for");
+    screen.type_text("BBBB");
+    screen.click("Answer");
+    let answered = screen.taken();
+    assert!(answered.iter().any(|a| name(a) == "AnswerCall"));
+    screen.show(state(CallPhase::Connecting));
+    screen.draw();
+    assert!(screen.says(code), "{:#?}", screen.words());
+    assert!(screen.says("BBBB"), "{:#?}", screen.words());
+}
+
+#[gpui::test]
+fn the_recovery_kit_has_controls(cx: &mut TestAppContext) {
+    let settings = || {
+        let mut state = at(OrgPage::Home, |_| {});
+        state.route = Route::AppSettings;
+        state
+    };
+    let step = |step: KitStep| {
+        let mut state = settings();
+        state.kit_step = step;
+        state
+    };
+    let offered = |status: KitStatus| {
+        let mut state = at(OrgPage::Home, |_| {});
+        state.kit = status;
+        state
+    };
+    let showing = step(KitStep::Showing {
+        code: "AAAA-BBBB-CCCC-DDDD-EEEE-FFFF-GGGG".into(),
+        ask: [1, 3],
+    });
+    let opened = step(KitStep::Opened {
+        orgs: vec![KitOrg {
+            name: "Home".into(),
+            username: "sam".into(),
+            already: false,
+        }],
+    });
+    let restored = || {
+        let mut state = step(KitStep::Restored {
+            accounts: vec![home()],
+        });
+        let account = Arc::make_mut(&mut state.accounts[0]);
+        let mut other = account.devices[0].clone();
+        (other.id, other.current) = (vec![8; 32], false);
+        account.devices.push(other);
+        state
+    };
+    let warned = || {
+        at(OrgPage::Home, |a| {
+            a.recoveries = vec![RecoveryWarning {
+                device_id: vec![9; 32],
+                device_name: "Stranger".into(),
+                at: 0,
+                pending: false,
+            }];
+        })
+    };
+    let rows = vec![
+        (settings(), vec![Click("Make a recovery kit")]),
+        (
+            showing.clone(),
+            vec![
+                Click("First group asked for"),
+                Type("BBBB"),
+                Click("Second group asked for"),
+                Type("DDDD"),
+                Click("Save the file"),
+                Save("/tmp/oniontato-recovery.kit"),
+            ],
+        ),
+        (showing, vec![Click("Cancel")]),
+        (
+            settings(),
+            vec![
+                Click("Use a recovery kit"),
+                Click("Choose the file"),
+                Pick("/tmp/oniontato-recovery.kit"),
+                Click("The kit's code"),
+                Type("AAAA"),
+                Click("Open the kit"),
+            ],
+        ),
+        (opened.clone(), vec![Click("Bring them back")]),
+        (offered(KitStatus::Offered), vec![Click("Later")]),
+        (offered(KitStatus::Later), vec![Click("Don't remind me")]),
+        (restored(), vec![Click("Done")]),
+        (warned(), vec![Click("This was me")]),
+    ];
+    all_sent(&acted(cx, rows), &KIT);
+    // What stands at the end of a recovery, and over the app once a kit was used on an account.
+    let rows = vec![
+        (restored(), vec![Click("Sign out that device")]),
+        (warned(), vec![Click("See my devices")]),
+    ];
+    all_sent(&acted(cx, rows), &["RevokeDevice", "Open"]);
 }

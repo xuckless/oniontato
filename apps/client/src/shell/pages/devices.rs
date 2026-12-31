@@ -56,6 +56,10 @@ impl Render for DevicesPage {
                     (false, true) => "This device".to_owned(),
                     (false, false) => format!("Last seen {}", date(device.last_seen_at)),
                 };
+                let kit = match device.recovery {
+                    true => " · came with a recovery kit",
+                    false => "",
+                };
                 div()
                     .flex()
                     .items_center()
@@ -65,7 +69,10 @@ impl Render for DevicesPage {
                             .flex_1()
                             .min_w_0()
                             .child(Text::body(device.name.clone()))
-                            .child(note(format!("Added {} · {seen}", date(device.created_at)))),
+                            .child(note(format!(
+                                "Added {} · {seen}{kit}",
+                                date(device.created_at)
+                            ))),
                     )
                     .children(revoke)
                     .into_any_element()

@@ -13,7 +13,7 @@ use oniontato_ui_kit::{
     choice, note, page_header,
     qr::qr_code,
     row, section_label,
-    text::{bytes, date},
+    text::{KIT_RESTORE, bytes, date},
 };
 use parallax::{
     TestTextExt as _,
@@ -536,6 +536,9 @@ impl Dashboard {
                 window,
                 cx,
             ));
+            if member.kit_used {
+                body.push(note(KIT_RESTORE).into_any_element());
+            }
         }
         body
     }

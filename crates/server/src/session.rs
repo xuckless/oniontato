@@ -243,7 +243,7 @@ fn reply(
     policy: &Policy,
 ) -> protocol::Session {
     let mut me = user.wire(app);
-    me.online = true;
+    me.online = policy.flag(keys::MESSAGES_PRESENCE);
     protocol::Session {
         token,
         expires_at,

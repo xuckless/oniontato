@@ -5,6 +5,7 @@ use std::{
     collections::BTreeMap,
     path::PathBuf,
     sync::{Arc, Mutex, PoisonError},
+    thread::JoinHandle,
     time::Duration,
 };
 
@@ -21,16 +22,15 @@ use crate::{
     AccountId, Action, Id,
     action::OrgAction,
     conversations,
-    ctx::{Ctx, Error},
+    ctx::{Ctx, Due, Error},
     db::{Db, Table},
     event::{Change, Emit, Event, Input},
     features, join, messages,
-    net::{Conn, Link},
+    net::{Conn, Farewell, Link},
     reducer,
     state::{self, AppState, Join, LocalSettings, OrgPage, Privacy, Route},
 };
 
-const EXPIRY_EVERY: Duration = Duration::from_secs(5);
 const TYPING_SHOWS: Duration = Duration::from_secs(6);
 const SIGN_OUT_WAIT: Duration = Duration::from_secs(5);
 
@@ -60,6 +60,7 @@ pub struct Client {
     input: mpsc::UnboundedSender<Input>,
     states: watch::Receiver<Arc<AppState>>,
     media: Arc<Mutex<Option<MediaFactory>>>,
+    engine: Option<JoinHandle<()>>,
 }
 
 impl Client {
@@ -70,19 +71,21 @@ impl Client {
         let (publish, states) = watch::channel(Arc::new(AppState::default()));
         let media = Arc::new(Mutex::new(None));
         let (emit, factory) = (Emit(input.clone()), media.clone());
-        std::thread::spawn(move || {
-            match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(runtime) => runtime.block_on(run(config, queue, publish, emit, factory)),
-                Err(error) => log::error!("the engine did not start: {error}"),
-            }
-        });
+        let engine =
+            std::thread::spawn(move || {
+                match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(runtime) => runtime.block_on(run(config, queue, publish, emit, factory)),
+                    Err(error) => log::error!("the engine did not start: {error}"),
+                }
+            });
         Self {
             input,
             states,
             media,
+            engine: Some(engine),
         }
     }
 
@@ -114,6 +117,14 @@ impl Client {
 impl Drop for Client {
     fn drop(&mut self) {
         let _ = self.input.send(Input::Stop);
+        // Its files are closed when this returns.
+        if self
+            .engine
+            .take()
+            .is_some_and(|engine| engine.join().is_err())
+        {
+            log::error!("the engine ended badly");
+        }
     }
 }
 
@@ -241,6 +252,9 @@ impl Engine {
                 self.emit.problem(error);
             }
         }
+        for (row, farewell) in Farewell::all(&self.local)? {
+            tokio::spawn(farewell.say(self.local.clone(), row, self.config.storage_key));
+        }
         Ok(())
     }
 
@@ -264,6 +278,7 @@ impl Engine {
             media: self.media.clone(),
             states: self.publish.subscribe(),
             sending: tokio::sync::Mutex::default(),
+            due: watch::Sender::default(),
             call: tokio::sync::Mutex::default(),
         });
         let loaded = join::load(&ctx, &facts)?;
@@ -393,17 +408,29 @@ impl Engine {
         }
     }
 
-    /// Tells the server if it can, then wipes this device's copy.
+    /// Tells the server, now or once it can be reached, and wipes this device's copy.
     async fn sign_out(&mut self, account: AccountId) -> Result<(), Error> {
         let Some(running) = self.accounts.remove(&account) else {
             return Ok(());
         };
-        if running.ctx.conn.online() {
-            let body = client_frame::Body::SignOut(protocol::SignOut {});
-            // The local wipe happens whatever the server says.
-            let _ = timeout(SIGN_OUT_WAIT, running.ctx.conn.request(body)).await;
-        }
+        let body = client_frame::Body::SignOut(protocol::SignOut {});
+        let told = running.ctx.conn.online()
+            && matches!(
+                timeout(SIGN_OUT_WAIT, running.ctx.conn.request(body)).await,
+                Ok(Ok(_))
+            );
         running.tasks.iter().for_each(AbortHandle::abort);
+        if !told {
+            match Farewell::keep(&running.ctx, &self.local) {
+                Ok((row, farewell)) => drop(tokio::spawn(farewell.say(
+                    self.local.clone(),
+                    row,
+                    self.config.storage_key,
+                ))),
+                // The wipe goes on.
+                Err(error) => self.emit.problem(error),
+            }
+        }
         drop(running);
         join::remove(&self.config.data_dir, account);
         self.order.retain(|a| *a != account);
@@ -412,18 +439,39 @@ impl Engine {
     }
 }
 
-/// Takes one account's jobs in order, and removes messages whose time is up.
+/// Whether pushed events may be applied: Open -> (one failed for now) Held -> (signed in again) Open. Held ones come
+/// again; applying a later one first would acknowledge them all.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Intake {
+    Open,
+    Held,
+}
+
+/// Takes one account's jobs in order, does what is due, and removes messages whose time is up.
 async fn work(ctx: Arc<Ctx>, mut jobs: mpsc::UnboundedReceiver<Job>) {
-    let mut expiry = tokio::time::interval(EXPIRY_EVERY);
+    let mut intake = Intake::Open;
     loop {
         // `asked`: the person did this, so they hear how it failed.
         let (result, asked) = tokio::select! {
             job = jobs.recv() => {
                 let Some(job) = job else { return };
                 let asked = matches!(job, Job::Action(_));
-                (do_job(&ctx, job).await, asked)
+                let events = matches!(&job, Job::Push(body) if matches!(**body, server_frame::Body::Events(_)));
+                match job {
+                    Job::Connected(..) => intake = Intake::Open,
+                    _ if events && intake == Intake::Held => continue,
+                    _ => {}
+                }
+                let catches_up = events || matches!(job, Job::Connected(..));
+                let result = do_job(&ctx, job).await;
+                if catches_up && matches!(result, Err(Error::Offline | Error::Storage(_))) {
+                    intake = Intake::Held;
+                    ctx.conn.reconnect();
+                }
+                (result, asked)
             }
-            _ = expiry.tick() => (messages::expire(&ctx), false),
+            due = ctx.next_due() => (do_due(&ctx, due).await, false),
+            () = tokio::time::sleep(messages::next_expiry(&ctx)) => (messages::expire(&ctx), false),
         };
         match result {
             Err(error) if asked => ctx.emit.problem(error),
@@ -431,6 +479,17 @@ async fn work(ctx: Arc<Ctx>, mut jobs: mpsc::UnboundedReceiver<Job>) {
             Ok(()) => {}
         }
     }
+}
+
+async fn do_due(ctx: &Ctx, due: Due) -> Result<(), Error> {
+    // The next connection looks at everything again.
+    if !ctx.conn.online() {
+        return Ok(());
+    }
+    if let Due::Reconcile(conversation) = due {
+        conversations::reconcile(ctx, conversation).await?;
+    }
+    messages::flush(ctx).await
 }
 
 async fn do_job(ctx: &Arc<Ctx>, job: Job) -> Result<(), Error> {
@@ -447,6 +506,7 @@ async fn do_job(ctx: &Arc<Ctx>, job: Job) -> Result<(), Error> {
             | A::JoinChannel(_)
             | A::Leave(_)
             | A::DeleteConversation(_)
+            | A::Pin { .. }
             | A::Mute { .. } => conversations::handle(ctx, action).await,
             A::Send {
                 conversation,
@@ -485,6 +545,9 @@ async fn do_job(ctx: &Arc<Ctx>, job: Job) -> Result<(), Error> {
             | A::Delete { .. }
             | A::Remove { .. }
             | A::React { .. }
+            | A::SendInThread { .. }
+            | A::OpenAside { .. }
+            | A::ShowMessage { .. }
             | A::LoadOlder(_)
             | A::MarkRead(_) => messages::handle(ctx, action).await,
             _ => {
@@ -506,7 +569,11 @@ async fn push(ctx: &Arc<Ctx>, body: server_frame::Body) -> Result<(), Error> {
         B::Events(events) => messages::apply(ctx, events.events).await,
         B::Member(member) => conversations::members_changed(ctx, std::slice::from_ref(&member)),
         B::MemberRemoved(user) => conversations::member_removed(ctx, &user),
-        B::Policy(policy) => join::set_policy(ctx, policy.settings),
+        B::Policy(policy) => {
+            join::set_policy(ctx, policy.settings)?;
+            // It may show or hide who is online.
+            conversations::fetch_members(ctx).await
+        }
         B::KeyPackageCount(left) => join::key_packages(ctx, left.count).await,
         B::Typing(typing) => {
             let ids = Id::from_slice(&typing.conversation_id).zip(Id::from_slice(&typing.user_id));

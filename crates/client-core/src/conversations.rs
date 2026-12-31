@@ -1,20 +1,29 @@
 //! Conversations and members: what the server says, what only this device knows, and the MLS group behind each.
 
+use std::{cmp::Ordering, time::Duration};
+
 use oniontato_crypto::MemberDevice;
+use oniontato_policy::{DAY_MS, keys};
 use oniontato_protocol::{self as protocol, client_frame, prost::Message as _};
 use serde::{Deserialize, Serialize};
 
 use crate::{
     Id,
     action::OrgAction,
-    ctx::{Ctx, Error, reply},
+    ctx::{Ctx, Due, Error, now, random, reply},
     db::{Db, Table},
     event::Change,
     messages,
-    state::{Conversation, ConversationKind, Member, Membership, Preview, Role, Trust},
+    state::{
+        Aside, AsideKind, Conversation, ConversationKind, Member, Membership, Preview, Role, Trust,
+    },
 };
 
 const MEMBERS_PAGE: u32 = 200;
+/// How much each member adds to the span in which devices take their turn at a commit.
+const TURN_MS: u32 = 20;
+/// Only a commit or a welcome should end the wait.
+const WAIT_FOR_COMMITS: Duration = Duration::from_secs(3600);
 /// By wire value, from `ROLE_GUEST` = 1.
 const ROLES: [Role; 5] = [
     Role::Guest,
@@ -160,10 +169,15 @@ pub(crate) struct Chat {
     /// Sender, text, time.
     pub last: Option<([u8; 16], String, i64)>,
     /// How far each other member has read.
-    pub reads: std::collections::BTreeMap<[u8; 16], u64>,
+    pub reads: Vec<([u8; 16], u64)>,
+    /// Our messages up to this seq are marked as read by everyone.
+    pub read_by_all: u64,
+    /// The newest seq we have seen here.
+    pub read_to: u64,
     /// The newest seq we sent a read receipt for.
     pub receipt_sent: u64,
     pub typed_at: i64,
+    pub draft: String,
 }
 
 impl Chat {
@@ -182,10 +196,14 @@ impl Chat {
         self.wire().protection() == protocol::Protection::ServerReadable
     }
 
+    pub(crate) fn store(&self, db: &Db, id: Id) -> Result<(), Error> {
+        let bytes = serde_json::to_vec(self).map_err(|e| Error::Storage(e.to_string()))?;
+        db.write(Table::Conversations, &id.0, 0, &bytes)
+    }
+
     /// Stores and shows it.
     pub(crate) fn save(&self, ctx: &Ctx, id: Id) -> Result<(), Error> {
-        let bytes = serde_json::to_vec(self).map_err(|e| Error::Storage(e.to_string()))?;
-        ctx.db.write(Table::Conversations, &id.0, 0, &bytes)?;
+        self.store(&ctx.db, id)?;
         ctx.emit.change(
             ctx.account,
             Change::Conversation(Box::new(self.view(ctx, id))),
@@ -198,7 +216,7 @@ impl Chat {
         let server_readable = wire.protection() == protocol::Protection::ServerReadable;
         let membership = if !wire.joined {
             Membership::NotJoined
-        } else if !server_readable && ctx.core().epoch(id.0).is_none() {
+        } else if !server_readable && ctx.core().epoch(id.0).unwrap_or(0) == 0 {
             Membership::WaitingForKeys
         } else {
             Membership::Joined
@@ -228,6 +246,8 @@ impl Chat {
                 sent_at: *sent_at,
             }),
             disappear_after_ms: wire.disappear_after_ms,
+            pinned: wire.pinned_seqs,
+            draft: self.draft.clone(),
             ..Conversation::default()
         }
     }
@@ -242,14 +262,44 @@ pub(crate) fn all(ctx: &Ctx) -> Result<Vec<Conversation>, Error> {
         .collect()
 }
 
-/// Takes the server's description, then brings the MLS group in line with it.
+/// Takes the server's description. The group is compared with it a little later, each device at its own moment: the
+/// first one makes the commit, and the others find nothing left to do.
 pub(crate) async fn upsert(ctx: &Ctx, wire: protocol::Conversation) -> Result<Id, Error> {
     let id = Id::from_slice(&wire.conversation_id).ok_or(Error::Protocol)?;
-    let mut chat = Chat::load(&ctx.db, id).unwrap_or_default();
+    let mut chat = match Chat::load(&ctx.db, id) {
+        Err(Error::Invalid(_)) => Chat::default(),
+        loaded => loaded?,
+    };
+    let repinned = chat.wire().pinned_seqs != wire.pinned_seqs;
     chat.wire = wire.encode_to_vec();
+    messages::settle_reads(ctx, id, &mut chat)?;
     chat.save(ctx, id)?;
-    reconcile(ctx, id).await?;
+    if !wire.joined {
+        ctx.crypto(|core| core.forget_group(id.0))?;
+    } else if !chat.server_readable() {
+        ctx.later(Due::Reconcile(id), turn(&wire)?);
+    }
+    let pins = |aside: &Aside| aside.conversation == id && aside.kind == AsideKind::Pins;
+    if repinned && ctx.me().and_then(|a| a.aside.as_ref().map(pins)) == Some(true) {
+        messages::aside(ctx, id, AsideKind::Pins).await?;
+    }
     Ok(id)
+}
+
+/// This device's moment within a span that grows with the conversation.
+fn turn(wire: &protocol::Conversation) -> Result<Duration, Error> {
+    let span = TURN_MS * (wire.member_ids.len() as u32).max(1);
+    Ok(Duration::from_millis(
+        (u32::from_le_bytes(random()?) % span).into(),
+    ))
+}
+
+/// A commit was applied: a check that waited for it can go ahead.
+pub(crate) fn caught_up(ctx: &Ctx, id: Id) -> Result<(), Error> {
+    if ctx.due.borrow().contains_key(&Due::Reconcile(id)) {
+        ctx.later(Due::Reconcile(id), turn(&Chat::load(&ctx.db, id)?.wire())?);
+    }
+    Ok(())
 }
 
 pub(crate) fn remove(ctx: &Ctx, id: Id) -> Result<(), Error> {
@@ -259,11 +309,8 @@ pub(crate) fn remove(ctx: &Ctx, id: Id) -> Result<(), Error> {
     for table in [Table::Messages, Table::Seqs, Table::Timers] {
         ctx.db.remove_prefix(table, &id.0)?;
     }
-    for row in ctx.db.scan(Table::Outbox)? {
-        if row.value.starts_with(&id.0) {
-            ctx.db.remove(Table::Outbox, &row.key)?;
-        }
-    }
+    messages::forget_outgoing(ctx, id)?;
+    ctx.crypto(|core| core.forget_group(id.0))?;
     ctx.emit
         .change(ctx.account, Change::ConversationRemoved(id));
     Ok(())
@@ -284,7 +331,7 @@ pub(crate) async fn sync(ctx: &Ctx) -> Result<(), Error> {
         // One broken group must not stop the others.
         match upsert(ctx, conversation).await {
             // The next connection starts over.
-            Err(Error::Offline) => return Err(Error::Offline),
+            Err(error @ (Error::Offline | Error::Storage(_))) => return Err(error),
             Err(error) => log::warn!("catching up on a conversation: {error}"),
             Ok(_) => {}
         }
@@ -311,7 +358,7 @@ fn owner_known(
     let blocked = stored.key_changed
         && ctx
             .me()
-            .is_some_and(|a| a.policy.text(oniontato_policy::keys::SECURITY_KEY_CHANGE) == "block");
+            .is_some_and(|a| a.policy.text(keys::SECURITY_KEY_CHANGE) == "block");
     Ok(Some(known && !blocked))
 }
 
@@ -362,7 +409,7 @@ pub(crate) async fn devices(ctx: &Ctx, id: Id) -> Result<protocol::ConversationD
 
 /// Sends the stored commit and settles it. Without an answer it stays stored, and is sent again before anything else
 /// is done with the group: the server gives the same answer to the same commit.
-async fn settle(ctx: &Ctx, id: Id) -> Result<(), Error> {
+pub(crate) async fn settle(ctx: &Ctx, id: Id) -> Result<(), Error> {
     let Some(bytes) = ctx.db.read(Table::Commits, &id.0)? else {
         return Ok(());
     };
@@ -395,12 +442,20 @@ pub(crate) async fn reconcile(ctx: &Ctx, id: Id) -> Result<(), Error> {
     }
     settle(ctx, id).await?;
     let list = devices(ctx, id).await?;
-    if ctx.core().epoch(id.0).is_none() {
-        // Someone else holds the group: their welcome is on its way.
-        if list.epoch != 0 {
+    // A new group starts at 0, and so does one that everybody left.
+    let epoch = ctx.core().epoch(id.0);
+    match epoch.unwrap_or(0).cmp(&list.epoch) {
+        // Others are ahead. Their commits or a welcome are on the way; see `caught_up`.
+        Ordering::Less => {
+            ctx.later(Due::Reconcile(id), WAIT_FOR_COMMITS);
             return Ok(());
         }
-        ctx.crypto(|core| core.create_group(id.0))?;
+        Ordering::Greater => {
+            ctx.crypto(|core| core.forget_group(id.0))?;
+            ctx.crypto(|core| core.create_group(id.0))?;
+        }
+        Ordering::Equal if epoch.is_none() => ctx.crypto(|core| core.create_group(id.0))?,
+        Ordering::Equal => {}
     }
     let missing = ctx.core().missing_devices(id.0, &list.devices)?;
     let mut packages = Vec::new();
@@ -446,7 +501,10 @@ fn ids(list: &[Id]) -> Vec<protocol::prost::bytes::Bytes> {
 /// A request answered by the conversation as it now is.
 async fn change(ctx: &Ctx, body: client_frame::Body) -> Result<Id, Error> {
     let conversation = reply!(ctx.conn.request(body).await?, Conversation)?;
-    upsert(ctx, conversation).await
+    let id = upsert(ctx, conversation).await?;
+    // Whoever makes a change also makes its commit, at once.
+    reconcile(ctx, id).await?;
+    Ok(id)
 }
 
 pub(crate) async fn handle(ctx: &Ctx, action: OrgAction) -> Result<(), Error> {
@@ -569,7 +627,51 @@ pub(crate) async fn handle(ctx: &Ctx, action: OrgAction) -> Result<(), Error> {
             chat.muted = muted;
             chat.save(ctx, conversation)?;
         }
+        OrgAction::Pin {
+            conversation,
+            message,
+            pinned,
+        } => {
+            let pin = protocol::PinMessage {
+                conversation_id: id(conversation),
+                seq: messages::seq(ctx, conversation, message)?,
+                pinned,
+            };
+            let wire = reply!(
+                ctx.conn
+                    .request(client_frame::Body::PinMessage(pin))
+                    .await?,
+                Conversation
+            )?;
+            upsert(ctx, wire).await?;
+        }
         _ => {}
     }
-    Ok(())
+    // What waited for a commit can go out.
+    messages::flush(ctx).await
+}
+
+/// After an absence longer than the server keeps what it could not deliver: fetches what was said in server-readable
+/// channels meanwhile.
+pub(crate) async fn catch_up(ctx: &Ctx) -> Result<(), Error> {
+    let seen = ctx.db.read(Table::Meta, b"online_at")?;
+    let seen = seen
+        .and_then(|b| b.try_into().ok())
+        .map_or(i64::MAX, i64::from_be_bytes);
+    let days = ctx
+        .me()
+        .map_or(0, |a| a.policy.number(keys::RETENTION_UNDELIVERED_DAYS));
+    if now().saturating_sub(seen) >= days * DAY_MS {
+        for conversation in ctx
+            .me()
+            .map(|a| a.conversations.clone())
+            .unwrap_or_default()
+        {
+            if conversation.server_readable && conversation.membership == Membership::Joined {
+                messages::fetch_missed(ctx, conversation.id).await?;
+            }
+        }
+    }
+    ctx.db
+        .write(Table::Meta, b"online_at", 0, &now().to_be_bytes())
 }

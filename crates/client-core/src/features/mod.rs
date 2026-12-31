@@ -9,6 +9,7 @@ use crate::{
     action::OrgAction,
     ctx::{Ctx, Error},
     event::Event,
+    messages,
     state::{AppState, OrgPage},
 };
 
@@ -17,6 +18,7 @@ pub(crate) mod files;
 pub(crate) mod linking;
 mod org;
 mod people;
+mod reports;
 mod search;
 
 pub(crate) enum FeatureEvent {
@@ -24,6 +26,7 @@ pub(crate) enum FeatureEvent {
     Files(files::Event),
     Org(org::Event),
     People(people::Event),
+    Reports(reports::Event),
     Search(search::Event),
 }
 
@@ -35,6 +38,12 @@ pub(crate) async fn handle(ctx: Arc<Ctx>, action: OrgAction) -> Result<(), Error
     use OrgAction as A;
     match action {
         A::Search(_) => search::handle(ctx, action).await,
+        A::Forward {
+            conversation,
+            message,
+            to,
+        } => messages::forward(&ctx, conversation, message, to).await,
+        A::Report { .. } | A::LoadReports | A::CloseReport(_) => reports::handle(ctx, action).await,
         A::Download { .. } => files::handle(ctx, action).await,
         A::StartCall { .. }
         | A::AnswerCall { .. }
@@ -58,8 +67,12 @@ pub(crate) async fn handle(ctx: Arc<Ctx>, action: OrgAction) -> Result<(), Error
     }
 }
 
-/// Only calls have pushes of their own. True: it was one of them.
+/// Pushes that belong to a feature. True: it was one of them.
 pub(crate) async fn on_push(ctx: Arc<Ctx>, body: &server_frame::Body) -> Result<bool, Error> {
+    if let server_frame::Body::Report(report) = body {
+        reports::arrived(&ctx, report);
+        return Ok(true);
+    }
     calls::on_push(ctx, body).await
 }
 
@@ -69,6 +82,7 @@ pub(crate) fn reduce(state: &mut AppState, account: AccountId, event: FeatureEve
         FeatureEvent::Files(event) => files::reduce(state, account, event),
         FeatureEvent::Org(event) => org::reduce(state, account, event),
         FeatureEvent::People(event) => people::reduce(state, account, event),
+        FeatureEvent::Reports(event) => reports::reduce(state, account, event),
         FeatureEvent::Search(event) => search::reduce(state, account, event),
     }
 }

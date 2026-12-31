@@ -36,7 +36,9 @@ macro_rules! settings {
 }
 
 pub mod choices;
+mod rules;
 mod settings;
+pub use rules::{Refusal, Said};
 pub use settings::{SETTINGS, keys};
 
 pub const KIB: i64 = 1024;

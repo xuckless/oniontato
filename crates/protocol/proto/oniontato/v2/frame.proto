@@ -53,6 +53,10 @@ message ClientFrame {
     JoinCall join_call = 71;
     LeaveCall leave_call = 72;
     CallSignal call_signal = 73;
+    PinMessage pin_message = 80;
+    ReportMessage report_message = 81;
+    ListReports list_reports = 82;
+    CloseReport close_report = 83;
   }
 }
 message ServerFrame {
@@ -88,5 +92,7 @@ message ServerFrame {
     FileCreated file_created = 60;
     Call call = 70;                  // reply; also a push when it starts, changes or ends
     CallSignal call_signal = 71;     // push
+    Reports reports = 80;
+    Report report = 81;              // push to those who get reports
   }
 }

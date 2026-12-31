@@ -263,13 +263,8 @@ pub(crate) async fn connected(
     );
     set_policy(ctx, session.policy)?;
 
-    // The server doesn't say how many are left at sign-in, only when few are; upload once for a new device.
-    if ctx.db.read(Table::Meta, b"key_packages")?.is_none() {
-        key_packages(ctx, 0).await?;
-        ctx.db.write(Table::Meta, b"key_packages", 0, &[1])?;
-    }
-
     conversations::fetch_members(ctx).await?;
     conversations::sync(ctx).await?;
+    conversations::catch_up(ctx).await?;
     messages::flush(ctx).await
 }

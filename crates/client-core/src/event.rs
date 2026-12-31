@@ -8,7 +8,9 @@ use tokio::sync::mpsc;
 use crate::{
     AccountId, Action, Id,
     features::FeatureEvent,
-    state::{Account, Connection, Conversation, Join, Link, LocalSettings, Member, Message, Older},
+    state::{
+        Account, Aside, Connection, Conversation, Join, Link, LocalSettings, Member, Message, Older,
+    },
 };
 
 /// Everything the engine takes in, in one queue.
@@ -70,6 +72,7 @@ pub(crate) enum Change {
         conversation: Id,
         message: Id,
     },
+    Aside(Aside),
     Typing {
         conversation: Id,
         user: Id,

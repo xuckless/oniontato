@@ -14,7 +14,7 @@ use oniontato_protocol::{self as protocol, ErrorCode, FILE_CHUNK, FILES_PATH, se
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::app::{App, hex, random, unhex};
-use crate::conversations::{id16, joined};
+use crate::conversations::{id16, joined, member_for};
 use crate::session::{self, Session};
 use crate::{Error, Reply, policy};
 
@@ -185,6 +185,12 @@ pub async fn create_file(app: &Arc<App>, s: &Session, req: protocol::CreateFile)
         .write(move |c| {
             if !joined(c, conversation, user)?.may_post(user, role) {
                 return Err(Error::forbidden("Only moderators may post here."));
+            }
+            if policy.is_new(role, member_for(c, user, now)?) {
+                return Err(Error::policy(
+                    keys::MODERATION_NEW_MEMBER_LIMITS_HOURS,
+                    "New members can't post files yet.",
+                ));
             }
             spend(c, &policy, keys::FILES_UPLOAD_PER_DAY_BYTES, user, size, now)?;
             make_room(c, &policy, org, user, size)?;

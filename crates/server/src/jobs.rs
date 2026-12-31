@@ -7,12 +7,12 @@ use oniontato_policy::{DAY_MS, keys};
 use rusqlite::params;
 
 use crate::app::App;
-use crate::{Error, audit, backup, files, policy};
+use crate::{Error, audit, backup, conversations, files, policy};
 
 const EVERY: Duration = Duration::from_secs(60);
 
 /// What each retention setting, in days, deletes from one org (`?1`) once older than the cutoff (`?2`).
-const RETENTION: [(&str, &str); 3] = [
+const RETENTION: [(&str, &str); 5] = [
     (
         keys::RETENTION_UNDELIVERED_DAYS,
         "DELETE FROM mailbox WHERE created_at < ?2 AND device_id IN (SELECT id FROM devices WHERE org_id = ?1)",
@@ -20,6 +20,14 @@ const RETENTION: [(&str, &str); 3] = [
     (
         keys::RETENTION_UNDELIVERED_DAYS,
         "DELETE FROM sent WHERE sent_at < ?2 AND device_id IN (SELECT id FROM devices WHERE org_id = ?1)",
+    ),
+    (
+        keys::RETENTION_UNDELIVERED_DAYS,
+        "DELETE FROM commits WHERE created_at < ?2 AND conversation_id IN (SELECT id FROM conversations WHERE org_id = ?1)",
+    ),
+    (
+        keys::RETENTION_AUDIT_LOG_DAYS,
+        "DELETE FROM reports WHERE created_at < ?2 AND org_id = ?1",
     ),
     (
         keys::RETENTION_READABLE_HISTORY_DAYS,
@@ -30,6 +38,7 @@ const RETENTION: [(&str, &str); 3] = [
 /// One round of everything.
 pub async fn once(app: &App) -> Result<(), Error> {
     let now = app.now();
+    conversations::lose_devices(app).await?;
     app.db
         .write(move |c| {
             let orgs: Vec<[u8; 16]> = c
@@ -42,6 +51,7 @@ pub async fn once(app: &App) -> Result<(), Error> {
                     c.execute(delete, params![org, now - policy.number(key) * DAY_MS])?;
                 }
             }
+            c.execute("DELETE FROM history WHERE expires_at <= ?1", [now])?;
             // An upload that was never finished is given up after a day.
             c.execute(
                 "DELETE FROM files WHERE expires_at <= ?1 OR (ready = 0 AND created_at <= ?2)",

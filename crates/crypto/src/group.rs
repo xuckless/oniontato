@@ -336,6 +336,15 @@ impl Core {
         Ok(())
     }
 
+    /// Drops the group and its keys, if there is one: this device left the conversation.
+    pub fn forget_group(&mut self, conversation: [u8; 16]) -> Result<()> {
+        self.devices.remove(&conversation);
+        match self.load(conversation)? {
+            Some(mut group) => self.forget(&mut group),
+            None => Ok(()),
+        }
+    }
+
     pub fn join(&mut self, welcome: &[u8], conversation: [u8; 16]) -> Result<()> {
         let MlsMessageBodyIn::Welcome(welcome) = parse(welcome)?.extract() else {
             return Err(Error::InvalidInput("not a welcome"));

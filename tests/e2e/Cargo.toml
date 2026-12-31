@@ -13,10 +13,15 @@ unsafe_code = "deny"
 
 [dev-dependencies]
 oniontato-client-core.workspace = true
+oniontato-policy.workspace = true
+oniontato-protocol.workspace = true
 oniontato-server.workspace = true
+base64.workspace = true
 env_logger.workspace = true
 futures.workspace = true
 reqwest.workspace = true
+rusqlite.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
+tokio-tungstenite.workspace = true

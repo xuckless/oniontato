@@ -135,6 +135,8 @@ impl UserRow {
     }
 
     pub(crate) fn wire(&self, app: &App) -> protocol::Member {
+        let presence =
+            policy::cached(app, self.org).is_none_or(|p| p.flag(keys::MESSAGES_PRESENCE));
         protocol::Member {
             user_id: self.id.to_vec().into(),
             username: self.username.clone(),
@@ -142,8 +144,8 @@ impl UserRow {
             account_key: self.account_key.clone().into(),
             role: self.role as i32,
             joined_at: self.joined_at,
-            online: app.registry.online(&self.id),
-            last_seen_at: self.last_seen_at,
+            online: presence && app.registry.online(&self.id),
+            last_seen_at: if presence { self.last_seen_at } else { 0 },
             avatar_version: self.avatar_version,
             suspended: self.suspended,
         }

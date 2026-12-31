@@ -6,7 +6,7 @@ use oniontato_policy::Value;
 
 use crate::{
     AccountId, Id,
-    state::{ConversationKind, LocalSettings, OrgPage, Role, Route},
+    state::{AsideKind, ConversationKind, LocalSettings, OrgPage, Role, Route},
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -113,7 +113,35 @@ pub enum OrgAction {
         message: Id,
         emoji: String,
     },
+    /// Says something in the thread of the message with the seq `thread`.
+    SendInThread {
+        conversation: Id,
+        thread: u64,
+        text: String,
+    },
+    /// Sends a copy to another conversation. Its files must have been downloaded.
+    Forward {
+        conversation: Id,
+        message: Id,
+        to: Id,
+    },
+    Pin {
+        conversation: Id,
+        message: Id,
+        pinned: bool,
+    },
+    /// Fills `Account::aside`.
+    OpenAside {
+        conversation: Id,
+        kind: AsideKind,
+    },
+    CloseAside,
     LoadOlder(Id),
+    /// Loads older pages until the message is in the timeline.
+    ShowMessage {
+        conversation: Id,
+        seq: u64,
+    },
     /// The person saw the newest message.
     MarkRead(Id),
     Download {
@@ -121,6 +149,18 @@ pub enum OrgAction {
         message: Id,
         file: Id,
     },
+
+    // Reports
+    /// `include_text`: the person agreed to send the message's text along, readable by the server.
+    Report {
+        conversation: Id,
+        message: Id,
+        reason: String,
+        include_text: bool,
+    },
+    /// Fills `Account::reports`.
+    LoadReports,
+    CloseReport(Id),
 
     // People
     UpdateProfile {

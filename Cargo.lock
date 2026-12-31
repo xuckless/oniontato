@@ -6012,14 +6012,19 @@ dependencies = [
 name = "oniontato-e2e"
 version = "0.2.0"
 dependencies = [
+ "base64 0.22.1",
  "env_logger",
  "futures",
  "oniontato-client-core",
+ "oniontato-policy",
+ "oniontato-protocol",
  "oniontato-server",
  "reqwest",
+ "rusqlite",
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-tungstenite 0.28.0",
 ]
 
 [[package]]

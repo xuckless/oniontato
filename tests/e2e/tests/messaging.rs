@@ -1,0 +1,1119 @@
+//! Conversations and messages between real clients and a real server.
+
+mod common;
+
+use std::sync::{Arc, Mutex};
+
+use common::{
+    Person, Seat, Server,
+    proxy::{Proxy, Verdict, events},
+    said,
+};
+use oniontato_client_core::{
+    Id,
+    action::OrgAction,
+    state::{AsideKind, Body, Connection, Conversation, Delivery, Older, Role},
+};
+use oniontato_policy::{DAY_MS, HOUR_MS, MINUTE_MS, Value, keys};
+use oniontato_protocol::{Event, event, server_frame};
+use oniontato_server::{
+    jobs,
+    limits::{Rates, per_hour, per_minute},
+};
+
+fn on(key: &'static str) -> (&'static str, Value) {
+    (key, Value::Flag(true))
+}
+
+fn off(key: &'static str) -> (&'static str, Value) {
+    (key, Value::Flag(false))
+}
+
+fn number(key: &'static str, number: i64) -> (&'static str, Value) {
+    (key, Value::Number(number))
+}
+
+fn choice(key: &'static str, value: &str) -> (&'static str, Value) {
+    (key, Value::Text(value.into()))
+}
+
+/// One number from the server's database.
+async fn stored(server: &Server, sql: &'static str) -> i64 {
+    let count = move |c: &rusqlite::Connection| Ok(c.query_row(sql, [], |row| row.get(0))?);
+    server.app.db.read(count).await.unwrap()
+}
+
+fn find(seat: &Seat, conversation: Id) -> Conversation {
+    let state = seat.person.client.state();
+    let account = common::in_account(&state, seat.account).unwrap();
+    let found = account.conversations.iter().find(|c| c.id == conversation);
+    found.unwrap().clone()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_joiner_reads_what_came_before_only_where_the_server_can() {
+    let server = Server::start().await;
+    let [ann, ben] = Seat::org(&server, ["ann", "ben"]).await;
+    ann.set(&[on(keys::SECURITY_READABLE_CHANNELS)]).await;
+    let secret = ann.makes("secret", Some(false), &["ben"]).await;
+    let open = ann.makes("open", Some(true), &["ben"]).await;
+    ben.enters(secret).await;
+    ben.enters(open).await;
+    for channel in [secret, open] {
+        ann.says(channel, "before").await;
+        let gone = ann.says(channel, "a potato slipped out").await;
+        let changed = ann.says(channel, "onoin").await;
+        ben.reads(channel, "onoin").await;
+        ann.act(OrgAction::Delete {
+            conversation: channel,
+            message: gone.key,
+        });
+        ann.act(OrgAction::Edit {
+            conversation: channel,
+            message: changed.key,
+            text: "onion".into(),
+        });
+        let onion = ben.reads(channel, "onion").await;
+        ben.act(OrgAction::React {
+            conversation: channel,
+            message: onion.key,
+            emoji: "+".into(),
+        });
+        ann.finds(channel, "the reaction", |m| !m.reactions.is_empty())
+            .await;
+    }
+    assert_eq!(
+        stored(
+            &server,
+            "SELECT count(*) FROM history WHERE text LIKE '%potato%' OR text LIKE '%onoin%'"
+        )
+        .await,
+        0
+    );
+    assert_eq!(stored(&server, "SELECT count(*) FROM history").await, 2);
+
+    let cat = Seat::new("cat", server.invite("home").await).await;
+    for channel in [secret, open] {
+        cat.sees("the channel", |a| {
+            a.conversations.iter().find(|c| c.id == channel).map(drop)
+        })
+        .await;
+        cat.act(OrgAction::JoinChannel(channel));
+        cat.enters(channel).await;
+        ann.sees("cat", |a| {
+            let c = a.conversations.iter().find(|c| c.id == channel)?;
+            (c.members.len() == 3).then_some(())
+        })
+        .await;
+        ann.says(channel, "after").await;
+        cat.reads(channel, "after").await;
+        cat.act(OrgAction::LoadOlder(channel));
+    }
+    cat.reads(open, "before").await;
+    let onion = cat.reads(open, "onion").await;
+    assert!(onion.edited);
+    assert_eq!(
+        onion.reactions,
+        [("+".to_owned(), vec![cat.id("ben").await])]
+    );
+    assert_eq!(
+        cat.timeline(open),
+        ["before", "onion", "after"].map(|t| Some(t.to_owned()))
+    );
+    assert!(
+        !cat.timeline(secret)
+            .iter()
+            .flatten()
+            .any(|text| text != "after")
+    );
+
+    // Search asks the server too, and what it finds can be shown.
+    let dan = Seat::new("dan", server.invite("home").await).await;
+    dan.sees("the channel", |a| {
+        a.conversations.iter().find(|c| c.id == open).map(drop)
+    })
+    .await;
+    dan.act(OrgAction::JoinChannel(open));
+    dan.enters(open).await;
+    dan.act(OrgAction::Search("ONION".into()));
+    let found = dan
+        .sees("a match on the server", |a| {
+            a.search.on_server.first().cloned()
+        })
+        .await;
+    assert_eq!(
+        (found.conversation, found.text.as_str(), found.sender),
+        (open, "onion", dan.id("ann").await)
+    );
+    dan.act(OrgAction::ShowMessage {
+        conversation: open,
+        seq: found.seq,
+    });
+    dan.reads(open, "onion").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn editing_deleting_reacting_replying_and_receipts() {
+    let server = Server::start().await;
+    let [ann, ben] = Seat::org(&server, ["ann", "ben"]).await;
+    ann.set(&[on(keys::SECURITY_READABLE_CHANNELS)]).await;
+    let direct = ann.direct("ben").await;
+    let open = ann.makes("open", Some(true), &["ben"]).await;
+    for chat in [direct, open] {
+        ben.enters(chat).await;
+        let first = ann.says(chat, "one").await;
+        let theirs = ben.reads(chat, "one").await;
+        assert_eq!((first.delivery, first.seq), (Delivery::Sent, theirs.seq));
+
+        ben.act(OrgAction::Send {
+            conversation: chat,
+            text: "two".into(),
+            reply_to: Some(theirs.seq),
+            files: vec![],
+        });
+        assert_eq!(ann.reads(chat, "two").await.reply_to, Some(first.seq));
+
+        // Reading tells the author, once everyone has read it.
+        ben.act(OrgAction::MarkRead(chat));
+        ann.finds(chat, "the receipt", |m| {
+            m.key == first.key && m.delivery == Delivery::Read
+        })
+        .await;
+        ben.sees("nothing unread", |a| {
+            (a.conversations.iter().find(|c| c.id == chat)?.unread == 0).then_some(())
+        })
+        .await;
+
+        for reacted in [true, false] {
+            ben.act(OrgAction::React {
+                conversation: chat,
+                message: theirs.key,
+                emoji: "+".into(),
+            });
+            ann.finds(chat, "the reaction", |m| {
+                m.key == first.key && m.reactions.is_empty() != reacted
+            })
+            .await;
+        }
+        ann.act(OrgAction::Edit {
+            conversation: chat,
+            message: first.key,
+            text: "uno".into(),
+        });
+        assert!(ben.reads(chat, "uno").await.edited);
+
+        // Only one's own.
+        ben.act(OrgAction::Edit {
+            conversation: chat,
+            message: theirs.key,
+            text: "mine".into(),
+        });
+        ben.told("You can only change your own messages.").await;
+        ben.act(OrgAction::Delete {
+            conversation: chat,
+            message: theirs.key,
+        });
+        ben.told("You can only change your own messages.").await;
+        ben.reads(chat, "uno").await;
+
+        ann.act(OrgAction::Delete {
+            conversation: chat,
+            message: first.key,
+        });
+        ben.finds(chat, "the deletion", |m| {
+            m.key == theirs.key && m.body == Body::Deleted
+        })
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_receipt_covers_more_than_one_page() {
+    let server = Server::start().await;
+    let [ann, ben] = Seat::org(&server, ["ann", "ben"]).await;
+    ann.set(&[number(keys::MESSAGES_PER_MINUTE, 600)]).await;
+    let direct = ann.direct("ben").await;
+    ben.enters(direct).await;
+    let first = ann.says(direct, "0").await;
+    for i in 1..=220 {
+        ann.person.say(ann.account, direct, &i.to_string());
+    }
+    ben.reads(direct, "220").await;
+    ben.act(OrgAction::MarkRead(direct));
+    ann.finds(direct, "the first message read", |m| {
+        m.key == first.key && m.delivery == Delivery::Read
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn moderators_remove_messages_everywhere() {
+    let server = Server::start().await;
+    let [ann, ben, cat] = Seat::org(&server, ["ann", "ben", "cat"]).await;
+    ann.set(&[on(keys::SECURITY_READABLE_CHANNELS)]).await;
+    for (name, readable) in [("secret", false), ("open", true)] {
+        let channel = ann.makes(name, Some(readable), &["ben", "cat"]).await;
+        ben.enters(channel).await;
+        cat.enters(channel).await;
+        cat.says(channel, "rude").await;
+        let seen = ben.reads(channel, "rude").await;
+        ben.act(OrgAction::Remove {
+            conversation: channel,
+            message: seen.key,
+        });
+        ben.told("Your role does not allow this.").await;
+        let seen = ann.reads(channel, "rude").await;
+        ann.act(OrgAction::Remove {
+            conversation: channel,
+            message: seen.key,
+        });
+        for who in [&ann, &ben, &cat] {
+            who.sees("the message to go", |a| {
+                let messages = &a.timelines.get(&channel)?.messages;
+                messages
+                    .iter()
+                    .all(|m| said(m) != Some("rude"))
+                    .then_some(())
+            })
+            .await;
+        }
+    }
+    assert_eq!(stored(&server, "SELECT count(*) FROM history").await, 0);
+    ann.set(&[off(keys::MESSAGES_MODERATOR_REMOVAL)]).await;
+    let open = ann.named("open").await;
+    let message = ann.says(open, "stays").await;
+    ann.act(OrgAction::Remove {
+        conversation: open,
+        message: message.key,
+    });
+    ann.told("This is turned off in this org.").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn whoever_left_cannot_open_what_follows() {
+    let server = Server::start().await;
+    let owner = server.org("home").await;
+    let (for_ben, for_cat) = (Proxy::start(&server).await, Proxy::start(&server).await);
+    let ann = Seat::new("ann", owner).await;
+    let ben = Seat::new("ben", for_ben.through(&server.invite("home").await)).await;
+    let cat = Seat::new("cat", for_cat.through(&server.invite("home").await)).await;
+    let group = ann.makes("trio", None, &["ben", "cat"]).await;
+    ben.enters(group).await;
+    cat.enters(group).await;
+    ann.says(group, "for everyone").await;
+    ben.reads(group, "for everyone").await;
+
+    // Ben's client is never told that it is out, and is handed what Cat gets.
+    for_ben.filter(|frame| {
+        let told = events(frame)
+            .iter()
+            .any(|e| matches!(e.body, Some(event::Body::LeftConversation(_))));
+        if told { Verdict::Drop } else { Verdict::Pass }
+    });
+    let taken: Arc<Mutex<Vec<Event>>> = Arc::default();
+    let copy = taken.clone();
+    for_cat.filter(move |frame| {
+        copy.lock().unwrap().extend(
+            events(frame)
+                .iter()
+                .filter(|e| matches!(e.body, Some(event::Body::MlsMessage(_))))
+                .cloned(),
+        );
+        Verdict::Pass
+    });
+    ann.act(OrgAction::ChangeMembers {
+        conversation: group,
+        add: vec![],
+        remove: vec![ann.id("ben").await],
+    });
+    ann.sees("ben gone", |a| {
+        (a.conversations
+            .iter()
+            .find(|c| c.id == group)?
+            .members
+            .len()
+            == 2)
+            .then_some(())
+    })
+    .await;
+    ann.says(group, "not for ben").await;
+    cat.reads(group, "not for ben").await;
+    let mut stolen = taken.lock().unwrap().pop().unwrap();
+    stolen.event_id = 1 << 40;
+    for_ben.inject(stolen);
+    ben.finds(group, "something he can't open", |m| {
+        m.body == Body::Unreadable
+    })
+    .await;
+    assert_eq!(ben.timeline(group), [Some("for everyone".to_owned()), None]);
+
+    // Kicked from the org: signed out for good.
+    ann.act(OrgAction::Kick(ann.id("cat").await));
+    cat.sees("the end", |a| {
+        matches!(a.connection, Connection::Refused { .. }).then_some(())
+    })
+    .await;
+    ann.sees("cat gone", |a| {
+        (a.conversations
+            .iter()
+            .find(|c| c.id == group)?
+            .members
+            .len()
+            == 1)
+            .then_some(())
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn leaving_and_deleting() {
+    let server = Server::start().await;
+    let [ann, ben, cat] = Seat::org(&server, ["ann", "ben", "cat"]).await;
+    let gone = |seat: &Seat, id: Id| {
+        let state = seat.person.client.state();
+        common::in_account(&state, seat.account)
+            .unwrap()
+            .conversations
+            .iter()
+            .all(|c| c.id != id)
+    };
+    let channel = ann.makes("garden", Some(false), &["ben", "cat"]).await;
+    for who in [&ben, &cat] {
+        who.enters(channel).await;
+    }
+    ben.act(OrgAction::DeleteConversation(channel));
+    ben.told("You may not do this in this conversation.").await;
+    // A public channel can be joined again, with new keys.
+    ben.act(OrgAction::Leave(channel));
+    ann.sees("ben gone", |a| {
+        (a.conversations
+            .iter()
+            .find(|c| c.id == channel)?
+            .members
+            .len()
+            == 2)
+            .then_some(())
+    })
+    .await;
+    ann.says(channel, "while ben is out").await;
+    ben.sees("no channel", |a| {
+        a.conversations
+            .iter()
+            .all(|c| c.id != channel)
+            .then_some(())
+    })
+    .await;
+    ben.act(OrgAction::JoinChannel(channel));
+    ben.enters(channel).await;
+    ben.says(channel, "back").await;
+    for who in [&ann, &cat] {
+        who.reads(channel, "back").await;
+    }
+    assert!(
+        !ben.timeline(channel)
+            .contains(&Some("while ben is out".into()))
+    );
+    // Everybody leaves; whoever comes next starts anew.
+    for who in [&ann, &ben, &cat] {
+        who.act(OrgAction::Leave(channel));
+        who.sees("no channel", |a| {
+            a.conversations
+                .iter()
+                .all(|c| c.id != channel)
+                .then_some(())
+        })
+        .await;
+    }
+    cat.act(OrgAction::JoinChannel(channel));
+    cat.enters(channel).await;
+    assert_eq!(cat.says(channel, "alone").await.delivery, Delivery::Sent);
+
+    let group = ann.makes("trio", None, &["ben", "cat"]).await;
+    ben.enters(group).await;
+    ann.act(OrgAction::DeleteConversation(group));
+    ben.sees("no group", |a| {
+        a.conversations.iter().all(|c| c.id != group).then_some(())
+    })
+    .await;
+    assert!(gone(&ben, group));
+    assert_eq!(
+        stored(&server, "SELECT count(*) FROM conversations WHERE kind = 2").await,
+        0
+    );
+}
+
+/// What an org's settings refuse, in the words people see.
+#[tokio::test(flavor = "multi_thread")]
+async fn settings_refuse_in_plain_words() {
+    let server = Server::start().await;
+    let [ann, ben, cat] = Seat::org(&server, ["ann", "ben", "cat"]).await;
+    ann.set(&[on(keys::SECURITY_READABLE_CHANNELS)]).await;
+    let group = ann.makes("trio", None, &["ben", "cat"]).await;
+    let open = ann.makes("open", Some(true), &["ben", "cat"]).await;
+    for who in [&ben, &cat] {
+        who.enters(group).await;
+        who.enters(open).await;
+    }
+    let ben_id = ann.id("ben").await;
+    let create = |kind, name: &str, members: Vec<Id>, announcement| OrgAction::CreateConversation {
+        kind,
+        name: name.into(),
+        topic: String::new(),
+        private: false,
+        announcement,
+        server_readable: false,
+        members,
+    };
+    use oniontato_client_core::state::ConversationKind::{Channel, Group};
+    let refusals = vec![
+        (
+            off(keys::CHANNELS_ANNOUNCEMENTS_ALLOWED),
+            create(Channel, "news", vec![], true),
+            "This is turned off in this org.",
+        ),
+        (
+            number(keys::CHANNELS_MAX_CHANNELS, 2),
+            create(Channel, "more", vec![], false),
+            "This org has as many channels as it allows.",
+        ),
+        (
+            number(keys::CHANNELS_MAX_GROUPS, 1),
+            create(Group, "more", vec![ben_id], false),
+            "This org has as many group chats as it allows.",
+        ),
+        (
+            number(keys::CHANNELS_MAX_GROUP_MEMBERS, 2),
+            create(Group, "big", vec![ben_id, ann.id("cat").await], false),
+            "This group chat would have too many people.",
+        ),
+        (
+            choice(keys::CHANNELS_DIRECT_MESSAGES, "off"),
+            OrgAction::OpenDirect(ben_id),
+            "This org does not allow this direct message.",
+        ),
+    ];
+    for (setting, action, words) in refusals {
+        ann.set(std::slice::from_ref(&setting)).await;
+        ann.act(action);
+        ann.told(words).await;
+        let default = oniontato_policy::find(setting.0).unwrap().default;
+        ann.set(&[(setting.0, default.into())]).await;
+    }
+    ann.set(&[
+        choice(keys::CHANNELS_WHO_MAY_CREATE, "admins"),
+        choice(keys::CHANNELS_WHO_MAY_CREATE_GROUPS, "owner"),
+    ])
+    .await;
+    for kind in [Channel, Group] {
+        ben.act(create(kind, "mine", vec![], false));
+        ben.told("Your role does not allow this in this org.").await;
+    }
+
+    // Asked of the app where the server can't see, and refused by the app before anything is sent.
+    for chat in [group, open] {
+        let theirs = ann.says(chat, "hello").await;
+        let mine = ben.says(chat, "hi").await;
+        let seen = ben.reads(chat, "hello").await;
+        assert_eq!(theirs.seq, seen.seq);
+        let send = |text: &str, reply_to| OrgAction::Send {
+            conversation: chat,
+            text: text.into(),
+            reply_to,
+            files: vec![],
+        };
+        let edit = || OrgAction::Edit {
+            conversation: chat,
+            message: mine.key,
+            text: "ho".into(),
+        };
+        let delete = || OrgAction::Delete {
+            conversation: chat,
+            message: mine.key,
+        };
+        let refusals = vec![
+            (
+                off(keys::MESSAGES_EDITING),
+                edit(),
+                "Editing is turned off in this org.",
+            ),
+            (
+                number(keys::MESSAGES_EDIT_WINDOW_MS, 1),
+                edit(),
+                "It is too late to edit this message.",
+            ),
+            (
+                off(keys::MESSAGES_DELETING),
+                delete(),
+                "Deleting is turned off in this org.",
+            ),
+            (
+                number(keys::MESSAGES_DELETE_WINDOW_MS, 1),
+                delete(),
+                "It is too late to delete this message.",
+            ),
+            (
+                off(keys::MESSAGES_REACTIONS),
+                OrgAction::React {
+                    conversation: chat,
+                    message: seen.key,
+                    emoji: "+".into(),
+                },
+                "Reactions are turned off in this org.",
+            ),
+            (
+                off(keys::MESSAGES_REPLIES),
+                send("re", Some(seen.seq)),
+                "Replies are turned off in this org.",
+            ),
+            (
+                off(keys::MESSAGES_THREADS),
+                OrgAction::SendInThread {
+                    conversation: chat,
+                    thread: seen.seq,
+                    text: "aside".into(),
+                },
+                "Threads are turned off in this org.",
+            ),
+            (
+                off(keys::MESSAGES_FORWARDING),
+                OrgAction::Forward {
+                    conversation: chat,
+                    message: seen.key,
+                    to: chat,
+                },
+                "Forwarding is turned off in this org.",
+            ),
+            (
+                number(keys::MESSAGES_MAX_BYTES, 1024),
+                send(&"x".repeat(1025), None),
+                "This message is too large.",
+            ),
+            (
+                number(keys::MODERATION_NEW_MEMBER_LIMITS_HOURS, 1),
+                send("see https://a.example", None),
+                "New members can't post links yet.",
+            ),
+        ];
+        for (setting, action, words) in refusals {
+            ann.set(std::slice::from_ref(&setting)).await;
+            ben.has(std::slice::from_ref(&setting)).await;
+            ben.act(action);
+            ben.told(words).await;
+            let default = [(
+                setting.0,
+                oniontato_policy::find(setting.0).unwrap().default.into(),
+            )];
+            ann.set(&default).await;
+            ben.has(&default).await;
+        }
+        ben.reads(chat, "hi").await;
+    }
+
+    // Only where the server can read.
+    ann.set(&[choice(keys::MESSAGES_BLOCKED_WORDS, "turnip")])
+        .await;
+    ben.has(&[choice(keys::MESSAGES_BLOCKED_WORDS, "turnip")])
+        .await;
+    ben.act(OrgAction::Send {
+        conversation: open,
+        text: "a Turnip!".into(),
+        reply_to: None,
+        files: vec![],
+    });
+    ben.told("This message has a word that this org blocks.")
+        .await;
+    assert_eq!(ben.says(group, "a turnip").await.delivery, Delivery::Sent);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_server_does_not_trust_the_app() {
+    let server = Server::start().await;
+    let [ann, ben] = Seat::org(&server, ["ann", "ben"]).await;
+    ann.set(&[on(keys::SECURITY_READABLE_CHANNELS)]).await;
+    let open = ann.makes("open", Some(true), &["ben"]).await;
+    let secret = ann.makes("secret", Some(false), &["ben"]).await;
+    let direct = ann.direct("ben").await;
+    let theirs = ann.says(open, "original").await;
+
+    // A signed-in socket of Ben's own making.
+    let app = &server.app;
+    let ben_row = ben.id("ben").await.0;
+    let session = app
+        .db
+        .read(move |c| {
+            let device = c.query_row(
+                "SELECT id FROM devices WHERE user_id = ?1",
+                [ben_row],
+                |row| row.get(0),
+            )?;
+            Ok(oniontato_server::Session {
+                org: c.query_row("SELECT id FROM orgs", [], |row| row.get(0))?,
+                user: ben_row,
+                device,
+                role: oniontato_protocol::Role::Member,
+                username: "ben".into(),
+            })
+        })
+        .await
+        .unwrap();
+    use oniontato_protocol::{
+        Content, Delete, Edit, SendMessage, Text, content, prost::Message as _,
+    };
+    let say = |conversation: Id, body: content::Body, disappear_after_ms| {
+        let content = Content {
+            body: Some(body),
+            disappear_after_ms,
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let id = rand16();
+        let (plaintext, ciphertext, epoch) = match conversation == open {
+            true => (content.into(), Default::default(), 0),
+            false => (Default::default(), content.into(), 1),
+        };
+        SendMessage {
+            conversation_id: conversation.0.to_vec().into(),
+            client_id: id.to_vec().into(),
+            plaintext,
+            ciphertext,
+            epoch,
+        }
+    };
+    let text = |text: &str| {
+        content::Body::Text(Text {
+            text: text.into(),
+            ..Default::default()
+        })
+    };
+    let seq = theirs.seq;
+    let rows = vec![
+        (
+            "another's message edited",
+            None,
+            say(
+                open,
+                content::Body::Edit(Edit {
+                    seq,
+                    text: "forged".into(),
+                }),
+                0,
+            ),
+            "You can only change your own messages.",
+        ),
+        (
+            "another's message deleted",
+            None,
+            say(open, content::Body::Delete(Delete { seq }), 0),
+            "You can only change your own messages.",
+        ),
+        (
+            "a message that isn't there",
+            None,
+            say(open, content::Body::Delete(Delete { seq: 999 }), 0),
+            "The server doesn't have that message any more.",
+        ),
+        (
+            "nothing",
+            None,
+            SendMessage {
+                plaintext: vec![0x7a, 0].into(),
+                ..say(open, text(""), 0)
+            },
+            "The message is empty.",
+        ),
+        (
+            "a blocked word",
+            Some(choice(keys::MESSAGES_BLOCKED_WORDS, "turnip")),
+            say(open, text("turnip"), 0),
+            "This message has a word that this org blocks.",
+        ),
+        (
+            "a new member's link",
+            Some(number(keys::MODERATION_NEW_MEMBER_LIMITS_HOURS, 1)),
+            say(open, text("www.a.example"), 0),
+            "New members can't post links yet.",
+        ),
+        (
+            "no timer",
+            Some(choice(keys::MESSAGES_DISAPPEARING, "forced")),
+            say(open, text("x"), 0),
+            "This org doesn't allow that disappearing timer.",
+        ),
+        (
+            "too large",
+            Some(number(keys::MESSAGES_MAX_BYTES, 1024)),
+            say(open, text(&"x".repeat(1025)), 0),
+            "This message is too large.",
+        ),
+        (
+            "a direct message",
+            Some(choice(keys::CHANNELS_DIRECT_MESSAGES, "off")),
+            say(direct, text("x"), 0),
+            "This org does not allow this direct message.",
+        ),
+    ];
+    for (name, setting, message, words) in rows {
+        if let Some(setting) = &setting {
+            ann.set(std::slice::from_ref(setting)).await;
+        }
+        let refused = oniontato_server::delivery::send_message(app, &session, message)
+            .await
+            .unwrap_err();
+        assert_eq!(refused.to_string(), words, "{name}");
+        if let Some((key, _)) = setting {
+            ann.set(&[(key, oniontato_policy::find(key).unwrap().default.into())])
+                .await;
+        }
+    }
+    assert_eq!(
+        stored(
+            &server,
+            "SELECT count(*) FROM history WHERE text = 'original'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(stored(&server, "SELECT count(*) FROM history").await, 1);
+
+    // Slow mode holds for everything a member sends where the server can't tell, and for what they say where it can.
+    ann.set(&[number(keys::MESSAGES_SLOW_MODE_MS, HOUR_MS)])
+        .await;
+    for (channel, first) in [(open, "slowly"), (secret, "quietly")] {
+        ben.enters(channel).await;
+        assert_eq!(ben.says(channel, first).await.delivery, Delivery::Sent);
+        let Delivery::Failed(why) = ben.says(channel, "too soon").await.delivery else {
+            panic!("slow mode let it through");
+        };
+        assert!(
+            why.starts_with("This channel is in slow mode. Wait "),
+            "{why}"
+        );
+        // Moderators don't wait.
+        for text in ["one", "two"] {
+            assert_eq!(ann.says(channel, text).await.delivery, Delivery::Sent);
+        }
+    }
+    server.app.advance_clock(HOUR_MS);
+    assert_eq!(ben.says(open, "later").await.delivery, Delivery::Sent);
+    let too_soon = ben
+        .finds(open, "the refused message", |m| said(m) == Some("too soon"))
+        .await;
+    server.app.advance_clock(HOUR_MS);
+    ben.act(OrgAction::Retry {
+        conversation: open,
+        message: too_soon.key,
+    });
+    ann.reads(open, "too soon").await;
+}
+
+fn rand16() -> [u8; 16] {
+    oniontato_server::app::random().unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn announcements_mentions_typing_presence_pins_threads_and_forwarding() {
+    let server = Server::start().await;
+    let [ann, ben, cat] = Seat::org(&server, ["ann", "ben", "cat"]).await;
+    ann.set(&[
+        on(keys::SECURITY_READABLE_CHANNELS),
+        on(keys::MESSAGES_THREADS),
+        number(keys::MESSAGES_PINS_PER_CHANNEL, 1),
+    ])
+    .await;
+    ben.has(&[on(keys::MESSAGES_THREADS)]).await;
+    for (name, readable) in [("secret", false), ("open", true)] {
+        let channel = ann.makes(name, Some(readable), &["ben"]).await;
+        ben.enters(channel).await;
+
+        // Who may mention everyone.
+        assert!(
+            !ann.says(channel, "@everyone hello").await.mentions_me
+                || name == "open"
+                || name == "secret"
+        );
+        assert!(ben.reads(channel, "@everyone hello").await.mentions_me);
+        ben.says(channel, "@everyone too").await;
+        assert!(!ann.reads(channel, "@everyone too").await.mentions_me);
+        ben.says(channel, "@ann you").await;
+        assert!(ann.reads(channel, "@ann you").await.mentions_me);
+
+        // Pins: moderators, up to the limit.
+        let first = ann.reads(channel, "@everyone hello").await;
+        let second = ann.reads(channel, "@ann you").await;
+        let pin = |message, pinned| OrgAction::Pin {
+            conversation: channel,
+            message,
+            pinned,
+        };
+        ann.act(pin(first.key, true));
+        ann.sees("the pin", |a| {
+            (a.conversations.iter().find(|c| c.id == channel)?.pinned == [first.seq]).then_some(())
+        })
+        .await;
+        ann.act(pin(second.key, true));
+        ann.told("This conversation has as many pins as the org allows.")
+            .await;
+        let seen = ben.reads(channel, "@everyone hello").await;
+        ben.act(pin(seen.key, false));
+        ben.told("You may not do this in this conversation.").await;
+        ben.act(OrgAction::OpenAside {
+            conversation: channel,
+            kind: AsideKind::Pins,
+        });
+        let pins = |what: &'static str, texts: Vec<&'static str>| {
+            let ben = &ben;
+            async move {
+                ben.sees(what, |a| {
+                    let aside = a
+                        .aside
+                        .as_ref()
+                        .filter(|x| x.conversation == channel && x.kind == AsideKind::Pins)?;
+                    aside
+                        .messages
+                        .iter()
+                        .filter_map(said)
+                        .eq(texts.iter().copied())
+                        .then_some(())
+                })
+                .await;
+            }
+        };
+        pins("the pins", vec!["@everyone hello"]).await;
+        ann.act(pin(first.key, false));
+        pins("no pins", vec![]).await;
+
+        // Threads.
+        ben.act(OrgAction::OpenAside {
+            conversation: channel,
+            kind: AsideKind::Thread(seen.seq),
+        });
+        ann.act(OrgAction::SendInThread {
+            conversation: channel,
+            thread: first.seq,
+            text: "under it".into(),
+        });
+        ben.sees("the thread", |a| {
+            let aside = a
+                .aside
+                .as_ref()
+                .filter(|x| x.conversation == channel && x.kind == AsideKind::Thread(seen.seq))?;
+            aside
+                .messages
+                .iter()
+                .filter_map(said)
+                .eq(["@everyone hello", "under it"])
+                .then_some(())
+        })
+        .await;
+        ben.act(OrgAction::CloseAside);
+        ben.sees("nothing beside", |a| a.aside.is_none().then_some(()))
+            .await;
+
+        // Forwarding.
+        let direct = ben.direct("cat").await;
+        ben.act(OrgAction::Forward {
+            conversation: channel,
+            message: seen.key,
+            to: direct,
+        });
+        cat.enters(direct).await;
+        assert!(cat.reads(direct, "@everyone hello").await.forwarded);
+
+        // Announcements.
+        let update = |announcement| OrgAction::UpdateConversation {
+            conversation: channel,
+            name: None,
+            topic: None,
+            announcement: Some(announcement),
+            disappear_after_ms: None,
+        };
+        ann.act(update(true));
+        ben.sees("announcements", |a| {
+            a.conversations
+                .iter()
+                .find(|c| c.id == channel)?
+                .announcement
+                .then_some(())
+        })
+        .await;
+        ben.act(OrgAction::Send {
+            conversation: channel,
+            text: "me too".into(),
+            reply_to: None,
+            files: vec![],
+        });
+        ben.told("Only moderators may post here.").await;
+        let news = ann.says(channel, "news").await;
+        ben.reads(channel, "news").await;
+        ben.act(OrgAction::MarkRead(channel));
+        if readable {
+            ann.finds(channel, "the receipt", |m| {
+                m.key == news.key && m.delivery == Delivery::Read
+            })
+            .await;
+        }
+        assert!(ben.person.client.state().notices.is_empty());
+    }
+
+    // Typing and presence, on and off.
+    let open = ann.named("open").await;
+    let typing = |a: &oniontato_client_core::state::Account| {
+        a.conversations
+            .iter()
+            .find(|c| c.id == open)
+            .is_some_and(|c| !c.typing.is_empty())
+    };
+    ben.act(OrgAction::SetDraft {
+        conversation: open,
+        text: "hm".into(),
+    });
+    ann.sees("typing", |a| typing(a).then_some(())).await;
+    let ben_id = ann.id("ben").await;
+    ann.sees("ben online", |a| {
+        a.members.get(&ben_id)?.online.then_some(())
+    })
+    .await;
+    ann.set(&[
+        off(keys::MESSAGES_PRESENCE),
+        off(keys::MESSAGES_TYPING_INDICATORS),
+    ])
+    .await;
+    for who in [&ann, &ben] {
+        who.sees("nobody online", |a| {
+            a.members
+                .values()
+                .all(|m| !m.online && m.last_seen_at == 0)
+                .then_some(())
+        })
+        .await;
+    }
+    let typed = Arc::new(Mutex::new(false));
+    let proxy = Proxy::start(&server).await;
+    let dan = Seat::new("dan", proxy.through(&server.invite("home").await)).await;
+    let heard = typed.clone();
+    proxy.filter(move |frame| {
+        *heard.lock().unwrap() |= matches!(frame.body, Some(server_frame::Body::Typing(_)));
+        Verdict::Pass
+    });
+    dan.sees("the channel", |a| {
+        a.conversations.iter().find(|c| c.id == open).map(drop)
+    })
+    .await;
+    dan.act(OrgAction::JoinChannel(open));
+    dan.enters(open).await;
+    cat.act(OrgAction::JoinChannel(open));
+    // Past the app, which doesn't send it any more.
+    let session = {
+        let dan_id = ann.id("cat").await.0;
+        server
+            .app
+            .db
+            .read(move |c| {
+                Ok(oniontato_server::Session {
+                    org: c.query_row("SELECT id FROM orgs", [], |row| row.get(0))?,
+                    user: dan_id,
+                    device: c.query_row(
+                        "SELECT id FROM devices WHERE user_id = ?1",
+                        [dan_id],
+                        |row| row.get(0),
+                    )?,
+                    role: oniontato_protocol::Role::Member,
+                    username: "cat".into(),
+                })
+            })
+            .await
+            .unwrap()
+    };
+    let typing = oniontato_protocol::Typing {
+        conversation_id: open.0.to_vec().into(),
+        user_id: Default::default(),
+    };
+    oniontato_server::delivery::typing(&server.app, &session, typing)
+        .await
+        .unwrap();
+    ann.says(open, "after").await;
+    dan.reads(open, "after").await;
+    assert!(!*typed.lock().unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reports_reach_those_the_org_chose() {
+    let server = Server::start().await;
+    let [ann, ben, cat] = Seat::org(&server, ["ann", "ben", "cat"]).await;
+    ann.act(OrgAction::SetRole {
+        member: ann.id("ben").await,
+        role: Role::Moderator,
+    });
+    ben.sees("the new role", |a| {
+        (a.members.get(&a.me)?.role == Role::Moderator).then_some(())
+    })
+    .await;
+    let group = ann.makes("trio", None, &["ben", "cat"]).await;
+    cat.enters(group).await;
+    ann.says(group, "awful").await;
+    let seen = cat.reads(group, "awful").await;
+    let report = |reason: &str, include_text| OrgAction::Report {
+        conversation: group,
+        message: seen.key,
+        reason: reason.into(),
+        include_text,
+    };
+    let rows = [
+        ("agreed", true, true, "awful"),
+        ("did not agree", true, false, ""),
+        ("org says no", false, true, ""),
+    ];
+    for (reason, allowed, agrees, text) in rows {
+        let setting = [(
+            keys::MODERATION_REPORT_INCLUDES_MESSAGE,
+            Value::Flag(allowed),
+        )];
+        ann.set(&setting).await;
+        cat.has(&setting).await;
+        cat.act(report(reason, agrees));
+        for who in [&ann, &ben] {
+            let got = who
+                .sees("the report", |a| {
+                    a.reports.iter().find(|r| r.reason == reason).cloned()
+                })
+                .await;
+            assert_eq!(
+                (
+                    got.text.as_str(),
+                    got.conversation,
+                    got.seq,
+                    got.author,
+                    got.reporter
+                ),
+                (
+                    text,
+                    group,
+                    seen.seq,
+                    ann.id("ann").await,
+                    ann.id("cat").await
+                ),
+                "{reason}"
+            );
+        }
+    }
+    cat.act(OrgAction::LoadReports);
+    cat.told("Your role does not allow this.").await;
+    let first = ben
+        .sees("a report", |a| a.reports.first().map(|r| r.id))
+        .await;
+    ben.act(OrgAction::CloseReport(first));
+    ben.sees("it closed", |a| (a.reports.len() == 2).then_some(()))
+        .await;
+    ann.act(OrgAction::LoadReports);
+    ann.sees("it closed", |a| (a.reports.len() == 2).then_some(()))
+        .await;
+    // Owners only.
+    ann.set(&[choice(keys::MODERATION_REPORTS_TO, "owner")])
+        .await;
+    ben.act(OrgAction::LoadReports);
+    ben.told("Your role does not allow this.").await;
+    ann.set(&[number(keys::RETENTION_AUDIT_LOG_DAYS, 1)]).await;
+    server.app.advance_clock(2 * DAY_MS);
+    jobs::once(&server.app).await.unwrap();
+    assert_eq!(stored(&server, "SELECT count(*) FROM reports").await, 0);
+}

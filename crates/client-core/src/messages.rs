@@ -1,9 +1,9 @@
 //! Messages: written to disk first, then delivered from the outbox; incoming events; history; disappearing.
 
-use std::path::PathBuf;
+use std::{collections::BTreeSet, path::PathBuf, sync::Arc, time::Duration};
 
 use oniontato_crypto::{Core, Received};
-use oniontato_policy::keys;
+use oniontato_policy::{Policy, Said, keys};
 use oniontato_protocol::{self as protocol, client_frame, content, event, prost::Message as _};
 use serde::{Deserialize, Serialize};
 
@@ -11,16 +11,21 @@ use crate::{
     Id,
     action::OrgAction,
     conversations::{self, Chat},
-    ctx::{Ctx, Error, now, random, reply},
+    ctx::{Ctx, Due, Error, now, random, reply},
     db::{Row, Table},
     event::Change,
-    state::{Body, CallOutcome, Delivery, File, Message, Older, Transfer},
+    features,
+    state::{Aside, AsideKind, Body, CallOutcome, Delivery, File, Message, Older, Transfer},
 };
 
 const PAGE: usize = 50;
-/// How many of the newest messages receipts and reading look at.
-const RECENT: usize = 200;
+/// As many rows as there are.
+const ALL: usize = i64::MAX as usize - 1;
 const TYPING_EVERY_MS: i64 = 3000;
+/// When the server had a problem of its own.
+const TRY_AGAIN: Duration = Duration::from_secs(5);
+/// Messages whose time is up are looked for at least this often, in case the clock was changed.
+const EXPIRY: Duration = Duration::from_secs(5);
 
 /// A message's delivery: Sending -> Sent -> Read, or Sending -> Failed -> (retry) Sending.
 #[derive(Clone, Serialize, Deserialize)]
@@ -45,7 +50,20 @@ pub(crate) struct Stored {
     disappears_at: Option<i64>,
 }
 
+/// What waits in the outbox.
+#[derive(Serialize, Deserialize)]
+struct Outgoing {
+    conversation: [u8; 16],
+    content: Vec<u8>,
+    /// The message this changes, as it was before: put back if the server refuses the change.
+    before: Option<([u8; 16], Stored)>,
+}
+
 impl Stored {
+    pub(crate) fn seq(&self) -> u64 {
+        self.seq
+    }
+
     fn new(sender: Id, seq: u64, sent_at: i64, content: Vec<u8>) -> Self {
         Self {
             seq,
@@ -66,12 +84,13 @@ impl Stored {
 
     fn view(&self, ctx: &Ctx, key: Id, me: Id) -> Message {
         let content = self.content();
-        let mut reply_to = None;
-        let mut mentions_me = false;
+        let (mut reply_to, mut thread) = (None, None);
+        let (mut mentions_me, mut forwarded) = (false, false);
         let body = match content.body {
             _ if self.deleted => Body::Deleted,
             Some(content::Body::Text(text)) => {
-                reply_to = text.reply_to_seq;
+                (reply_to, thread, forwarded) =
+                    (text.reply_to_seq, text.thread_seq, text.forwarded);
                 mentions_me = text.mentions_everyone || text.mentions.iter().any(|m| m[..] == me.0);
                 let files = text
                     .attachments
@@ -101,6 +120,8 @@ impl Stored {
             sent_at: self.sent_at,
             body,
             reply_to,
+            thread,
+            forwarded,
             edited: self.edited,
             reactions: self
                 .reactions
@@ -195,6 +216,11 @@ fn read(ctx: &Ctx, conversation: Id, key: Id) -> Result<Stored, Error> {
     serde_json::from_slice(&bytes).map_err(|e| Error::Storage(e.to_string()))
 }
 
+/// A message as the interface sees it.
+pub(crate) fn view(ctx: &Ctx, conversation: Id, key: Id) -> Result<Message, Error> {
+    Ok(read(ctx, conversation, key)?.view(ctx, key, me(ctx)))
+}
+
 fn by_seq(ctx: &Ctx, conversation: Id, seq: u64) -> Result<Option<(Id, Stored)>, Error> {
     let Some(key) = ctx
         .db
@@ -203,7 +229,81 @@ fn by_seq(ctx: &Ctx, conversation: Id, seq: u64) -> Result<Option<(Id, Stored)>,
     else {
         return Ok(None);
     };
-    Ok(Some((key, read(ctx, conversation, key)?)))
+    match read(ctx, conversation, key) {
+        // Its number stays known, so that it can't come back.
+        Err(Error::Invalid(_)) => Ok(None),
+        found => Ok(Some((key, found?))),
+    }
+}
+
+/// The server's number for a message, which edits, reactions and pins name.
+pub(crate) fn seq(ctx: &Ctx, conversation: Id, key: Id) -> Result<u64, Error> {
+    Some(read(ctx, conversation, key)?.seq)
+        .filter(|seq| *seq > 0)
+        .ok_or(Error::Invalid("Wait until the message is sent."))
+}
+
+/// The messages numbered `from` to `to`, oldest first.
+fn numbered_from(
+    ctx: &Ctx,
+    conversation: Id,
+    from: u64,
+    to: u64,
+) -> Result<Vec<(Id, Stored)>, Error> {
+    let rows = ctx.db.between(
+        Table::Seqs,
+        &numbered(conversation, from),
+        &numbered(conversation, to),
+    )?;
+    let mut found = Vec::with_capacity(rows.len());
+    for key in rows.iter().filter_map(|row| Id::from_slice(&row.value)) {
+        match read(ctx, conversation, key) {
+            Err(Error::Invalid(_)) => {}
+            message => found.push((key, message?)),
+        }
+    }
+    Ok(found)
+}
+
+/// The org's settings; the defaults while the account is loading.
+fn policy(ctx: &Ctx) -> Arc<Policy> {
+    ctx.me().map(|a| a.policy.clone()).unwrap_or_default()
+}
+
+/// A member's role and how long they have been here, as the server says.
+fn standing(ctx: &Ctx, user: Id) -> Result<(protocol::Role, i64), Error> {
+    let wire = conversations::stored_member(&ctx.db, &user.0)?
+        .and_then(|stored| protocol::Member::decode(stored.wire.as_slice()).ok())
+        .unwrap_or_default();
+    Ok((wire.role(), now() - wire.joined_at))
+}
+
+/// Marks our messages as read once everyone else has read that far.
+pub(crate) fn settle_reads(ctx: &Ctx, conversation: Id, chat: &mut Chat) -> Result<(), Error> {
+    let me = me(ctx);
+    let everyone = chat
+        .wire()
+        .member_ids
+        .iter()
+        .filter_map(|m| Id::from_slice(m))
+        .filter(|m| *m != me)
+        .map(|m| {
+            let read = chat.reads.iter().find(|(who, _)| *who == m.0);
+            read.map_or(0, |(_, seq)| *seq)
+        })
+        .min()
+        .unwrap_or(0);
+    if everyone <= chat.read_by_all {
+        return Ok(());
+    }
+    for (key, mut message) in numbered_from(ctx, conversation, chat.read_by_all + 1, everyone)? {
+        if message.sender == me.0 && matches!(message.status, Status::Sent) {
+            message.status = Status::Read;
+            message.put(ctx, conversation, key)?;
+        }
+    }
+    chat.read_by_all = everyone;
+    Ok(())
 }
 
 fn decoded(rows: Vec<Row>) -> impl Iterator<Item = (Id, Stored)> {
@@ -213,14 +313,6 @@ fn decoded(rows: Vec<Row>) -> impl Iterator<Item = (Id, Stored)> {
             serde_json::from_slice(&row.value).ok()?,
         ))
     })
-}
-
-fn recent(ctx: &Ctx, conversation: Id) -> Result<impl Iterator<Item = (Id, Stored)>, Error> {
-    Ok(decoded(
-        ctx.db
-            .page(Table::Messages, &conversation.0, i64::MAX, RECENT)?
-            .0,
-    ))
 }
 
 /// Removes the keys and the downloaded copies of a message's files.
@@ -244,12 +336,9 @@ fn drop_files(ctx: &Ctx, message: &Stored) -> Result<(), Error> {
 
 /// [`drop_files`] for a whole conversation, before its messages go.
 pub(crate) fn forget_files(ctx: &Ctx, conversation: Id) -> Result<(), Error> {
-    let (rows, _) = ctx.db.page(
-        Table::Messages,
-        &conversation.0,
-        i64::MAX,
-        i64::MAX as usize - 1,
-    )?;
+    let (rows, _) = ctx
+        .db
+        .page(Table::Messages, &conversation.0, i64::MAX, ALL)?;
     decoded(rows).try_for_each(|(_, message)| drop_files(ctx, &message))
 }
 
@@ -271,123 +360,210 @@ fn erase(ctx: &Ctx, conversation: Id, key: Id) -> Result<(), Error> {
     Ok(())
 }
 
+/// Drops what waits to go out to a conversation that is gone.
+pub(crate) fn forget_outgoing(ctx: &Ctx, conversation: Id) -> Result<(), Error> {
+    for row in ctx.db.scan(Table::Outbox)? {
+        if outgoing(&row)?.conversation == conversation.0 {
+            ctx.db.remove(Table::Outbox, &row.key)?;
+        }
+    }
+    Ok(())
+}
+
+fn outgoing(row: &Row) -> Result<Outgoing, Error> {
+    serde_json::from_slice(&row.value).map_err(|e| Error::Storage(e.to_string()))
+}
+
+/// The message that an edit, a deletion or a reaction names.
+fn target(content: &protocol::Content) -> Option<u64> {
+    match &content.body {
+        Some(content::Body::Edit(edit)) => Some(edit.seq),
+        Some(content::Body::Delete(delete)) => Some(delete.seq),
+        Some(content::Body::Reaction(reaction)) => Some(reaction.seq),
+        _ => None,
+    }
+}
+
+/// Whether this only the author of the message it names may do.
+fn authors_only(content: &protocol::Content) -> bool {
+    matches!(
+        content.body,
+        Some(content::Body::Edit(_) | content::Body::Delete(_))
+    )
+}
+
+/// Changes a message as an edit, a deletion or a reaction says, if its author and the org's settings allow it: the
+/// sender's app should have asked, but this one checks.
+fn amend(
+    ctx: &Ctx,
+    conversation: Id,
+    by: &Stored,
+    seq: u64,
+    content: protocol::Content,
+) -> Result<(), Error> {
+    let Some((key, mut old)) = by_seq(ctx, conversation, seq)?.filter(|(_, m)| !m.deleted) else {
+        return Ok(());
+    };
+    let said = Said {
+        content: &content,
+        role: protocol::Role::Unspecified,
+        member_for_ms: i64::MAX,
+        age_ms: by.sent_at - old.sent_at,
+        readable: false,
+    };
+    if (authors_only(&content) && old.sender != by.sender) || policy(ctx).refuses(said).is_some() {
+        return Ok(());
+    }
+    match content.body {
+        Some(content::Body::Edit(edit)) => {
+            let mut inner = old.content();
+            let Some(content::Body::Text(text)) = &mut inner.body else {
+                return Ok(());
+            };
+            text.text = edit.text;
+            old.content = inner.encode_to_vec();
+            old.edited = true;
+        }
+        Some(content::Body::Delete(_)) => {
+            drop_files(ctx, &old)?;
+            old.deleted = true;
+            old.content.clear();
+            old.reactions.clear();
+        }
+        Some(content::Body::Reaction(reaction)) => {
+            let found = old
+                .reactions
+                .iter()
+                .position(|(emoji, _)| *emoji == reaction.emoji);
+            let at = found.unwrap_or_else(|| {
+                old.reactions.push((reaction.emoji, Vec::new()));
+                old.reactions.len() - 1
+            });
+            let who = &mut old.reactions[at].1;
+            who.retain(|w| *w != by.sender);
+            if !reaction.remove {
+                who.push(by.sender);
+            }
+            old.reactions.retain(|(_, who)| !who.is_empty());
+        }
+        _ => {}
+    }
+    old.put(ctx, conversation, key)
+}
+
+/// Where something said comes from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Source {
+    /// Written here, or just delivered.
+    Live,
+    /// Fetched because the person looks at older messages.
+    History,
+}
+
 /// What one `Content` does to the conversation, ours or theirs. `message` is new: it takes `key` if it says something.
 fn absorb(
     ctx: &Ctx,
     conversation: Id,
     key: Id,
     mut message: Stored,
-    live: bool,
+    source: Source,
 ) -> Result<(), Error> {
-    let sender = Id(message.sender);
-    let content = message.content();
-    // Only who wrote a message may edit or delete it; a `Delete` by a moderator goes through the server.
-    let target = |seq| by_seq(ctx, conversation, seq);
-    match content.body {
-        Some(content::Body::Edit(edit)) => {
-            if let Some((key, mut old)) =
-                target(edit.seq)?.filter(|(_, m)| m.sender == sender.0 && !m.deleted)
-            {
-                let mut inner = old.content();
-                if let Some(content::Body::Text(text)) = &mut inner.body {
-                    text.text = edit.text;
-                    old.content = inner.encode_to_vec();
-                    old.edited = true;
-                    old.put(ctx, conversation, key)?;
-                }
+    let (me, sender) = (me(ctx), Id(message.sender));
+    let mut content = message.content();
+    if let Some(seq) = target(&content) {
+        return amend(ctx, conversation, &message, seq, content);
+    }
+    let mut chat = Chat::load(&ctx.db, conversation)?;
+    if let Some(content::Body::Receipt(receipt)) = &content.body {
+        if sender != me {
+            match chat.reads.iter_mut().find(|(who, _)| *who == sender.0) {
+                Some((_, read)) => *read = (*read).max(receipt.read_up_to_seq),
+                None => chat.reads.push((sender.0, receipt.read_up_to_seq)),
             }
-        }
-        Some(content::Body::Delete(delete)) => {
-            if let Some((key, mut old)) = target(delete.seq)?.filter(|(_, m)| m.sender == sender.0)
-            {
-                drop_files(ctx, &old)?;
-                old.deleted = true;
-                old.content.clear();
-                old.reactions.clear();
-                old.put(ctx, conversation, key)?;
-            }
-        }
-        Some(content::Body::Reaction(reaction)) => {
-            if let Some((key, mut old)) = target(reaction.seq)?.filter(|(_, m)| !m.deleted) {
-                let found = old
-                    .reactions
-                    .iter()
-                    .position(|(emoji, _)| *emoji == reaction.emoji);
-                let at = found.unwrap_or_else(|| {
-                    old.reactions.push((reaction.emoji, Vec::new()));
-                    old.reactions.len() - 1
-                });
-                let who = &mut old.reactions[at].1;
-                who.retain(|w| *w != sender.0);
-                if !reaction.remove {
-                    who.push(sender.0);
-                }
-                old.reactions.retain(|(_, who)| !who.is_empty());
-                old.put(ctx, conversation, key)?;
-            }
-        }
-        Some(content::Body::Receipt(receipt)) if sender != me(ctx) => {
-            let mut chat = Chat::load(&ctx.db, conversation)?;
-            let read_to = chat.reads.entry(sender.0).or_default();
-            *read_to = (*read_to).max(receipt.read_up_to_seq);
+            settle_reads(ctx, conversation, &mut chat)?;
             chat.save(ctx, conversation)?;
-            let me = me(ctx);
-            // Read means read by everyone else.
-            let everyone = chat
-                .wire()
-                .member_ids
-                .iter()
-                .filter_map(|m| Id::from_slice(m))
-                .filter(|m| *m != me)
-                .map(|m| chat.reads.get(&m.0).copied().unwrap_or(0))
-                .min()
-                .unwrap_or(0);
-            for (key, mut old) in recent(ctx, conversation)? {
-                if old.sender == me.0
-                    && matches!(old.status, Status::Sent)
-                    && old.seq > 0
-                    && old.seq <= everyone
-                {
-                    old.status = Status::Read;
-                    old.put(ctx, conversation, key)?;
-                }
-            }
         }
-        Some(content::Body::Receipt(_)) => {}
-        body => {
-            let me = me(ctx);
-            // Our own start counting now; theirs when first read.
-            if sender == me && content.disappear_after_ms > 0 {
-                message.disappears_at = Some(now() + content.disappear_after_ms);
-            }
-            message.put(ctx, conversation, key)?;
-            let mut chat = Chat::load(&ctx.db, conversation)?;
-            let (text, mentioned) = match body {
-                Some(content::Body::Text(text)) => {
-                    let mentioned =
-                        text.mentions_everyone || text.mentions.iter().any(|m| m[..] == me.0);
-                    let shown = match text.attachments.first() {
-                        Some(attachment) if text.text.is_empty() => attachment.name.clone(),
-                        _ => text.text,
-                    };
-                    (shown, mentioned)
-                }
-                Some(content::Body::Call(_)) => ("Call".to_owned(), false),
-                _ => ("Unreadable message".to_owned(), false),
+        return Ok(());
+    }
+    let policy = policy(ctx);
+    content.disappear_after_ms = policy.timer(content.disappear_after_ms);
+    let (shown, mentioned) = match &mut content.body {
+        Some(content::Body::Text(text)) => {
+            text.mentions_everyone &= policy
+                .who(keys::CHANNELS_WHO_MAY_MENTION_EVERYONE)
+                .allows(standing(ctx, sender)?.0);
+            message.edited = text.edited;
+            let shown = match text.attachments.first() {
+                Some(attachment) if text.text.is_empty() => attachment.name.clone(),
+                _ => text.text.clone(),
             };
-            if chat
-                .last
-                .as_ref()
-                .is_none_or(|last| last.2 <= message.sent_at)
-            {
-                chat.last = Some((sender.0, text, message.sent_at));
-            }
-            if live && sender != me {
-                chat.unread += 1;
-                chat.mentions += u32::from(mentioned);
-            }
-            chat.save(ctx, conversation)?;
+            let mentioned = text.mentions_everyone || text.mentions.iter().any(|m| m[..] == me.0);
+            (shown, mentioned)
         }
+        Some(content::Body::Call(_)) => ("Call".to_owned(), false),
+        _ => ("Unreadable message".to_owned(), false),
+    };
+    if content.body.is_some() {
+        message.content = content.encode_to_vec();
+    }
+    // Ours start counting now, and so do those looked up. New ones from others do when they are first read.
+    if content.disappear_after_ms > 0 && (sender == me || source == Source::History) {
+        message.disappears_at = Some(now() + content.disappear_after_ms);
+    }
+    message.put(ctx, conversation, key)?;
+    if chat
+        .last
+        .as_ref()
+        .is_none_or(|last| last.2 <= message.sent_at)
+    {
+        chat.last = Some((sender.0, shown, message.sent_at));
+    }
+    if source == Source::Live && sender != me {
+        chat.unread += 1;
+        chat.mentions += u32::from(mentioned);
+    }
+    chat.save(ctx, conversation)
+}
+
+/// Refuses, in plain words and before anything is stored, what the org's settings or the conversation don't allow.
+fn check(
+    ctx: &Ctx,
+    chat: &Chat,
+    conversation: Id,
+    content: &protocol::Content,
+) -> Result<(), Error> {
+    let me = me(ctx);
+    let (role, member_for_ms) = standing(ctx, me)?;
+    let named = match target(content) {
+        Some(seq) => {
+            let (_, message) =
+                by_seq(ctx, conversation, seq)?.ok_or(Error::Invalid("That message is gone."))?;
+            if authors_only(content) && message.sender != me.0 {
+                return Err(Error::Invalid("You can only change your own messages."));
+            }
+            Some(message)
+        }
+        None => None,
+    };
+    let said = Said {
+        content,
+        role,
+        member_for_ms,
+        age_ms: named.map_or(0, |message| now() - message.sent_at),
+        readable: chat.server_readable(),
+    };
+    if let Some(refusal) = policy(ctx).refuses(said) {
+        return Err(Error::Invalid(refusal.message));
+    }
+    // The server can't tell a reaction from a message when both are encrypted.
+    let reacts = matches!(content.body, Some(content::Body::Reaction(_)));
+    let wire = chat.wire();
+    if wire.announcement
+        && role < protocol::Role::Moderator
+        && wire.my_role() != protocol::Role::Owner
+        && !(reacts && chat.server_readable())
+    {
+        return Err(Error::Invalid("Only moderators may post here."));
     }
     Ok(())
 }
@@ -396,21 +572,43 @@ fn absorb(
 pub(crate) async fn send_content(
     ctx: &Ctx,
     conversation: Id,
-    content: protocol::Content,
+    mut content: protocol::Content,
 ) -> Result<(), Error> {
+    let chat = Chat::load(&ctx.db, conversation)?;
+    if matches!(
+        content.body,
+        Some(content::Body::Text(_) | content::Body::Call(_))
+    ) {
+        content.disappear_after_ms = policy(ctx).timer(chat.wire().disappear_after_ms);
+    }
+    if !matches!(content.body, Some(content::Body::Receipt(_))) {
+        check(ctx, &chat, conversation, &content)?;
+    }
+    let before = match target(&content) {
+        Some(seq) => by_seq(ctx, conversation, seq)?.map(|(key, message)| (key.0, message)),
+        None => None,
+    };
     let key = Id(random()?);
     let written = now();
     let bytes = content.encode_to_vec();
     let mut message = Stored::new(me(ctx), 0, written, bytes.clone());
     message.status = Status::Sending;
-    absorb(ctx, conversation, key, message, true)?;
-    ctx.db.write(
-        Table::Outbox,
-        &key.0,
-        written,
-        &[&conversation.0[..], &bytes].concat(),
+    absorb(ctx, conversation, key, message, Source::Live)?;
+    queue(
+        ctx,
+        key,
+        &Outgoing {
+            conversation: conversation.0,
+            content: bytes,
+            before,
+        },
     )?;
     flush(ctx).await
+}
+
+fn queue(ctx: &Ctx, key: Id, outgoing: &Outgoing) -> Result<(), Error> {
+    let row = serde_json::to_vec(outgoing).map_err(|e| Error::Storage(e.to_string()))?;
+    ctx.db.write(Table::Outbox, &key.0, now(), &row)
 }
 
 async fn deliver(
@@ -427,8 +625,13 @@ async fn deliver(
     if Chat::load(&ctx.db, conversation)?.server_readable() {
         send.plaintext = bytes.to_vec().into();
     } else {
-        // Waits in the outbox until someone adds this device.
-        let Some(epoch) = ctx.core().epoch(conversation.0) else {
+        // Waits in the outbox until someone adds this device, and while a commit of ours has no answer.
+        let settled = ctx.db.read(Table::Commits, &conversation.0)?.is_none();
+        let Some(epoch) = ctx
+            .core()
+            .epoch(conversation.0)
+            .filter(|e| settled && *e > 0)
+        else {
             return Ok(None);
         };
         let content = protocol::Content::decode(bytes).map_err(|_| Error::Protocol)?;
@@ -441,48 +644,68 @@ async fn deliver(
     reply!(ctx.conn.request(body).await?, MessageAccepted).map(Some)
 }
 
-/// Sends what waits, oldest first.
+/// Sends what waits, oldest first. A conversation that has to wait doesn't hold up the others.
 pub(crate) async fn flush(ctx: &Ctx) -> Result<(), Error> {
     use protocol::ErrorCode::{Internal, RateLimited, StaleEpoch};
     let _one_at_a_time = ctx.sending.lock().await;
-    if !ctx.conn.online() {
-        return Ok(());
-    }
+    let mut waiting = BTreeSet::new();
     for row in ctx.db.scan(Table::Outbox)? {
-        let (Some(key), Some((conversation, bytes))) =
-            (Id::from_slice(&row.key), row.value.split_at_checked(16))
-        else {
+        if !ctx.conn.online() {
+            return Ok(());
+        }
+        let out = outgoing(&row)?;
+        let (key, conversation) = (
+            Id::from_slice(&row.key).ok_or(Error::Protocol)?,
+            Id(out.conversation),
+        );
+        if waiting.contains(&conversation) {
             continue;
-        };
-        let Some(conversation) = Id::from_slice(conversation) else {
-            continue;
-        };
-        let outcome = match deliver(ctx, conversation, key, bytes).await {
-            Ok(None) => continue,
+        }
+        let outcome = match deliver(ctx, conversation, key, &out.content).await {
             Ok(Some(accepted)) => Ok(accepted),
-            // Kept for later: after the winning commit, the next connection, or a pause.
-            Err(Error::Offline) => break,
-            Err(error) if matches!(error.code(), Some(StaleEpoch | RateLimited | Internal)) => {
-                break;
+            // Until a commit or a welcome arrives; then this runs again.
+            Ok(None) | Err(Error::Crypto(oniontato_crypto::Error::State(_))) => {
+                waiting.insert(conversation);
+                continue;
+            }
+            // The next connection sends it; the server knows it if only the answer was lost.
+            Err(Error::Offline) => return Ok(()),
+            Err(Error::Server(error)) if error.code() == StaleEpoch => {
+                waiting.insert(conversation);
+                continue;
+            }
+            Err(Error::Server(error)) if matches!(error.code(), RateLimited | Internal) => {
+                let pause = u64::try_from(error.retry_after_ms).unwrap_or(0);
+                ctx.later(Due::Flush, Duration::from_millis(pause).max(TRY_AGAIN));
+                return Ok(());
             }
             Err(error) => Err(error),
         };
         ctx.db.remove(Table::Outbox, &key.0)?;
-        // Only what says something has a message to update.
-        let Ok(mut message) = read(ctx, conversation, key) else {
-            if let Err(error) = outcome {
+        // Only what says something has a message of its own.
+        match (outcome, read(ctx, conversation, key)) {
+            (Ok(accepted), Ok(mut message)) => {
+                let read_by_all = Chat::load(&ctx.db, conversation)?.read_by_all;
+                (message.seq, message.sent_at) = (accepted.seq, accepted.sent_at);
+                // Their receipt may have overtaken our answer.
+                message.status = match accepted.seq <= read_by_all {
+                    true => Status::Read,
+                    false => Status::Sent,
+                };
+                message.put(ctx, conversation, key)?;
+            }
+            (Err(error), Ok(mut message)) => {
+                message.status = Status::Failed(error.to_string());
+                message.put(ctx, conversation, key)?;
+            }
+            (Ok(_), Err(_)) => {}
+            (Err(error), Err(_)) => {
+                if let Some((key, before)) = out.before {
+                    before.put(ctx, conversation, Id(key))?;
+                }
                 ctx.emit.problem(error);
             }
-            continue;
-        };
-        match outcome {
-            Ok(accepted) => {
-                (message.seq, message.sent_at, message.status) =
-                    (accepted.seq, accepted.sent_at, Status::Sent);
-            }
-            Err(error) => message.status = Status::Failed(error.to_string()),
         }
-        message.put(ctx, conversation, key)?;
     }
     Ok(())
 }
@@ -502,7 +725,7 @@ async fn listed<T>(
     }
 }
 
-async fn incoming(ctx: &Ctx, event: protocol::Event, live: bool) -> Result<(), Error> {
+async fn incoming(ctx: &Ctx, event: protocol::Event, source: Source) -> Result<(), Error> {
     let Some(body) = event.body else {
         return Ok(());
     };
@@ -515,8 +738,25 @@ async fn incoming(ctx: &Ctx, event: protocol::Event, live: bool) -> Result<(), E
             .read(Table::Seqs, &numbered(conversation, event.seq))?
             .is_some();
     let said = |sender, content| Stored::new(sender, event.seq, event.sent_at, content);
+    if matches!(
+        body,
+        event::Body::MlsMessage(_) | event::Body::MlsCommit(_) | event::Body::MlsWelcome(_)
+    ) {
+        // Whether our own commit won decides which epoch these are for.
+        match conversations::settle(ctx, conversation).await {
+            Err(error @ (Error::Offline | Error::Storage(_))) => return Err(error),
+            Err(error) => log::warn!("a commit was refused: {error}"),
+            Ok(()) => {}
+        }
+    }
     match body {
         event::Body::MlsMessage(_) | event::Body::Readable(_) if known => {}
+        // What was still on its way when we left.
+        event::Body::MlsMessage(_) | event::Body::Readable(_)
+            if ctx
+                .db
+                .read(Table::Conversations, &conversation.0)?
+                .is_none() => {}
         event::Body::MlsMessage(bytes) => {
             let (sender, content) = match listed(ctx, conversation, |core| {
                 core.decrypt(conversation.0, &bytes)
@@ -543,7 +783,7 @@ async fn incoming(ctx: &Ctx, event: protocol::Event, live: bool) -> Result<(), E
                 conversation,
                 Id(random()?),
                 said(sender, content),
-                live,
+                source,
             )?;
         }
         event::Body::Readable(bytes) => {
@@ -552,20 +792,24 @@ async fn incoming(ctx: &Ctx, event: protocol::Event, live: bool) -> Result<(), E
                 conversation,
                 Id(random()?),
                 said(sender, bytes.to_vec()),
-                live,
+                source,
             )?;
         }
+        // Made before anyone added this device; its welcome is of a later epoch.
+        event::Body::MlsCommit(_) if ctx.core().epoch(conversation.0).is_none() => {}
         event::Body::MlsCommit(bytes) => {
             listed(ctx, conversation, |core| {
                 core.decrypt(conversation.0, &bytes)
             })
             .await?;
+            conversations::caught_up(ctx, conversation)?;
         }
         event::Body::MlsWelcome(bytes) => {
             listed(ctx, conversation, |core| core.join(&bytes, conversation.0)).await?;
             // No longer waiting for keys.
             if let Ok(chat) = Chat::load(&ctx.db, conversation) {
                 chat.save(ctx, conversation)?;
+                conversations::caught_up(ctx, conversation)?;
             }
         }
         event::Body::RemovedSeq(seq) => {
@@ -592,7 +836,7 @@ pub(crate) async fn apply(ctx: &Ctx, events: Vec<protocol::Event>) -> Result<(),
     for event in events {
         let id = event.event_id;
         if id > done {
-            match incoming(ctx, event, true).await {
+            match incoming(ctx, event, Source::Live).await {
                 Ok(()) => {}
                 // It comes again after the reconnect.
                 Err(error @ (Error::Offline | Error::Storage(_))) => return Err(error),
@@ -618,9 +862,10 @@ fn page(ctx: &Ctx, conversation: Id, before: i64) -> Result<(Vec<Message>, Older
         .db
         .page(Table::Messages, &conversation.0, before, PAGE)?;
     let me = me(ctx);
-    let messages = decoded(rows)
+    let mut messages: Vec<_> = decoded(rows)
         .map(|(key, stored)| stored.view(ctx, key, me))
         .collect();
+    messages.sort_by_key(Message::order);
     // A server-readable channel has history we may not hold.
     let more = more || Chat::load(&ctx.db, conversation)?.server_readable();
     Ok((messages, if more { Older::Available } else { Older::None }))
@@ -640,98 +885,230 @@ pub(crate) fn open(ctx: &Ctx, conversation: Id) -> Result<(), Error> {
     Ok(())
 }
 
-async fn older(ctx: &Ctx, conversation: Id) -> Result<(), Error> {
-    let loaded = ctx
-        .me()
-        .and_then(|a| a.timelines.get(&conversation).cloned());
-    let oldest = loaded.as_ref().and_then(|t| t.messages.first());
-    let before = oldest.map_or(i64::MAX, |m| m.sent_at);
-    let (mut messages, mut older) = page(ctx, conversation, before)?;
-    let readable = Chat::load(&ctx.db, conversation)?.server_readable();
-    if messages.len() < PAGE && readable && ctx.conn.online() {
-        let get = protocol::GetHistory {
-            conversation_id: conversation.0.to_vec().into(),
-            before_seq: oldest.map_or(0, |m| m.seq),
-            limit: PAGE as u32,
-        };
-        let answer = ctx.conn.request(client_frame::Body::GetHistory(get)).await;
-        let history = match answer.and_then(|body| reply!(body, History)) {
-            Ok(history) => history,
-            Err(error) => {
-                ctx.emit.change(
-                    ctx.account,
-                    Change::Older {
-                        conversation,
-                        messages,
-                        older,
-                    },
-                );
-                return Err(error);
+/// Where a page ends: the time and number of its oldest message.
+type Cursor = (i64, u64);
+
+/// Shows the page before `oldest`. Returns the new oldest and whether there is more.
+async fn older(
+    ctx: &Ctx,
+    conversation: Id,
+    oldest: Option<Cursor>,
+) -> Result<(Option<Cursor>, Older), Error> {
+    // Messages of the same millisecond may be on both sides of the edge; they are shown once.
+    let before = oldest.map_or(i64::MAX, |(sent_at, _)| sent_at.saturating_add(1));
+    let (mut messages, mut more) = page(ctx, conversation, before)?;
+    let mut failed = None;
+    if messages.len() < PAGE
+        && Chat::load(&ctx.db, conversation)?.server_readable()
+        && ctx.conn.online()
+    {
+        match history(
+            ctx,
+            conversation,
+            oldest.map_or(0, |(_, seq)| seq),
+            Source::History,
+        )
+        .await
+        {
+            Ok((_, left)) => {
+                messages = page(ctx, conversation, before)?.0;
+                if !left && messages.len() < PAGE {
+                    more = Older::None;
+                }
             }
-        };
-        // Newest first on the wire.
-        for event in history.events.into_iter().rev() {
-            incoming(ctx, event, false).await?;
-        }
-        (messages, older) = page(ctx, conversation, before)?;
-        if !history.more && messages.len() < PAGE {
-            older = Older::None;
+            Err(error) => failed = Some(error),
         }
     }
+    let cursor = messages.first().map(|m| (m.sent_at, m.seq)).or(oldest);
     ctx.emit.change(
         ctx.account,
         Change::Older {
             conversation,
             messages,
-            older,
+            older: more,
         },
+    );
+    failed.map_or(Ok((cursor, more)), Err)
+}
+
+/// Fetches a page of a server-readable channel. Returns its oldest number and whether the server has more.
+async fn history(
+    ctx: &Ctx,
+    conversation: Id,
+    before_seq: u64,
+    source: Source,
+) -> Result<(Option<u64>, bool), Error> {
+    let get = protocol::GetHistory {
+        conversation_id: conversation.0.to_vec().into(),
+        before_seq,
+        limit: PAGE as u32,
+    };
+    let page = reply!(
+        ctx.conn
+            .request(client_frame::Body::GetHistory(get))
+            .await?,
+        History
+    )?;
+    let oldest = page.events.last().map(|event| event.seq);
+    // Newest first on the wire.
+    for event in page.events.into_iter().rev() {
+        incoming(ctx, event, source).await?;
+    }
+    Ok((oldest, page.more))
+}
+
+/// One message of a server-readable channel, only to look at: storing it would leave a gap before it.
+async fn look_up(ctx: &Ctx, conversation: Id, seq: u64) -> Result<Option<(Id, Stored)>, Error> {
+    let get = protocol::GetHistory {
+        conversation_id: conversation.0.to_vec().into(),
+        before_seq: seq + 1,
+        limit: 1,
+    };
+    let page = reply!(
+        ctx.conn
+            .request(client_frame::Body::GetHistory(get))
+            .await?,
+        History
+    )?;
+    let Some(event) = page.events.into_iter().find(|event| event.seq == seq) else {
+        return Ok(None);
+    };
+    let (Some(sender), Some(event::Body::Readable(bytes))) =
+        (Id::from_slice(&event.sender_user_id), event.body)
+    else {
+        return Err(Error::Protocol);
+    };
+    let found = Stored::new(sender, event.seq, event.sent_at, bytes.to_vec());
+    Ok(Some((Id(random()?), found)))
+}
+
+/// Everything newer than what this device holds of a server-readable channel.
+pub(crate) async fn fetch_missed(ctx: &Ctx, conversation: Id) -> Result<(), Error> {
+    let held = ctx
+        .db
+        .between(
+            Table::Seqs,
+            &numbered(conversation, 0),
+            &numbered(conversation, u64::MAX),
+        )?
+        .last()
+        .and_then(|row| row.key.get(16..)?.try_into().ok())
+        .map_or(0, u64::from_be_bytes);
+    let mut before = 0;
+    while let (Some(oldest), true) = history(ctx, conversation, before, Source::Live).await?
+        && oldest > held
+    {
+        before = oldest;
+    }
+    Ok(())
+}
+
+/// Loads older pages until the message is shown, or there are no more.
+async fn show(ctx: &Ctx, conversation: Id, seq: u64) -> Result<(), Error> {
+    open(ctx, conversation)?;
+    let mut oldest = page(ctx, conversation, i64::MAX)?
+        .0
+        .first()
+        .map(|m| (m.sent_at, m.seq));
+    // Numbers grow with time; 0 is one that isn't sent yet.
+    while oldest.is_none_or(|(_, reached)| reached == 0 || reached > seq) {
+        let (next, more) = older(ctx, conversation, oldest).await?;
+        if more != Older::Available || next == oldest {
+            break;
+        }
+        oldest = next;
+    }
+    Ok(())
+}
+
+/// Shows the pins or a thread beside the conversation.
+pub(crate) async fn aside(ctx: &Ctx, conversation: Id, kind: AsideKind) -> Result<(), Error> {
+    let me = me(ctx);
+    let messages = match kind {
+        AsideKind::Pins => {
+            let mut pins = Vec::new();
+            let chat = Chat::load(&ctx.db, conversation)?;
+            for seq in chat.wire().pinned_seqs {
+                let held = by_seq(ctx, conversation, seq)?;
+                let found = match held {
+                    None if chat.server_readable() && ctx.conn.online() => {
+                        look_up(ctx, conversation, seq).await?
+                    }
+                    held => held,
+                };
+                pins.extend(found.map(|(key, stored)| stored.view(ctx, key, me)));
+            }
+            pins
+        }
+        AsideKind::Thread(root) => {
+            let rows = ctx
+                .db
+                .page(Table::Messages, &conversation.0, i64::MAX, ALL)?
+                .0;
+            decoded(rows)
+                .map(|(key, stored)| stored.view(ctx, key, me))
+                .filter(|m| m.seq == root || m.thread == Some(root))
+                .collect()
+        }
+    };
+    ctx.emit.change(
+        ctx.account,
+        Change::Aside(Aside {
+            conversation,
+            kind,
+            messages,
+        }),
     );
     Ok(())
 }
 
 async fn mark_read(ctx: &Ctx, conversation: Id) -> Result<(), Error> {
     let me = me(ctx);
+    let mut chat = Chat::load(&ctx.db, conversation)?;
+    let unseen = numbered_from(ctx, conversation, chat.read_to + 1, u64::MAX)?;
+    if unseen.is_empty() && chat.unread == 0 {
+        return Ok(());
+    }
     let mut newest = 0;
-    for (key, mut message) in recent(ctx, conversation)? {
+    for (key, mut message) in unseen {
+        chat.read_to = message.seq;
         if message.sender == me.0 {
             continue;
         }
-        newest = newest.max(message.seq);
+        newest = message.seq;
         let after = message.content().disappear_after_ms;
         if after > 0 && message.disappears_at.is_none() {
             message.disappears_at = Some(now() + after);
             message.put(ctx, conversation, key)?;
         }
     }
-    let mut chat = Chat::load(&ctx.db, conversation)?;
     (chat.unread, chat.mentions) = (0, 0);
-    let receipts = ctx.state().settings.read_receipts
-        && ctx
-            .me()
-            .is_some_and(|a| a.policy.text(keys::MESSAGES_READ_RECEIPTS) != "off");
-    let tell = receipts && newest > chat.receipt_sent;
+    let policy = policy(ctx);
+    let wanted = match policy.text(keys::MESSAGES_READ_RECEIPTS).as_str() {
+        "off" => false,
+        "on" => true,
+        _ => ctx.state().settings.read_receipts,
+    };
+    // Where the server counts every message, a receipt would take the place of one.
+    let wire = chat.wire();
+    let counted = wire.kind() == protocol::ConversationKind::Channel
+        && !chat.server_readable()
+        && (wire.announcement || policy.number(keys::MESSAGES_SLOW_MODE_MS) > 0);
+    let tell = wanted && !counted && newest > chat.receipt_sent;
     if tell {
         chat.receipt_sent = newest;
     }
     chat.save(ctx, conversation)?;
     if tell {
-        let receipt = content::Body::Receipt(protocol::Receipt {
+        let receipt = protocol::Receipt {
             read_up_to_seq: newest,
-        });
-        send_content(
-            ctx,
-            conversation,
-            protocol::Content {
-                body: Some(receipt),
-                ..Default::default()
-            },
-        )
-        .await?;
+        };
+        say(ctx, conversation, content::Body::Receipt(receipt)).await?;
     }
     Ok(())
 }
 
-/// A text message as typed, with who it mentions.
+/// A text message as typed, with who it mentions. It is no longer a draft.
 pub(crate) fn text(
     ctx: &Ctx,
     conversation: Id,
@@ -751,26 +1128,27 @@ pub(crate) fn text(
             .filter(|m| named.contains(&m.username.as_str()));
         members.map(|m| m.id.0.to_vec().into()).collect()
     });
-    let mentions_everyone = named.contains(&"everyone");
+    let mentions_everyone = named.contains(&"everyone")
+        && policy(ctx)
+            .who(keys::CHANNELS_WHO_MAY_MENTION_EVERYONE)
+            .allows(standing(ctx, me(ctx))?.0);
+    let mut chat = Chat::load(&ctx.db, conversation)?;
+    if !chat.draft.is_empty() {
+        chat.draft.clear();
+        chat.store(&ctx.db, conversation)?;
+    }
     let text = protocol::Text {
         text,
         reply_to_seq: reply_to,
         attachments,
         mentions,
         mentions_everyone,
+        ..Default::default()
     };
     Ok(protocol::Content {
         body: Some(content::Body::Text(text)),
-        disappear_after_ms: Chat::load(&ctx.db, conversation)?.wire().disappear_after_ms,
         ..Default::default()
     })
-}
-
-/// The server's number for a message, which edits, deletions and reactions name.
-fn sent_seq(message: &Stored) -> Result<u64, Error> {
-    Some(message.seq)
-        .filter(|seq| *seq > 0)
-        .ok_or(Error::Invalid("Wait until the message is sent."))
 }
 
 async fn say(ctx: &Ctx, conversation: Id, body: content::Body) -> Result<(), Error> {
@@ -799,9 +1177,16 @@ pub(crate) async fn handle(ctx: &Ctx, action: OrgAction) -> Result<(), Error> {
         }
         OrgAction::SetDraft { conversation, text } => {
             let mut chat = Chat::load(&ctx.db, conversation)?;
-            if !text.is_empty() && now() - chat.typed_at >= TYPING_EVERY_MS {
+            let typing = !text.is_empty()
+                && now() - chat.typed_at >= TYPING_EVERY_MS
+                && policy(ctx).flag(keys::MESSAGES_TYPING_INDICATORS);
+            if typing {
                 chat.typed_at = now();
-                chat.save(ctx, conversation)?;
+            }
+            // The interface has the draft already.
+            chat.draft = text;
+            chat.store(&ctx.db, conversation)?;
+            if typing {
                 let typing = protocol::Typing {
                     conversation_id: conversation.0.to_vec().into(),
                     user_id: me(ctx).0.to_vec().into(),
@@ -817,8 +1202,15 @@ pub(crate) async fn handle(ctx: &Ctx, action: OrgAction) -> Result<(), Error> {
             if matches!(message.status, Status::Failed(_)) {
                 message.status = Status::Sending;
                 message.put(ctx, conversation, key)?;
-                let row = [&conversation.0[..], &message.content].concat();
-                ctx.db.write(Table::Outbox, &key.0, now(), &row)?;
+                queue(
+                    ctx,
+                    key,
+                    &Outgoing {
+                        conversation: conversation.0,
+                        content: message.content,
+                        before: None,
+                    },
+                )?;
                 flush(ctx).await?;
             }
         }
@@ -827,7 +1219,7 @@ pub(crate) async fn handle(ctx: &Ctx, action: OrgAction) -> Result<(), Error> {
             message,
             text,
         } => {
-            let seq = sent_seq(&read(ctx, conversation, message)?)?;
+            let seq = seq(ctx, conversation, message)?;
             say(
                 ctx,
                 conversation,
@@ -858,7 +1250,7 @@ pub(crate) async fn handle(ctx: &Ctx, action: OrgAction) -> Result<(), Error> {
             if !ctx.conn.online() {
                 return Err(Error::Offline);
             }
-            let seq = sent_seq(&read(ctx, conversation, key)?)?;
+            let seq = seq(ctx, conversation, key)?;
             let remove = protocol::RemoveMessage {
                 conversation_id: conversation.0.to_vec().into(),
                 seq,
@@ -873,35 +1265,91 @@ pub(crate) async fn handle(ctx: &Ctx, action: OrgAction) -> Result<(), Error> {
             message,
             emoji,
         } => {
+            let seq = seq(ctx, conversation, message)?;
             let message = read(ctx, conversation, message)?;
             let mine = me(ctx).0;
             let remove = message
                 .reactions
                 .iter()
                 .any(|(e, who)| *e == emoji && who.contains(&mine));
-            let reaction = protocol::Reaction {
-                seq: sent_seq(&message)?,
-                emoji,
-                remove,
-            };
+            let reaction = protocol::Reaction { seq, emoji, remove };
             say(ctx, conversation, content::Body::Reaction(reaction)).await?;
         }
-        OrgAction::LoadOlder(conversation) => older(ctx, conversation).await?,
+        OrgAction::SendInThread {
+            conversation,
+            thread,
+            text: written,
+        } => {
+            let mut content = text(ctx, conversation, written, None, Vec::new())?;
+            if let Some(content::Body::Text(text)) = &mut content.body {
+                text.thread_seq = Some(thread);
+            }
+            send_content(ctx, conversation, content).await?;
+        }
+        OrgAction::OpenAside { conversation, kind } => aside(ctx, conversation, kind).await?,
+        OrgAction::ShowMessage { conversation, seq } => show(ctx, conversation, seq).await?,
+        OrgAction::LoadOlder(conversation) => {
+            let account = ctx.me();
+            let timeline = account
+                .as_ref()
+                .and_then(|a| a.timelines.get(&conversation));
+            let oldest = timeline.and_then(|t| t.messages.first());
+            older(ctx, conversation, oldest.map(|m| (m.sent_at, m.seq))).await?;
+        }
         OrgAction::MarkRead(conversation) => mark_read(ctx, conversation).await?,
         _ => {}
     }
     Ok(())
 }
 
+/// Sends a copy of a message to another conversation. Its files are uploaded again, since they belong to the
+/// conversation they were sent in.
+pub(crate) async fn forward(ctx: &Ctx, from: Id, message: Id, to: Id) -> Result<(), Error> {
+    let Some(content::Body::Text(original)) = read(ctx, from, message)?.content().body else {
+        return Err(Error::Invalid("This message can't be forwarded."));
+    };
+    let chat = Chat::load(&ctx.db, to)?;
+    let mut copy = protocol::Content {
+        body: Some(content::Body::Text(protocol::Text {
+            text: original.text.clone(),
+            forwarded: true,
+            ..Default::default()
+        })),
+        disappear_after_ms: policy(ctx).timer(chat.wire().disappear_after_ms),
+        ..Default::default()
+    };
+    // Before anything is uploaded.
+    check(ctx, &chat, to, &copy)?;
+    let mut attachments = Vec::with_capacity(original.attachments.len());
+    for attachment in &original.attachments {
+        let path = ctx
+            .db
+            .read(Table::LocalFiles, &attachment.file_id)?
+            .and_then(|path| String::from_utf8(path).ok())
+            .ok_or(Error::Invalid(
+                "Download the message's files before you forward it.",
+            ))?;
+        attachments.push(features::files::upload(ctx, to, path.as_ref()).await?);
+    }
+    if let Some(content::Body::Text(text)) = &mut copy.body {
+        text.attachments = attachments;
+    }
+    send_content(ctx, to, copy).await
+}
+
+/// How long until a message's time is up.
+pub(crate) fn next_expiry(ctx: &Ctx) -> Duration {
+    let next = ctx.db.first(Table::Timers).ok().flatten();
+    let left = next.map_or(0, |at| u64::try_from(at - now()).unwrap_or(0));
+    match next {
+        Some(_) => Duration::from_millis(left).min(EXPIRY),
+        None => EXPIRY,
+    }
+}
+
 /// Removes messages whose time is up.
 pub(crate) fn expire(ctx: &Ctx) -> Result<(), Error> {
-    let due = now();
-    for row in ctx
-        .db
-        .scan(Table::Timers)?
-        .into_iter()
-        .take_while(|row| row.ord <= due)
-    {
+    for row in ctx.db.page(Table::Timers, &[], now() + 1, ALL)?.0 {
         let ids = row
             .key
             .split_at_checked(16)

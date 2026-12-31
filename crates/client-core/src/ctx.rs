@@ -1,17 +1,18 @@
 //! What every effect gets, one for each signed-in account, and the errors effects return.
 
 use std::{
+    collections::BTreeMap,
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use oniontato_crypto::Core;
 use oniontato_protocol as protocol;
-use tokio::sync::watch;
+use tokio::{sync::watch, time::Instant};
 
 use crate::{
-    AccountId, MediaFactory,
+    AccountId, Id, MediaFactory,
     db::Db,
     event::Emit,
     net::Conn,
@@ -76,6 +77,15 @@ pub(crate) fn random<const N: usize>() -> Result<[u8; N], Error> {
     Ok(bytes)
 }
 
+/// What an account's worker does later, at most once each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Due {
+    /// Compare a conversation's group with its members.
+    Reconcile(Id),
+    /// Send what waits.
+    Flush,
+}
+
 pub(crate) struct Ctx {
     pub account: AccountId,
     pub conn: Conn,
@@ -90,11 +100,47 @@ pub(crate) struct Ctx {
     pub states: watch::Receiver<Arc<AppState>>,
     /// One delivery at a time, so the outbox goes out in order.
     pub sending: tokio::sync::Mutex<()>,
+    pub due: watch::Sender<BTreeMap<Due, Instant>>,
     /// The call this account rings with or is in.
     pub call: tokio::sync::Mutex<Option<crate::features::calls::Live>>,
 }
 
 impl Ctx {
+    /// Has the worker do this after `wait`, or when it was due already if that is sooner.
+    pub(crate) fn later(&self, what: Due, wait: Duration) {
+        let at = Instant::now() + wait;
+        self.due.send_modify(|due| {
+            due.entry(what)
+                .and_modify(|old| *old = at.min(*old))
+                .or_insert(at);
+        });
+    }
+
+    /// Waits for the next thing that is due, and takes it. Safe to drop while waiting.
+    pub(crate) async fn next_due(&self) -> Due {
+        let mut changes = self.due.subscribe();
+        loop {
+            let next = changes
+                .borrow_and_update()
+                .iter()
+                .map(|(what, at)| (*at, *what))
+                .min();
+            // The sender lives in `self`, so `changed` always comes back with a change.
+            match next {
+                None => drop(changes.changed().await),
+                Some((at, what)) => tokio::select! {
+                    () = tokio::time::sleep_until(at) => {
+                        self.due.send_modify(|due| {
+                            due.remove(&what);
+                        });
+                        return what;
+                    }
+                    _ = changes.changed() => {}
+                },
+            }
+        }
+    }
+
     /// Runs a crypto call and persists whatever it changed, also when it failed halfway.
     pub(crate) fn crypto<T>(
         &self,

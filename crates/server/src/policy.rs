@@ -37,13 +37,8 @@ pub(crate) fn load(c: &Connection, org: [u8; 16]) -> Result<Policy, Error> {
 
 /// The org's settings, cached until [`update`] changes them.
 pub async fn of(app: &App, org: [u8; 16]) -> Result<Arc<Policy>, Error> {
-    if let Some(policy) = app
-        .policies
-        .read()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get(&org)
-    {
-        return Ok(Arc::clone(policy));
+    if let Some(policy) = cached(app, org) {
+        return Ok(policy);
     }
     let policy = Arc::new(app.db.read(move |c| load(c, org)).await?);
     app.policies
@@ -51,6 +46,15 @@ pub async fn of(app: &App, org: [u8; 16]) -> Result<Arc<Policy>, Error> {
         .unwrap_or_else(PoisonError::into_inner)
         .insert(org, Arc::clone(&policy));
     Ok(policy)
+}
+
+/// [`of`], if it was asked for since the server started. Signing in asks for it.
+pub(crate) fn cached(app: &App, org: [u8; 16]) -> Option<Arc<Policy>> {
+    app.policies
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&org)
+        .cloned()
 }
 
 pub fn require_role(s: &Session, lowest: Role) -> Result<(), Error> {

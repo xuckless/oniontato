@@ -7,10 +7,11 @@ use std::{
 };
 
 use futures::{SinkExt, StreamExt};
-use oniontato_crypto::Core;
+use oniontato_crypto::{Core, Record};
 use oniontato_protocol::{
     self as protocol, ErrorCode, client_frame, prost::Message as _, server_frame,
 };
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::{
     net::TcpStream,
@@ -22,7 +23,8 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
 use crate::{
     AccountId,
     client::Job,
-    ctx::{Error, random, reply},
+    ctx::{Ctx, Error, random, reply},
+    db::{Db, Table},
     event::{Change, Emit},
     join::Facts,
     state::Connection,
@@ -33,11 +35,19 @@ const REQUEST: Duration = Duration::from_secs(30);
 pub(crate) const PING: Duration = Duration::from_secs(20);
 const SILENCE: Duration = Duration::from_secs(30);
 const MAX_BACKOFF: u64 = 30;
+const FAREWELL_BACKOFF: u64 = 3600;
 /// Trying again by itself can't help with these.
 const FINAL: [ErrorCode; 4] = [
     ErrorCode::Unauthenticated,
     ErrorCode::Forbidden,
     ErrorCode::Version,
+    ErrorCode::BadSignature,
+];
+
+/// The server has nothing left to sign out.
+const GONE: [ErrorCode; 3] = [
+    ErrorCode::Unauthenticated,
+    ErrorCode::Forbidden,
     ErrorCode::BadSignature,
 ];
 
@@ -235,10 +245,16 @@ impl Conn {
                 answer: Some(answer),
             })
             .map_err(offline)?;
-        timeout(REQUEST, reply)
-            .await
-            .map_err(offline)?
-            .map_err(offline)?
+        match timeout(REQUEST, reply).await {
+            Ok(reply) => reply.map_err(offline)?,
+            Err(_) => {
+                // The answer is lost, and what it said comes again only on a new connection.
+                if self.online() {
+                    self.reconnect();
+                }
+                Err(Error::Offline)
+            }
+        }
     }
 
     /// For frames without a reply. Dropped when offline.
@@ -284,6 +300,132 @@ pub(crate) struct Link {
     pub jobs: mpsc::UnboundedSender<Job>,
 }
 
+/// Resumes with the saved token, else signs the challenge.
+async fn sign_in(
+    facts: &Facts,
+    core: &Mutex<Core>,
+    greeted: &mut Greeted,
+) -> Result<protocol::Session, Error> {
+    if !facts.token.is_empty() {
+        let resume = protocol::ResumeSession {
+            token: facts.token.clone(),
+        };
+        match greeted
+            .socket
+            .call(client_frame::Body::Resume(resume))
+            .await
+        {
+            Ok(body) => return reply!(body, Session),
+            Err(error)
+                if matches!(
+                    error.code(),
+                    Some(ErrorCode::Unauthenticated | ErrorCode::Expired)
+                ) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    let signature = core
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .sign_challenge(&greeted.challenge, &greeted.client_nonce)?;
+    let authenticate = protocol::Authenticate {
+        device_id: facts.device_id.clone().into(),
+        signature: signature.into(),
+    };
+    reply!(
+        greeted
+            .socket
+            .call(client_frame::Body::Authenticate(authenticate))
+            .await?,
+        Session
+    )
+}
+
+/// What it takes to sign a device out once its server can be reached, kept after everything else is wiped.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Farewell {
+    facts: Facts,
+    /// The device's identity, sealed by the crypto core.
+    records: Vec<(String, Vec<u8>)>,
+}
+
+impl Farewell {
+    const PREFIX: &[u8] = b"farewell";
+
+    /// Writes one into the client's own database.
+    pub(crate) fn keep(ctx: &Ctx, local: &Db) -> Result<(Vec<u8>, Self), Error> {
+        let facts = Facts::load(&ctx.db)?;
+        let farewell = Self {
+            facts: Facts {
+                org_name: String::new(),
+                org_icon: Vec::new(),
+                policy: Vec::new(),
+                ..facts
+            },
+            records: ctx
+                .db
+                .between(Table::Crypto, b"core/", b"core0")?
+                .into_iter()
+                .filter_map(|row| Some((String::from_utf8(row.key).ok()?, row.value)))
+                .collect(),
+        };
+        let bytes = serde_json::to_vec(&farewell).map_err(|e| Error::Storage(e.to_string()))?;
+        let key = [Self::PREFIX, &ctx.account.0].concat();
+        local.write(Table::Extra, &key, 0, &bytes)?;
+        Ok((key, farewell))
+    }
+
+    /// Those not told yet, by their row in the client's own database.
+    pub(crate) fn all(local: &Db) -> Result<Vec<(Vec<u8>, Self)>, Error> {
+        let rows = local.scan(Table::Extra)?;
+        let rows = rows
+            .into_iter()
+            .filter(|row| row.key.starts_with(Self::PREFIX));
+        rows.map(|row| {
+            let farewell =
+                serde_json::from_slice(&row.value).map_err(|e| Error::Storage(e.to_string()))?;
+            Ok((row.key, farewell))
+        })
+        .collect()
+    }
+
+    /// Tries until the server heard it or no longer knows the device, then forgets the identity too.
+    pub(crate) async fn say(self, local: Db, row: Vec<u8>, storage_key: [u8; 32]) {
+        let records = self
+            .records
+            .into_iter()
+            .map(|(key, value)| Record { key, value })
+            .collect();
+        let core = match Core::open(&storage_key, records) {
+            Ok(core) => Mutex::new(core),
+            Err(error) => {
+                log::error!("signing out later: {error}");
+                return;
+            }
+        };
+        let mut backoff = 1;
+        loop {
+            let facts = &self.facts;
+            let told = async {
+                let mut greeted = greet(&facts.addresses, &facts.org, &facts.server_key).await?;
+                sign_in(facts, &core, &mut greeted).await?;
+                let sign_out = client_frame::Body::SignOut(protocol::SignOut {});
+                greeted.socket.call(sign_out).await
+            };
+            match told.await {
+                Err(error) if error.code().is_none_or(|code| !GONE.contains(&code)) => {
+                    tokio::time::sleep(Duration::from_secs(backoff)).await;
+                    backoff = (backoff * 2).min(FAREWELL_BACKOFF);
+                }
+                _ => break,
+            }
+        }
+        if let Err(error) = local.remove(Table::Extra, &row) {
+            log::error!("{error}");
+        }
+    }
+}
+
 impl Link {
     /// Connection lifecycle: Connecting -> Online -> Offline -> (after a backoff) Connecting, or
     /// Connecting -> Refused -> (only when asked) Connecting.
@@ -320,44 +462,6 @@ impl Link {
             .change(self.account, Change::Connection(connection));
     }
 
-    /// Resumes with the saved token, else signs the challenge.
-    async fn sign_in(&self, greeted: &mut Greeted) -> Result<protocol::Session, Error> {
-        if !self.facts.token.is_empty() {
-            let resume = protocol::ResumeSession {
-                token: self.facts.token.clone(),
-            };
-            match greeted
-                .socket
-                .call(client_frame::Body::Resume(resume))
-                .await
-            {
-                Ok(body) => return reply!(body, Session),
-                Err(error)
-                    if matches!(
-                        error.code(),
-                        Some(ErrorCode::Unauthenticated | ErrorCode::Expired)
-                    ) => {}
-                Err(error) => return Err(error),
-            }
-        }
-        let signature = self
-            .core
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .sign_challenge(&greeted.challenge, &greeted.client_nonce)?;
-        let authenticate = protocol::Authenticate {
-            device_id: self.facts.device_id.clone().into(),
-            signature: signature.into(),
-        };
-        reply!(
-            greeted
-                .socket
-                .call(client_frame::Body::Authenticate(authenticate))
-                .await?,
-            Session
-        )
-    }
-
     async fn session(&mut self, wire: &mut Wire) -> Result<std::convert::Infallible, Error> {
         let mut greeted = greet(
             &self.facts.addresses,
@@ -365,7 +469,7 @@ impl Link {
             &self.facts.server_key,
         )
         .await?;
-        let session = self.sign_in(&mut greeted).await?;
+        let session = sign_in(&self.facts, &self.core, &mut greeted).await?;
         self.facts.token.clone_from(&session.token);
         wire.live.send_replace(Some(Live {
             address: greeted.address.clone(),
@@ -411,6 +515,28 @@ impl Link {
                 }
                 () = wire.retry.notified() => return Err(Error::Offline),
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unanswered_request_starts_a_new_connection() {
+        let live = Live {
+            address: String::new(),
+            token: String::new(),
+        };
+        for (online, reconnects) in [(true, true), (false, false)] {
+            let (conn, mut wire) = Conn::new();
+            wire.live.send_replace(online.then(|| live.clone()));
+            let asked = conn.request(client_frame::Body::Ping(protocol::Ping {}));
+            assert!(matches!(asked.await, Err(Error::Offline)));
+            assert!(wire.requests.recv().await.is_some());
+            let retried = timeout(Duration::from_millis(1), wire.retry.notified()).await;
+            assert_eq!(retried.is_ok(), reconnects, "online: {online}");
         }
     }
 }

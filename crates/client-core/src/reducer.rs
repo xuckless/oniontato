@@ -8,8 +8,8 @@ use crate::{
     event::{Change, Event},
     features,
     state::{
-        Account, AppState, Conversation, ConversationKind, Join, Link, Member, Message, Notice,
-        Older, OrgPage, Route, Timeline, Trust,
+        Account, AppState, AsideKind, Conversation, ConversationKind, Join, Link, Member, Message,
+        Notice, Older, OrgPage, Route, Timeline, Trust,
     },
 };
 
@@ -69,6 +69,7 @@ pub(crate) fn act(state: &mut AppState, action: &Action) {
                         Arc::make_mut(timeline).older = Older::Loading;
                     }
                 }
+                OrgAction::CloseAside => account.aside = None,
                 OrgAction::ForgetInviteLink => account.new_invite_link = None,
                 _ => {}
             }
@@ -139,7 +140,7 @@ fn upsert_conversation(account: &mut Account, mut conversation: Conversation) {
 /// Adds or replaces by key, keeping oldest first.
 fn insert(messages: &mut Vec<Message>, message: Message) {
     messages.retain(|m| m.key != message.key);
-    let at = messages.partition_point(|m| m.sent_at <= message.sent_at);
+    let at = messages.partition_point(|m| m.order() <= message.order());
     messages.insert(at, message);
 }
 
@@ -232,6 +233,7 @@ fn apply_change(account: &mut Account, change: Change) {
         Change::ConversationRemoved(id) => {
             account.conversations.retain(|c| c.id != id);
             account.timelines.remove(&id);
+            account.aside.take_if(|aside| aside.conversation == id);
         }
         Change::Timeline {
             conversation,
@@ -258,6 +260,18 @@ fn apply_change(account: &mut Account, change: Change) {
             conversation,
             message,
         } => {
+            if let Some(aside) = &mut account.aside
+                && aside.conversation == conversation
+            {
+                let held = aside.messages.iter_mut().find(|m| m.key == message.key);
+                match (held, aside.kind) {
+                    (Some(held), _) => held.clone_from(&message),
+                    (None, AsideKind::Thread(root)) if message.thread == Some(root) => {
+                        insert(&mut aside.messages, (*message).clone());
+                    }
+                    (None, _) => {}
+                }
+            }
             if let Some(timeline) = timeline(account, conversation) {
                 insert(&mut timeline.messages, *message);
             }
@@ -269,7 +283,11 @@ fn apply_change(account: &mut Account, change: Change) {
             if let Some(timeline) = timeline(account, conversation) {
                 timeline.messages.retain(|m| m.key != message);
             }
+            if let Some(aside) = &mut account.aside {
+                aside.messages.retain(|m| m.key != message);
+            }
         }
+        Change::Aside(aside) => account.aside = Some(aside),
         Change::Typing {
             conversation,
             user,

@@ -138,6 +138,9 @@ $HOME/Library/Caches/$id"
                 sed "/^x-scheme-handler\/oniontato=$id[.-]/d" "$list" >"$list.new" && cat "$list.new" >"$list"
                 rm -f "$list.new"
             fi
+            if command -v update-desktop-database >/dev/null 2>&1 && [ -d "$data_home/applications" ]; then
+                update-desktop-database "$data_home/applications" 2>/dev/null || true
+            fi
         else
             register=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
             if [ -x "$register" ] && [ -d "$bundle" ]; then "$register" -u "$bundle" || true; fi

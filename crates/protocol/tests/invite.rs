@@ -95,3 +95,54 @@ fn the_invite_page_reads_what_the_apps_write_and_nothing_odd() {
         assert_eq!(page_reads(&hash), read, "{name}");
     }
 }
+
+/// The page itself, both scripts, with just enough of a browser: what ends up in which element.
+fn page_shows(hash: &str, framed: bool) -> String {
+    let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/../../site/join");
+    let run = "const [folder, hash, framed] = process.argv.slice(1);
+        const elements = {};
+        const element = (id) => (elements[id] ??= { hidden: true, addEventListener() {} });
+        const window = { addEventListener() {} };
+        window.self = window;
+        window.top = framed === 'true' ? {} : window;
+        const page = { window, location: { hash, href: '' }, document: { getElementById: element },
+          atob, TextDecoder, Uint8Array };
+        const vm = require('vm');
+        vm.createContext(page);
+        for (const file of ['invite.js', 'join.js'])
+          vm.runInContext(require('fs').readFileSync(`${folder}/${file}`, 'utf8'), page);
+        const { broken, invite, org, servers, open } = elements;
+        process.stdout.write([broken?.hidden, invite?.hidden, org?.textContent, servers?.textContent, open?.href]
+          .map(String).join('|'));";
+    let framed = framed.to_string();
+    let done = Command::new("node")
+        .args(["-e", run, "--", folder, hash, &framed])
+        .output()
+        .expect("node is needed for this test");
+    let problem = String::from_utf8_lossy(&done.stderr);
+    assert!(done.status.success(), "{problem}");
+    String::from_utf8_lossy(&done.stdout).into_owned()
+}
+
+#[test]
+fn the_invite_page_shows_a_whole_invite_and_nothing_else() {
+    let good = code(|l| l.addresses = vec!["https://a.example".into()]);
+    let shown = format!("true|false|farm-2|https://a.example|oniontato://join/{good}");
+    for (name, hash, framed, shows) in [
+        ("an invite", format!("#{good}"), false, shown.as_str()),
+        (
+            "a broken one",
+            "#nonsense".to_owned(),
+            false,
+            "false|true|undefined|undefined|undefined",
+        ),
+        (
+            "in a frame",
+            format!("#{good}"),
+            true,
+            "undefined|undefined|undefined|undefined|undefined",
+        ),
+    ] {
+        assert_eq!(page_shows(&hash, framed), shows, "{name}");
+    }
+}

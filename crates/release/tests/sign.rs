@@ -96,13 +96,20 @@ fn draft(root: &Path, carries: &Key) {
     symlink(TOOL, tool).expect("linked");
     fs::write(root.join("draft/install.sh"), installer(carries)).expect("written");
     fs::write(root.join("draft/oniontato-app.tar.gz"), "an archive").expect("written");
-    let sums = Command::new("sha256sum")
-        .args(["install.sh", "oniontato-app.tar.gz"])
+    let sums = Command::new(TOOL)
+        .args([
+            "list",
+            "1.2.3",
+            "2026-12-31",
+            "install.sh",
+            "oniontato-app.tar.gz",
+        ])
         .current_dir(root.join("draft"))
         .output()
-        .expect("sha256sum");
+        .expect("the sums");
     let mut log = format!("draft\tstep\t2026-12-31T00:00:00Z RELEASE 1.2.3 {COMMIT}\n");
-    for line in String::from_utf8_lossy(&sums.stdout).lines() {
+    // The list without its first line is what `sha256sum` prints.
+    for line in String::from_utf8_lossy(&sums.stdout).lines().skip(1) {
         log.push_str(&format!("draft\tstep\t2026-12-31T00:00:00Z SUM {line}\n"));
     }
     fs::write(root.join("log"), log).expect("written");

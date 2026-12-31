@@ -39,7 +39,8 @@ sign_release() {
     for file in "$work"/draft/*; do
         case ${file##*/} in SHA256SUMS*) die "the draft already holds ${file##*/}. Delete it from the draft first." ;; esac
     done
-    (cd "$work/draft" && sha256sum -- * | sort) >"$work/downloaded"
+    if command -v sha256sum >/dev/null 2>&1; then sum=sha256sum; else sum='shasum -a 256'; fi
+    (cd "$work/draft" && $sum -- * | sort) >"$work/downloaded"
     if ! cmp -s "$work/logged" "$work/downloaded"; then
         printf '\nWhat the run built:\n' >&2
         cat "$work/logged" >&2

@@ -36,6 +36,16 @@ pub fn transport(idle: Duration, streams: u32) -> quinn::TransportConfig {
     transport
 }
 
+/// [`transport`] as both ends of an app's connection to its server have it. A stream may bring a chunk of a file whole
+/// before it is read, and the connection several on the way at once.
+pub fn app_transport(idle: Duration, streams: u32) -> quinn::TransportConfig {
+    let mut transport = transport(idle, streams);
+    transport
+        .stream_receive_window((2 * 1024 * 1024_u32).into())
+        .receive_window((16 * 1024 * 1024_u32).into());
+    transport
+}
+
 /// What a QUIC endpoint that takes connections is told. `secret` is kept across restarts: with it, one that lost a
 /// connection to a restart can still say so, by a stateless reset.
 pub fn endpoint_config(secret: &[u8; 32]) -> quinn::EndpointConfig {

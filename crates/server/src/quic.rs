@@ -36,10 +36,6 @@ const STREAMS: u32 = 16;
 const UNUSED: Duration = Duration::from_secs(10);
 /// How long silence may last. The app keeps a connection it wants alive.
 const SILENCE: Duration = Duration::from_secs(30);
-/// What one stream and one connection may send before the server has read it: a chunk of a file whole, and several on
-/// the way at once.
-const STREAM_WINDOW: u32 = 2 * 1024 * 1024;
-const WINDOW: u32 = 16 * 1024 * 1024;
 
 /// The UDP socket, deaf to whoever may not connect: they are not answered at all, not even to say what they got wrong.
 struct Gate {
@@ -95,22 +91,13 @@ impl AsyncUdpSocket for Gate {
     }
 }
 
-/// What both ends of an app's connection are allowed, from this end.
-fn transport() -> Arc<quinn::TransportConfig> {
-    let mut transport = mux::transport(SILENCE, STREAMS);
-    transport
-        .stream_receive_window(STREAM_WINDOW.into())
-        .receive_window(WINDOW.into());
-    Arc::new(transport)
-}
-
 /// The server's TLS as QUIC takes it. No early data and no tickets, as over TCP.
 fn crypto(mut tls: ServerConfig) -> Option<quinn::ServerConfig> {
     tls.alpn_protocols = vec![QUIC_ALPN.to_vec()];
     let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls).ok()?;
     let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
     config
-        .transport_config(transport())
+        .transport_config(Arc::new(mux::app_transport(SILENCE, STREAMS)))
         .max_incoming(2 * HANDSHAKES);
     Some(config)
 }

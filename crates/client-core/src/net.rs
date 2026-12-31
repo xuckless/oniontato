@@ -24,7 +24,7 @@ use tokio_tungstenite::{
     tungstenite::{
         Error as Failure, Message,
         client::IntoClientRequest as _,
-        http::{HeaderValue, Uri, header::USER_AGENT},
+        http::{HeaderValue, header::USER_AGENT},
     },
 };
 
@@ -89,11 +89,6 @@ pub(crate) struct Greeted {
     pub pin: Option<trust::Pin>,
     /// The connection this socket is a stream of, if it is one.
     pub quic: Option<quinn::Connection>,
-}
-
-/// `wss://` as `ws://`.
-fn url_without_tls(url: &Uri) -> Option<Uri> {
-    url.to_string().replacen("wss", "ws", 1).parse().ok()
 }
 
 fn offline<E>(_: E) -> Error {
@@ -179,7 +174,8 @@ async fn greet_one(
             let (connection, shown) = quic::open(address, port).await.ok_or(Error::Offline)?;
             let stream = connection.open_bi().await.map_err(offline)?;
             // The stream is inside TLS already: the upgrade is the plain one.
-            *request.uri_mut() = url_without_tls(request.uri()).ok_or(Error::Offline)?;
+            let plain = request.uri().to_string().replacen("wss", "ws", 1);
+            *request.uri_mut() = plain.parse().map_err(offline)?;
             let (ws, _) = client_async(request, mux::quic_stream(stream, None))
                 .await
                 .map_err(offline)?;
@@ -855,8 +851,10 @@ impl Link {
             let (address, up) = (greeted.address.clone(), Arc::clone(&files.quic));
             let signed = challenge.tls_cert_sha256.clone();
             offered.spawn(async move {
-                if let Ok(Some(connection)) =
-                    timeout(CONNECT, quic::dial(&address, port, &signed)).await
+                // Already greeted over TCP: the same certificate, or nothing is said on this connection.
+                if let Ok(Some((connection, shown))) =
+                    timeout(CONNECT, quic::open(&address, port)).await
+                    && shown.proven_by(&signed).is_ok()
                 {
                     // Set once: only this task does.
                     let _ = up.set(connection);

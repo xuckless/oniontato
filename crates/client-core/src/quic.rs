@@ -15,9 +15,6 @@ use crate::trust::{self, Shown};
 /// How long silence may last, and how often the app breaks it.
 const SILENCE: Duration = Duration::from_secs(20);
 const KEEP_ALIVE: Duration = Duration::from_secs(5);
-/// What one stream and the whole connection may bring before it is read.
-const STREAM_WINDOW: u32 = 2 * 1024 * 1024;
-const WINDOW: u32 = 16 * 1024 * 1024;
 /// File streams give way to anything else the connection carries.
 const FILES: i32 = -1;
 
@@ -34,11 +31,8 @@ pub(crate) async fn open(origin: &str, port: u16) -> Option<(quinn::Connection, 
     tls.alpn_protocols = vec![QUIC_ALPN.to_vec()];
     let tls = quinn::crypto::rustls::QuicClientConfig::try_from(tls).ok()?;
     let mut config = quinn::ClientConfig::new(Arc::new(tls));
-    let mut transport = mux::transport(SILENCE, 0);
-    transport
-        .keep_alive_interval(Some(KEEP_ALIVE))
-        .stream_receive_window(STREAM_WINDOW.into())
-        .receive_window(WINDOW.into());
+    let mut transport = mux::app_transport(SILENCE, 0);
+    transport.keep_alive_interval(Some(KEEP_ALIVE));
     config.transport_config(Arc::new(transport));
 
     for address in lookup_host((host, port)).await.ok()? {
@@ -57,12 +51,6 @@ pub(crate) async fn open(origin: &str, port: u16) -> Option<(quinn::Connection, 
         return Some((connection, shown));
     }
     None
-}
-
-/// [`open`], for a server already greeted over TCP: the same certificate, or nothing.
-pub(crate) async fn dial(origin: &str, port: u16, signed: &[u8]) -> Option<quinn::Connection> {
-    let (connection, shown) = open(origin, port).await?;
-    shown.proven_by(signed).ok().map(|_| connection)
 }
 
 /// One request on a stream of its own, answered as `reqwest` answers. `None`: no answer came this way.

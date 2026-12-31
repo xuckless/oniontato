@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Get Oniontato</title>
+<link rel="icon" href="icon.svg">
+<link rel="stylesheet" href="style.css">
+<script src="page.js" defer></script>
+</head>
+<body>
+<main>
+<img src="icon.svg" alt="">
+<h1>Get Oniontato</h1>
+<p>Private messages and calls, on a server one of you runs. Install it from a terminal: one command, in your own
+user folder, without administrator rights.</p>
+<p class="quiet">The builds are not signed by Apple or Microsoft. There are no phone apps.</p>
+
+<section data-system="linux">
+<h2>Linux</h2>
+<p>For 64 bit Intel and AMD computers. Open a terminal, paste, press Enter.</p>
+<pre><code>curl -fsSL https://github.com/xuckless/oniontato/releases/latest/download/install.sh | sh -s -- app</code></pre>
+</section>
+
+<section data-system="macos">
+<h2>macOS</h2>
+<p>For Macs with Apple silicon (M1 or newer). Open Terminal, paste, press Enter.</p>
+<pre><code>curl -fsSL https://github.com/xuckless/oniontato/releases/latest/download/install.sh | sh -s -- app</code></pre>
+</section>
+
+<section data-system="windows">
+<h2>Windows</h2>
+<p>For 64 bit Intel and AMD computers, Windows 10 or newer. Open PowerShell, paste, press Enter.</p>
+<pre><code>&amp; ([scriptblock]::Create((irm https://github.com/xuckless/oniontato/releases/latest/download/install.ps1))) app</code></pre>
+</section>
+
+<h2>Running a server for others</h2>
+<p>Put <code>server</code> where the command says <code>app</code>. That installs Oniontato Server: the dashboard and
+the server it runs.</p>
+
+<h2>What the command does</h2>
+<ul>
+<li>Downloads a list of the release's files and checks its signature. A download that does not match is refused.</li>
+<li>Puts the program in your user folder and adds it to your menu. On Linux and Windows the app also opens
+<code>oniontato://</code> invite links; on a Mac it does so from its own bundle.</li>
+<li>Keeps a copy of the installer, which you use to update and uninstall. Uninstalling keeps your data unless you say
+otherwise.</li>
+<li>Sends nothing about you. GitHub, which serves the files, sees your IP address, as with any download.</li>
+</ul>
+
+<h2>What the check proves, and what it does not</h2>
+<p>The first time, you trust this page: whoever could change it, or the project's GitHub account, could change the
+command, the script and its key together. After that, updates made with your installed copy are only accepted when
+signed with the keys that copy holds, including a post-quantum signature.</p>
+
+<h2>Checking by hand (Linux and macOS)</h2>
+<p>Compare the key below with the one in <code>docs/releasing.md</code> of the source. Then:</p>
+<pre><code>r=https://github.com/xuckless/oniontato/releases/latest/download
+curl -fsSLO $r/SHA256SUMS -O $r/SHA256SUMS.sig -O $r/install.sh
+echo 'oniontato @SSH_KEY@' &gt; signers
+ssh-keygen -Y verify -f signers -I oniontato -n oniontato-release -s SHA256SUMS.sig &lt; SHA256SUMS
+grep '  install.sh$' SHA256SUMS | shasum -a 256 -c
+less install.sh
+sh install.sh app</code></pre>
+<p class="quiet">The second line of output must say <code>install.sh: OK</code>, and the check before it
+<code>Good "oniontato-release" signature</code>.</p>
+</main>
+</body>
+</html>

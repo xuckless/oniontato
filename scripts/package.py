@@ -10,10 +10,13 @@ import json
 import platform
 import shutil
 import subprocess
+import sys
 import tarfile
 import zipfile
 from pathlib import Path
 
+# No __pycache__ is left in the repository.
+sys.dont_write_bytecode = True
 from notices import closure, third_party
 
 ROOT = Path(__file__).resolve().parent.parent

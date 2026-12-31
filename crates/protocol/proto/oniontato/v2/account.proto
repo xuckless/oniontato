@@ -77,9 +77,12 @@ message Session {
   // a group made while it was another is dead: nothing is sent under it.
   uint64 restore_floor = 8;
   repeated string no_call_help = 10;  // origins that carry the app's traffic only: a tunnel or relay, with no way for calls
-  Directory directory = 9;        // while the host lets people in: where to look when every address has failed
+  // While the host lets people in: where this device looks when every address has failed. Its own: no other holds it.
+  Directory directory = 9;
+  Directory link_directory = 11;  // the same, for links without an invite: it changes when someone loses access
 }
-message Addresses { repeated string addresses = 1; Directory directory = 2; repeated string no_call_help = 3; }  // push: where the server is reached has changed
+// Push: where the server is reached has changed, or `link_directory` has.
+message Addresses { repeated string addresses = 1; Directory directory = 2; repeated string no_call_help = 3; Directory link_directory = 4; }
 // A server's place in the public directory (the BitTorrent DHT, a BEP44 mutable item). Secret: never logged.
 message Directory {
   bytes key = 1;          // Ed25519 public key the entry is signed with, made for this only
@@ -141,6 +144,7 @@ message Invite {
   string created_by = 7;
   repeated string addresses = 8;  // only with the code: where the server can be reached now, for the link
   string warning = 9;             // only with the code: why that link may be of no use to others
+  Directory directory = 10;       // only with the code: where the link's holder looks
 }
 message CreateInvite { uint32 ttl_hours = 1; uint32 uses = 2; Role role = 3; }  // zero: the org's default. Reply: Invite
 message ListInvites {}
@@ -237,7 +241,9 @@ message ClaimedKeyPackages {
 }
 
 // Newcomers without an invite (join mode "approval"), and new devices where the org approves each. Admins only.
-message JoinPending {}
+message JoinPending { Directory directory = 1; }  // where the waiting device looks, should the invite be used up by then
+// For a recovery kit being made: where whoever opens it looks. An empty `key`: the server is not posted.
+message GetKitDirectory {}  // reply: Directory
 message JoinDecided { bool accepted = 1; }  // push to the waiting device, which then signs in on the same socket
 message JoinRequest {
   bytes request_id = 1;

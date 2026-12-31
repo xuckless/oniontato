@@ -72,6 +72,7 @@ message ClientFrame {
     ExportAccount export_account = 101;
     DeleteAccount delete_account = 102;
     TransferTicket transfer_ticket = 103;
+    GetKitDirectory get_kit_directory = 191;
   }
 }
 message ServerFrame {
@@ -119,5 +120,6 @@ message ServerFrame {
     // Ways in
     Addresses addresses = 120;       // push
     RecoveryWarnings recovery_warnings = 190;  // push: replaces what was pushed before
+    Directory kit_directory = 191;
   }
 }

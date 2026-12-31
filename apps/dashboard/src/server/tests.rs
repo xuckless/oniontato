@@ -332,10 +332,10 @@ fn stopping_keeps_the_window_working_and_quitting_waits(cx: &mut TestAppContext)
 
 /// The server, built by the cargo that built this test.
 fn built_server() -> PathBuf {
-    // Of the whole workspace, as the tests were built: for the one package alone cargo picks other features for what it
-    // depends on, and compiles most of it again, for minutes on a fresh computer.
+    // As a test of the server needs it, and among the whole workspace: built in any other way cargo picks other features
+    // for what it depends on, and compiles most of it again, for many minutes on a fresh computer.
     let built = Command::new(env!("CARGO"))
-        .args(["build", "--workspace", "--bin", "oniontato-server"])
+        .args(["test", "--workspace", "--no-run", "--test", "portmap"])
         .arg("--message-format=json")
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .stderr(Stdio::inherit())
@@ -346,6 +346,7 @@ fn built_server() -> PathBuf {
         .lines()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
         .filter(|message| message["target"]["name"] == "oniontato-server")
+        .filter(|message| message["target"]["kind"][0] == "bin")
         .find_map(|message| message["executable"].as_str().map(PathBuf::from))
         .expect("a program")
 }

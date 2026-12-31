@@ -263,6 +263,10 @@ async fn messages_go_over_quic_from_the_next_start_and_over_tcp_once_udp_dies() 
     ann.reads(direct, "udp died").await;
 }
 
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "a Mac has no second loopback address to move to"
+)]
 #[tokio::test(flavor = "multi_thread")]
 async fn the_orgs_address_rules_follow_a_quic_connection_that_moves() {
     let server = Server::start().await;

@@ -35,7 +35,7 @@ use crate::Error;
 use crate::app::{App, asked_to_stop, hex};
 use crate::bandwidth::{Pace, Paced};
 use crate::config::Config;
-use crate::directory;
+use crate::directory::{self, Holder};
 use crate::helper::{self, Programs};
 use crate::portmap::{self, Outcome};
 use crate::quic;
@@ -398,20 +398,25 @@ pub(crate) fn keep_private(app: &App, private: bool) {
 
 /// Changes where the server is, and tells whoever is signed in when that changes what they should keep.
 fn moves(app: &App, change: impl FnOnce(&mut Reachability)) {
-    let told = || (shareable(app), directory::share(app));
+    let told = || (shareable(app), directory::offered(app));
     let before = told();
     change(&mut writing(app));
-    let now = told();
-    if now != before {
-        app.directory.changed();
-        let (addresses, directory) = now;
-        app.registry
-            .push_all(server_frame::Body::Addresses(Addresses {
-                addresses,
-                no_call_help: no_call_help(app),
-                directory,
-            }));
+    if told() != before {
+        tell(app);
     }
+}
+
+/// Tells each signed-in device where the server is, with its own place in the directory.
+pub(crate) fn tell(app: &App) {
+    let (addresses, no_call_help) = (shareable(app), no_call_help(app));
+    app.registry.push_devices(|org, device| {
+        Some(server_frame::Body::Addresses(Addresses {
+            addresses: addresses.clone(),
+            no_call_help: no_call_help.clone(),
+            directory: directory::share(app, &Holder::Device(*device)),
+            link_directory: directory::share(app, &app.directory.link(*org)),
+        }))
+    });
 }
 
 /// Takes the outside address the router opened, with its port for QUIC, and the one on the home network, or none.

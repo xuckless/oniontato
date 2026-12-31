@@ -7,23 +7,30 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
 use common::{
     PATIENCE, Person, Seat, Server, a_file_arrives, content, free_port, kit_file, lan, make_kit,
     read_invite, readdressed, use_kit,
 };
 use futures::{SinkExt as _, StreamExt as _};
+use mainline::async_dht::AsyncDht;
 use mainline::{Dht, MutableItem, SigningKey, Testnet};
-use oniontato_admin_api::Direct;
+use oniontato_admin_api::{Direct, Live, MemberChange, MemberRow, member_change};
 use oniontato_client_core::action::OrgAction;
 use oniontato_client_core::state::{Connection, Join, Privacy, Transfer};
 use oniontato_client_core::{Action, use_test_directory};
+use oniontato_policy::{Value as Setting, keys};
 use oniontato_protocol::directory::{ENTRY, open, seal};
 use oniontato_protocol::{
-    ClientFrame, Directory, DirectoryEntry, WS_PATH, client_frame, prost::Message as _,
+    Ack, ClientFrame, Directory, DirectoryEntry, ModerationAction, WS_PATH, client_frame,
+    prost::Message as _,
 };
 use oniontato_server::app::system_ms;
 use oniontato_server::directory::Nodes;
 use rcgen::{CertificateParams, KeyPair};
+use reqwest::Method;
 use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -382,38 +389,49 @@ async fn a_file_transfer_to_a_swapped_certificate_says_nothing() {
 }
 
 /// A network of the directory's kind on this computer, which the server posts in and the apps ask.
-struct Network(Testnet);
+struct Network(Testnet, AsyncDht);
 
 impl Network {
     fn new() -> Self {
-        let network = Self(Testnet::builder(5).build().unwrap());
-        use_test_directory(&network.0.bootstrap);
-        network
-    }
-
-    /// Waits until a stranger to the server, who has its invite, finds `address` in its entry.
-    async fn has(&self, directory: &Directory, address: &str) {
-        let key: [u8; 32] = directory.key.as_ref().try_into().unwrap();
+        let network = Testnet::builder(5).build().unwrap();
+        use_test_directory(&network.bootstrap);
+        // A stranger to every server, who only asks.
         let asking = Dht::builder()
-            .bootstrap(&self.0.bootstrap)
+            .bootstrap(&network.bootstrap)
             .bind_address(Ipv4Addr::LOCALHOST)
             .build()
             .unwrap()
             .as_async();
+        Self(network, asking)
+    }
+
+    /// The addresses in the entry as a stranger who was given `directory` finds it now.
+    async fn says(&self, directory: &Directory) -> Vec<String> {
+        let key: [u8; 32] = directory.key.as_ref().try_into().unwrap();
+        let item = self.1.get_mutable_most_recent(&key, None).await;
+        let entry = item.and_then(|item| {
+            assert_eq!(item.value().len(), ENTRY, "every entry has one size");
+            open(&directory.reading_key, &key, item.value(), system_ms())
+        });
+        entry.map_or_else(Vec::new, |entry| entry.addresses)
+    }
+
+    /// Waits until the entry leads to `address`.
+    async fn has(&self, directory: &Directory, address: &str) {
         tokio::time::timeout(PATIENCE, async {
-            loop {
-                let item = asking.get_mutable_most_recent(&key, None).await;
-                let entry = item.and_then(|item| {
-                    assert_eq!(item.value().len(), ENTRY, "every entry has one size");
-                    open(&directory.reading_key, &key, item.value(), system_ms())
-                });
-                if entry.is_some_and(|entry| entry.addresses == [address]) {
-                    return;
-                }
-            }
+            while self.says(directory).await != [address] {}
         })
         .await
         .expect("the entry is posted");
+    }
+
+    /// The keys of an invite nobody uses, once they lead to `address`. Made before anyone joins it is posted after
+    /// everyone's entries, so that when it leads somewhere new, theirs do too.
+    async fn probe(&self, server: &Server, address: &str) -> Directory {
+        let invite = read_invite(&server.invite("home").await);
+        let directory = invite.directory.expect("where to look");
+        self.has(&directory, address).await;
+        directory
     }
 
     /// Puts a server where apps on other computers would reach it: the owner's choice, a new port, posting.
@@ -442,15 +460,13 @@ async fn a_server_that_moved_is_found_again() {
     assert_eq!(read_invite(&closed).directory, None, "nobody is let in yet");
 
     let first = network.opened(&mut server).await;
-    let link = server.invite("home").await;
-    let directory = read_invite(&link).directory.expect("where to look");
-    network.has(&directory, &first).await;
-    let mut ann = Seat::new("ann", link).await;
+    let probe = network.probe(&server, &first).await;
+    let mut ann = Seat::new("ann", server.invite("home").await).await;
     let old_invite = server.invite("home").await;
     ann.person.stop();
 
     let second = network.opened(&mut server).await;
-    network.has(&directory, &second).await;
+    network.has(&probe, &second).await;
     ann.person.start();
     let ben = Seat::new("ben", old_invite).await;
     ann.sees("being online again, and ben", |a| {
@@ -461,23 +477,31 @@ async fn a_server_that_moved_is_found_again() {
     a_file_arrives(&ben, &ann, ["ben", "ann"], "found you", b"found you").await;
 }
 
-/// A kit holds where to look too: every address in it can be out of date.
+/// A kit holds where to look too: every address in it can be out of date, and the device that made it signed out.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_kit_finds_a_server_that_has_moved_since_it_was_made() {
     let network = Network::new();
     let mut server = Server::start().await;
     server.org("home").await;
     let first = network.opened(&mut server).await;
-    let link = server.invite("home").await;
-    let directory = read_invite(&link).directory.expect("where to look");
-    network.has(&directory, &first).await;
-    let mut ann = Seat::new("ann", link).await;
+    let probe = network.probe(&server, &first).await;
+    let ann = Seat::new("ann", server.invite("home").await).await;
     let (_dir, path) = kit_file();
     let code = make_kit(&ann.person, &path).await;
-    ann.person.stop();
+    ann.act(OrgAction::SignOut);
+    let mut signed_out = false;
+    while !signed_out {
+        let sql = "SELECT EXISTS (SELECT 1 FROM devices WHERE revoked_at IS NOT NULL)";
+        let read = server
+            .app
+            .db
+            .read(move |c| Ok(c.query_row(sql, [], |row| row.get(0))?));
+        signed_out = read.await.unwrap();
+        tokio::task::yield_now().await;
+    }
 
     let second = network.opened(&mut server).await;
-    network.has(&directory, &second).await;
+    network.has(&probe, &second).await;
     let new = Person::new("ann");
     let account = use_kit(&new, &path, &code, false).await[0];
     new.until("being signed in where the server is now", |s| {
@@ -487,16 +511,154 @@ async fn a_kit_finds_a_server_that_has_moved_since_it_was_made() {
     .await;
 }
 
+/// The org's link without an invite, as the app shares it now.
+async fn shared(who: &Seat) -> String {
+    who.act(OrgAction::ForgetInviteLink);
+    who.sees("no link", |a| a.new_invite_link.is_none().then_some(()))
+        .await;
+    who.act(OrgAction::ShareLink);
+    who.sees("a link", |a| a.new_invite_link.clone()).await
+}
+
+/// An invite the app makes.
+async fn invited(who: &Seat) -> String {
+    who.act(OrgAction::ForgetInviteLink);
+    who.sees("no link", |a| a.new_invite_link.is_none().then_some(()))
+        .await;
+    who.act(OrgAction::CreateInvite {
+        ttl_hours: None,
+        uses: None,
+        role: None,
+    });
+    who.sees("an invite", |a| a.new_invite_link.clone()).await
+}
+
+/// How often the server has turned a sign-in away.
+async fn refusals(server: &Server) -> u64 {
+    let live: Live = server.admin(Method::GET, "live", Ack {}).await;
+    live.sign_ins_refused
+}
+
+async fn kick(server: &Server, username: &str) {
+    let change = MemberChange {
+        change: Some(member_change::Change::Moderate(
+            ModerationAction::Kick as i32,
+        )),
+    };
+    let path = format!("orgs/home/members/{username}");
+    let _: MemberRow = server.admin(Method::POST, &path, change).await;
+}
+
+/// Whoever is removed finds nothing newer. Who was away through the removals finds the server, and so do an invite a
+/// member made and somebody waiting to be let in.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removed_member_loses_the_way_and_the_others_keep_it() {
+    let network = Network::new();
+    let mut server = Server::start().await;
+    let owner = server.org("home").await;
+    let first = network.opened(&mut server).await;
+    let probe = network.probe(&server, &first).await;
+    let mut ann = Seat::new("ann", readdressed(&owner, &first)).await;
+    let mut bob = Seat::new("bob", server.invite("home").await).await;
+    let cyd = Seat::new("cyd", server.invite("home").await).await;
+
+    // An invite holds keys of its own, not those of who made it.
+    let (made, other) = (invited(&ann).await, invited(&ann).await);
+    let key = |link: &str| read_invite(link).directory.expect("where to look").key;
+    let link = shared(&ann).await;
+    assert_ne!(key(&made), key(&other));
+    assert_ne!(key(&made), key(&link));
+
+    ann.set(&[(keys::JOINING_MODE, Setting::Text("approval".into()))])
+        .await;
+    let mut wes = Person::new("wes");
+    wes.client.send(Action::Join {
+        link: link.clone(),
+        username: "wes".into(),
+        display_name: "wes".into(),
+        rules: String::new(),
+        session_only: false,
+    });
+    let waiting = wes
+        .until("waiting", |s| {
+            let a = s
+                .accounts
+                .iter()
+                .find(|a| a.connection == Connection::Waiting);
+            a.map(|a| a.id)
+        })
+        .await;
+    wes.stop();
+
+    // The link changes with a removal, and whoever is signed in is told.
+    bob.person.stop();
+    kick(&server, "cyd").await;
+    drop(cyd);
+    tokio::time::timeout(PATIENCE, async {
+        while key(&shared(&ann).await) == key(&link) {}
+    })
+    .await
+    .expect("another link");
+    let new_link = shared(&ann).await;
+    ann.person.stop();
+    kick(&server, "bob").await;
+
+    let second = network.opened(&mut server).await;
+    network.has(&probe, &second).await;
+    let at = |link: &str| read_invite(link).directory.expect("where to look");
+    // Each removal ended the link shared before it.
+    for old in [&link, &new_link] {
+        assert_ne!(network.says(&at(old)).await, [second.as_str()]);
+    }
+
+    ann.person.start();
+    ann.sees("being online again", |a| {
+        (a.connection == Connection::Online).then_some(())
+    })
+    .await;
+    network.has(&at(&shared(&ann).await), &second).await;
+    let dee = Seat::new("dee", made).await;
+    dee.id("ann").await;
+
+    wes.start();
+    let request = ann
+        .sees("wes waiting", |a| {
+            let asked = a.join_requests.iter().find(|r| r.username == "wes");
+            asked.map(|r| r.id)
+        })
+        .await;
+    ann.act(OrgAction::AnswerJoinRequest {
+        request,
+        accept: true,
+    });
+    wes.until("being let in", |s| {
+        let a = s.accounts.iter().find(|a| a.id == waiting)?;
+        (a.connection == Connection::Online).then_some(())
+    })
+    .await;
+
+    // Everything is posted and others found it. The removed one looks and finds no one: had it reached the server, it
+    // would have been refused there.
+    let refused_before = refusals(&server).await;
+    bob.person.start();
+    for (what, over) in [("a round that looks", false), ("its end", true)] {
+        bob.sees(what, |a| {
+            ((a.connection != Connection::Connecting) == over).then_some(())
+        })
+        .await;
+    }
+    assert_eq!(refusals(&server).await, refused_before);
+}
+
 /// At the private level the app asks nobody where the server went until the person says so.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_private_app_looks_only_when_asked() {
     let network = Network::new();
     let mut server = Server::start().await;
     server.org("home").await;
-    network.opened(&mut server).await;
-    let link = server.invite("home").await;
-    let directory = read_invite(&link).directory.expect("where to look");
-    let mut ann = Seat::new("ann", link).await;
+    let first = network.opened(&mut server).await;
+    let probe = network.probe(&server, &first).await;
+    let mut ann = Seat::new("ann", server.invite("home").await).await;
     let mut settings = ann.person.client.state().settings.clone();
     settings.privacy = Privacy::Private;
     ann.person
@@ -509,7 +671,7 @@ async fn a_private_app_looks_only_when_asked() {
         .await;
     ann.person.stop();
     let moved = network.opened(&mut server).await;
-    network.has(&directory, &moved).await;
+    network.has(&probe, &moved).await;
     ann.person.start();
     // A round that looked would have ended online.
     ann.sees("being offline", |a| {
@@ -539,47 +701,40 @@ async fn a_host_who_keeps_the_address_private_is_not_posted() {
     ann.id("ann").await;
 }
 
-/// The entry is a hint only: one that points at somebody else leads to nobody, also when whoever wrote it holds the
-/// server's directory key.
+/// The entry is a hint only: one that points at somebody else leads to nobody, also when whoever wrote it chose the
+/// keys, as anyone who hands over a link can.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_false_entry_leads_to_nobody() {
     let network = Network::new();
     let mut server = Server::start().await;
     server.org("home").await;
     network.opened(&mut server).await;
-    let link = server.invite("home").await;
-    let directory = read_invite(&link).directory.expect("where to look");
-    // Somebody else's server, under this one's directory keys.
+    let mut invite = read_invite(&server.invite("home").await);
+    // Somebody else's server.
     let mut other = Server::start().await;
     other.org("home").await;
     let elsewhere = network.opened(&mut other).await;
-    let signer: [u8; 32] = server
-        .app
-        .db
-        .read(|c| {
-            let sql = "SELECT value FROM meta WHERE key = 'directory_key'";
-            Ok(c.query_row(sql, [], |row| row.get(0))?)
-        })
-        .await
-        .unwrap();
     server.stop().await;
+    let signer = SigningKey::from_bytes(&[7; 32]);
+    let key = signer.verifying_key().to_bytes();
+    let directory = Directory {
+        key: key.to_vec().into(),
+        reading_key: vec![8; 32].into(),
+    };
     let entry = DirectoryEntry {
         addresses: vec![elsewhere.clone()],
         time: system_ms(),
     };
-    let key: [u8; 32] = directory.key.as_ref().try_into().unwrap();
     let sealed = seal(&directory.reading_key, &key, entry, [1; 24]).unwrap();
-    let posting = Dht::builder()
-        .bootstrap(&network.0.bootstrap)
-        .bind_address(Ipv4Addr::LOCALHOST)
-        .build()
-        .unwrap()
-        .as_async();
-    let later = system_ms() / 1000 + 1;
-    let item = MutableItem::new(SigningKey::from_bytes(&signer), &sealed, later, None);
-    posting.put_mutable(item, None).await.unwrap();
+    let item = MutableItem::new(signer, &sealed, system_ms() / 1000, None);
+    network.1.put_mutable(item, None).await.unwrap();
     network.has(&directory, &elsewhere).await;
 
+    invite.directory = Some(directory);
+    let link = format!(
+        "oniontato://join/{}",
+        URL_SAFE_NO_PAD.encode(invite.encode_to_vec())
+    );
     let why = refused(link).await;
     assert!(why.contains("Not connected"), "{why}");
 }

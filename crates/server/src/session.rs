@@ -13,6 +13,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
 use crate::app::{App, random};
+use crate::directory::{Holder, share};
 use crate::limits::{per_hour, subject};
 use crate::members::Newcomer;
 use crate::tls::CertHash;
@@ -235,7 +236,8 @@ impl Issued {
             addresses: crate::reach::shareable(app),
             restore_floor: app.restore_floor,
             no_call_help: crate::reach::no_call_help(app),
-            directory: crate::directory::share(app),
+            directory: share(app, &Holder::Device(self.signed.session.device)),
+            link_directory: share(app, &app.directory.link(self.signed.session.org)),
         };
         Entry::SignedIn(Box::new(self.signed), Box::new(reply))
     }

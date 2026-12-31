@@ -19,6 +19,7 @@ use parallax_app_storage::app_folders;
 use crate::{
     APP_ID,
     api::{Answer, Api, plain},
+    backups::Restore,
     computer::Computer,
     letin::{Invites as LetIn, Setup, Step},
     server::{self, Ended, Here, Host, Link, LinkEvent, Then},
@@ -169,7 +170,7 @@ pub struct Dashboard {
     /// Holds the computer awake for the server kept here, until it is dropped.
     awake: Task<()>,
     /// Where a server of this computer's own lives, or why there is nowhere.
-    here: Answer<Here>,
+    pub(crate) here: Answer<Here>,
     pub link: Link,
     pub page: Page,
     slug: Option<String>,
@@ -186,6 +187,7 @@ pub struct Dashboard {
     pub changes: Policy,
     /// "Let people in", while it is under way.
     pub letin: Setup,
+    pub restore: Restore,
     /// The pause before a crashed server is started again the first time.
     pub first_pause: Duration,
     heartbeat: Task<()>,
@@ -228,6 +230,7 @@ impl Dashboard {
             form: None,
             changes: Policy::default(),
             letin: Setup::default(),
+            restore: Restore::default(),
             first_pause: Duration::from_secs(1),
             heartbeat: Task::ready(()),
             loader: Task::ready(()),

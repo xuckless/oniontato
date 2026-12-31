@@ -36,7 +36,7 @@ use crate::{
     ctx::{Ctx, Error, random, reply},
     db::Table,
     event::Input,
-    gone, join, messages, reducer,
+    gone, join, messages, net, reducer,
     state::{AppState, Body, Privacy, Transfer},
 };
 
@@ -489,9 +489,9 @@ async fn upload(
             Some(key) => key.seal(index, count, &chunk)?,
             None => chunk,
         };
-        let (http, address) = url(ctx, file, index)?;
-        let put = || http.put(address.clone()).body(body.clone());
-        with_ticket(ctx, file, TransferDirection::Up, &mut ticket, put).await?;
+        let (files, address) = url(ctx, file, index)?;
+        let put = |http: &reqwest::Client| http.put(address.clone()).body(body.clone());
+        with_ticket(ctx, file, TransferDirection::Up, &mut ticket, &files, put).await?;
         show((index + 1) as f32 / count as f32);
     }
     let finish = protocol::FinishFile {
@@ -569,14 +569,14 @@ pub(crate) fn folder(dir: &Path, account: AccountId) -> PathBuf {
     join::database(dir, account).with_extension("files")
 }
 
-/// Where a chunk is, and the client that goes there.
-fn url(ctx: &Ctx, file: Id, index: u32) -> Result<(reqwest::Client, String), Error> {
-    let (address, http) = ctx.conn.files()?;
+/// Where a chunk is, and what takes it there.
+fn url(ctx: &Ctx, file: Id, index: u32) -> Result<(net::Files, String), Error> {
+    let (address, files) = ctx.conn.files()?;
     let url = format!(
         "{address}{FILES_PATH}/{:032x}/{index}",
         u128::from_be_bytes(file.0)
     );
-    Ok((http, url))
+    Ok((files, url))
 }
 
 /// Makes one request with the file's ticket. An empty `ticket`, or one that no longer holds (it ran out, or the
@@ -586,13 +586,13 @@ async fn with_ticket(
     file: Id,
     direction: TransferDirection,
     ticket: &mut Vec<u8>,
-    request: impl Fn() -> reqwest::RequestBuilder,
+    files: &net::Files,
+    request: impl Fn(&reqwest::Client) -> reqwest::RequestBuilder,
 ) -> Result<reqwest::Response, Error> {
     let send = |ticket: &[u8]| {
         let hex: String = ticket.iter().map(|byte| format!("{byte:02x}")).collect();
-        request()
-            .header(reqwest::header::AUTHORIZATION, format!("Ticket {hex}"))
-            .send()
+        let request = request(&files.http);
+        files.send(request.header(reqwest::header::AUTHORIZATION, format!("Ticket {hex}")))
     };
     if !ticket.is_empty() {
         let response = send(ticket).await?;
@@ -731,9 +731,9 @@ async fn download(ctx: &Ctx, conversation: Id, message: Id, file: Id) -> Result<
         let mut size = 0;
         let mut ticket = Vec::new();
         for index in 0..count {
-            let (http, address) = url(ctx, file, index)?;
-            let get = || http.get(address.clone());
-            let body = with_ticket(ctx, file, TransferDirection::Down, &mut ticket, get)
+            let (files, address) = url(ctx, file, index)?;
+            let get = |http: &reqwest::Client| http.get(address.clone());
+            let body = with_ticket(ctx, file, TransferDirection::Down, &mut ticket, &files, get)
                 .await?
                 .bytes()
                 .await?;

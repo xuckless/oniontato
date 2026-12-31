@@ -55,7 +55,12 @@ pub type MediaFactory = Arc<
 >;
 
 pub(crate) enum Job {
-    Connected(Box<protocol::Challenge>, Box<protocol::Session>),
+    /// The last is where this session's server takes QUIC.
+    Connected(
+        Box<protocol::Challenge>,
+        Box<protocol::Session>,
+        Option<(String, u16)>,
+    ),
     Push(Box<server_frame::Body>),
     Action(OrgAction),
     /// A lasting action, written down under the key; see `messages::accept`.
@@ -421,6 +426,7 @@ impl Engine {
             jobs: jobs.clone(),
             http: self.http.clone(),
             states: self.publish.subscribe(),
+            carried: None,
         };
         let tasks = [
             tokio::spawn(link.run(wire)).abort_handle(),
@@ -944,9 +950,9 @@ pub(crate) async fn do_job(ctx: &Arc<Ctx>, job: Job) -> Result<(), Error> {
         allowed(ctx, action)?;
     }
     match job {
-        Job::Connected(challenge, session) => {
+        Job::Connected(challenge, session, quic) => {
             features::calls::connected(ctx).await;
-            join::connected(ctx, *challenge, *session).await
+            join::connected(ctx, *challenge, *session, quic).await
         }
         Job::Push(body) => push(ctx, *body).await,
         Job::Accepted(key, action) => messages::carry_out(ctx, key, action).await,

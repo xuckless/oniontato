@@ -24,6 +24,10 @@ message Challenge {
   // The server's range, both under the signature, as the app's is. Both ends use the highest they share.
   uint32 min_protocol_version = 9;
   uint32 protocol_version = 10;
+  // Set when the server also takes this app over QUIC, on this UDP port of the host it dialled. Signed (context
+  // QUIC_OFFER) for this greeting.
+  uint32 quic_port = 11;
+  bytes quic_signature = 12;
 }
 message OrgInfo {
   bytes org_id = 1;

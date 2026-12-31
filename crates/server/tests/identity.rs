@@ -48,6 +48,7 @@ fn open_rates() -> Rates {
         uploads: many,
         profile: many,
         connections_per_address: 1000,
+        ..Rates::default()
     }
 }
 

@@ -97,6 +97,7 @@ pub(crate) async fn hello(
     address: IpAddr,
     web: bool,
     CertHash(tls): CertHash,
+    straight: bool,
 ) -> Result<(Greeting, protocol::Challenge), Error> {
     app.rate("hello", &subject(address), app.limits.rates.hello)?;
     let offered = Versions::said(req.min_protocol_version, req.protocol_version);
@@ -138,7 +139,29 @@ pub(crate) async fn hello(
         .key
         .sign(context::SERVER_HELLO, &signed)
         .ok_or_else(|| Error::internal("the server key could not sign"))?;
+    // Only to an app that came straight: what stands in between would not pass UDP on.
+    let quic_port = straight
+        .then(|| crate::reach::quic_port(app, &req.address))
+        .flatten()
+        .map(u32::from);
+    let quic_signature = match quic_port {
+        Some(port) => {
+            let offered: [&[u8]; 5] = [
+                &greeting.client_nonce,
+                &greeting.server_nonce,
+                &greeting.org,
+                &port.to_be_bytes(),
+                req.address.as_bytes(),
+            ];
+            app.key
+                .sign(context::QUIC_OFFER, &offered)
+                .ok_or_else(|| Error::internal("the server key could not sign"))?
+        }
+        None => Vec::new(),
+    };
     let challenge = protocol::Challenge {
+        quic_port: quic_port.unwrap_or_default(),
+        quic_signature: quic_signature.into(),
         server_nonce: greeting.server_nonce.to_vec().into(),
         server_key: app.key.public().to_vec().into(),
         org_id: greeting.org.to_vec().into(),

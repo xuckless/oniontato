@@ -38,12 +38,13 @@ use crate::config::Config;
 use crate::directory;
 use crate::helper::{self, Programs};
 use crate::portmap::{self, Outcome};
+use crate::quic;
 use crate::stats::{self, Metered, Tag};
 use crate::tls::{self, CertHash};
 
-const HANDSHAKE: Duration = Duration::from_secs(10);
+pub(crate) const HANDSHAKE: Duration = Duration::from_secs(10);
 /// Connections still in their handshake, at most.
-const HANDSHAKES: usize = 256;
+pub(crate) const HANDSHAKES: usize = 256;
 /// The first byte of a TLS connection: a handshake record.
 const TLS_HANDSHAKE: u8 = 0x16;
 /// How often the relay name is compared with the first org's short name.
@@ -81,6 +82,8 @@ impl Way {
 
 pub struct Reachability {
     ways: [Reach; Way::COUNT],
+    /// The server takes QUIC.
+    quic: bool,
     /// The outside address, while the router keeps a port open for it.
     router: Option<String>,
     /// This computer's address on its own network, while the router is the way: what people at home use.
@@ -101,6 +104,7 @@ impl Default for Reachability {
     fn default() -> Self {
         Self {
             ways: std::array::from_fn(|_| Reach::LocalOnly(Ack {})),
+            quic: false,
             router: None,
             home: None,
             relay: None,
@@ -324,6 +328,20 @@ pub fn addresses(app: &App) -> Vec<String> {
     addresses
 }
 
+/// The UDP port that takes an app which dialled `origin`, if one does: the same number, where this server listens for
+/// it. Not at the router's address, where no port is open for it.
+pub(crate) fn quic_port(app: &App, origin: &str) -> Option<u16> {
+    let reach = reading(app);
+    let router = reach.router.as_deref();
+    if !reach.quic || router.is_some_and(|router| router.eq_ignore_ascii_case(origin)) {
+        return None;
+    }
+    let port = origin
+        .rsplit_once(':')
+        .and_then(|(_, port)| port.parse().ok());
+    Some(port.unwrap_or(443))
+}
+
 /// Whether an app that dialled `origin` is somewhere this server answers: it signs no other address, so nobody can
 /// pass it off at one of their own. This computer and a tailnet need no listing.
 pub(crate) fn answers_at(app: &App, origin: &str) -> bool {
@@ -359,7 +377,7 @@ pub(crate) fn lets_people_in(app: &App) -> bool {
 }
 
 /// Who may connect straight to a server under its own certificate, as the last click or else the settings say.
-fn direct(app: &App) -> Direct {
+pub(crate) fn direct(app: &App) -> Direct {
     match (app.portmap.wanted(), app.cfg.direct()) {
         (true, _) => Direct::Router,
         (false, Direct::Home) => Direct::Home,
@@ -542,20 +560,30 @@ pub fn invite_warning(addresses: &[String]) -> Option<&'static str> {
         .map(|(_, warning)| *warning)
 }
 
-trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
+pub(crate) trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
 
-type Io = Box<dyn Stream>;
+pub(crate) type Io = Box<dyn Stream>;
 
 /// Who is on a connection and what they were served.
 #[derive(Clone, Debug)]
-struct Peer {
+pub(crate) struct Peer {
     /// What the bytes of this connection count as.
-    tag: Tag,
-    address: SocketAddr,
-    certificate: CertHash,
+    pub(crate) tag: Tag,
+    pub(crate) address: SocketAddr,
+    pub(crate) certificate: CertHash,
     /// Came through the relay's tunnel rather than to this server's own port.
-    relayed: bool,
+    pub(crate) relayed: bool,
+    /// The connection this is a stream of. Its address can change, and `address` is what it was.
+    pub(crate) quic: Option<quinn::Connection>,
+}
+
+/// How a visitor's connection stands to this server.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Door {
+    /// Straight from the app under this server's own certificate: what QUIC is offered to.
+    pub(crate) straight: bool,
+    pub(crate) moving: Option<quinn::Connection>,
 }
 
 /// Marks a request that may not ask the admin API, whatever it shows: it came through the relay or a proxy, or from
@@ -563,7 +591,7 @@ struct Peer {
 #[derive(Clone, Copy)]
 pub struct NoAdmin;
 
-type Sender = mpsc::Sender<(Io, Peer)>;
+pub(crate) type Sender = mpsc::Sender<(Io, Peer)>;
 
 /// What the listener and the tunnel hand to axum.
 struct Incoming {
@@ -615,6 +643,8 @@ struct Visit {
     /// What `Challenge` signs: nothing when the visitor's TLS ends before this server.
     certificate: CertHash,
     admin: bool,
+    /// From the app itself under this server's own certificate: whom QUIC is offered to.
+    straight: bool,
 }
 
 /// The one place that decides who a visitor is. A proxy is this computer when it says it forwards, or the address the
@@ -641,6 +671,7 @@ fn visit(peer: Peer, proxy: Option<IpAddr>, headers: &HeaderMap) -> Visit {
             address: visitor_address(said),
             certificate: CertHash::default(),
             admin: false,
+            straight: false,
         };
     }
     let secured = peer.certificate != CertHash::default();
@@ -648,7 +679,12 @@ fn visit(peer: Peer, proxy: Option<IpAddr>, headers: &HeaderMap) -> Visit {
         address: peer.address,
         certificate: peer.certificate,
         // From whomever it comes, a forwarding header never opens anything: it only closes the admin API.
-        admin: !peer.relayed && !forwards() && (own.is_loopback() || secured),
+        // Nor over QUIC, which the dashboard doesn't speak.
+        admin: !peer.relayed
+            && peer.quic.is_none()
+            && !forwards()
+            && (own.is_loopback() || secured),
+        straight: !peer.relayed && secured,
     }
 }
 
@@ -667,6 +703,11 @@ async fn arrived(
         (false, false) => stats::Way::Tunnel,
     };
     peer.tag.request(way, visit.admin, request.uri().path());
+    request.extensions_mut().insert(Door {
+        straight: visit.straight,
+        // Behind a proxy, the connection is the proxy's and not the visitor's.
+        moving: peer.quic.filter(|_| visit.address == peer.address),
+    });
     request.extensions_mut().insert(ConnectInfo(visit.address));
     request.extensions_mut().insert(visit.certificate);
     if !visit.admin {
@@ -692,6 +733,7 @@ fn hand_over(
                 address,
                 certificate,
                 relayed,
+                quic: None,
             };
             // Fails only when the server is stopping.
             let _ = to.send((stream, peer)).await;
@@ -715,7 +757,7 @@ fn may_be_plain(cfg: &Config, from: IpAddr, to: IpAddr) -> bool {
 /// Whether TLS is spoken with `from` on the server's own port. Under the certificate the server made itself, other
 /// computers come in only once the owner chose a way that needs them; what has a certificate of the owner's, and this
 /// computer and the named proxy, always do.
-fn may_use_tls(cfg: &Config, direct: Direct, from: IpAddr) -> bool {
+pub(crate) fn may_use_tls(cfg: &Config, direct: Direct, from: IpAddr) -> bool {
     let from = from.to_canonical();
     !tls::serves_own_certificate(cfg)
         || from.is_loopback()
@@ -935,6 +977,24 @@ pub async fn serve_on(
     let tls = tls::acceptor(&app, domain, Way::DomainCertificate)?;
     let (to, accepted) = mpsc::channel(64);
     let slots = Arc::new(Semaphore::new(HANDSHAKES));
+    // Closed like the tunnel to a relay, once nothing is left to say on it.
+    let (close_quic, closing_quic) = oneshot::channel();
+    let mut quic_way = JoinSet::new();
+    if let Some(tls) = tls.as_ref().map(|acceptor| Arc::clone(acceptor.config())) {
+        // Without UDP, as where something else holds the port, apps come over TCP alone.
+        let endpoint = match std::net::UdpSocket::bind(local) {
+            Ok(udp) => quic::endpoint(&app, udp, &tls).await,
+            Err(error) => Err(error.into()),
+        };
+        match endpoint {
+            Ok(endpoint) => {
+                writing(&app).quic = true;
+                let way = quic::run(Arc::clone(&app), endpoint, tls, to.clone(), closing_quic);
+                quic_way.spawn(way);
+            }
+            Err(error) => log::warn!("no QUIC on UDP port {}: {error}", local.port()),
+        }
+    }
     // Dropping this future stops the listener and the tunnel with it.
     let mut ways = JoinSet::new();
     ways.spawn(listen(
@@ -961,6 +1021,7 @@ pub async fn serve_on(
         address: local,
         certificate: CertHash::default(),
         relayed: false,
+        quic: None,
     };
     let router = router.layer(middleware::from_fn_with_state(Arc::clone(&app), arrived));
     let mut stopping = app.stopping.subscribe();
@@ -977,8 +1038,9 @@ pub async fn serve_on(
     .await?;
     // The tunnel to a relay carries sockets until they are closed, so it ends with them.
     app.stopping.closed().await;
-    drop(close_relay);
+    drop((close_relay, close_quic));
     while relay_way.join_next().await.is_some() {}
+    while quic_way.join_next().await.is_some() {}
     Ok(())
 }
 
@@ -987,6 +1049,28 @@ mod tests {
     use oniontato_admin_api::{AutomaticCertificate, CertificateFiles};
 
     use super::*;
+
+    #[tokio::test]
+    async fn quic_is_offered_only_on_a_port_it_can_be_reached_on() {
+        const ROUTER: &str = "https://198.51.100.4:8443";
+        let dir = tempfile::tempdir().expect("a folder");
+        let cfg = Config::load(dir.path()).expect("settings");
+        let app = App::open(cfg, dir.path()).await.expect("opened");
+        assert_eq!(quic_port(&app, "https://192.0.2.1:8443"), None, "no UDP");
+        writing(&app).quic = true;
+        writing(&app).router = Some(ROUTER.into());
+        let rows = [
+            ("https://192.0.2.1:8443", Some(8443)),
+            ("https://[2001:db8::7]:9000", Some(9000)),
+            ("https://chat.example.com", Some(443)),
+            ("https://[2001:db8::7]", Some(443)),
+            // No UDP port is opened in the router for it yet.
+            (ROUTER, None),
+        ];
+        for (origin, port) in rows {
+            assert_eq!(quic_port(&app, origin), port, "{origin}");
+        }
+    }
 
     #[tokio::test]
     async fn only_the_chosen_tunnel_is_listened_to() {
@@ -1245,6 +1329,7 @@ mod tests {
                 address: from.parse().expect("an address"),
                 certificate: OURS,
                 relayed,
+                quic: None,
             };
             let expected = Visit {
                 address: judged.parse().expect("an address"),
@@ -1254,6 +1339,7 @@ mod tests {
                     CertHash::default()
                 },
                 admin,
+                straight: certificate && !relayed,
             };
             assert_eq!(visit(peer, Some(proxy), &headers), expected, "{name}");
         }
@@ -1264,6 +1350,7 @@ mod tests {
                 address: from.parse().expect("an address"),
                 certificate: CertHash::default(),
                 relayed: false,
+                quic: None,
             };
             assert_eq!(visit(peer, None, &HeaderMap::new()).admin, admin, "{from}");
         }

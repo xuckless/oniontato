@@ -51,6 +51,10 @@ jiff = "1"
 libwebrtc = "0.5.2"
 # The public BitTorrent DHT (BEP44), where a server posts where it is.
 mainline = "8"
+# The router: PCP and NAT-PMP, UPnP, and where the router is. Each asks only what it is told to.
+crab_nat = "0.8"
+igd-next = { version = "0.18", default-features = false, features = ["aio_tokio"] }
+netdev = { version = "0.48", default-features = false, features = ["gateway"] }
 log = "0.4"
 nokhwa = { version = "0.10.11", features = ["input-native"] }
 prost = "0.14"

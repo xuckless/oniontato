@@ -8,6 +8,7 @@ use std::net::Ipv4Addr;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use mainline::async_dht::AsyncDht;
 use mainline::{Dht, MutableItem, SigningKey};
 use oniontato_protocol::directory::seal;
 use oniontato_protocol::{self as protocol, DirectoryEntry};
@@ -83,6 +84,25 @@ pub(crate) fn share(app: &App) -> Option<protocol::Directory> {
     })
 }
 
+/// A way into the network for one question or post, dropped after it so it never becomes a node that serves others.
+fn join(nodes: &Nodes) -> Result<AsyncDht, String> {
+    let mut dht = Dht::builder();
+    if let Nodes::At(nodes) = nodes {
+        dht.bootstrap(nodes).bind_address(Ipv4Addr::LOCALHOST);
+    }
+    let dht = dht.build().map_err(|error| error.to_string())?;
+    Ok(dht.as_async())
+}
+
+/// The internet address the network's computers see this one at. Asked only where the server posts there anyway.
+pub(crate) async fn seen(app: &App) -> Option<Ipv4Addr> {
+    let nodes = app.directory.nodes.get();
+    let dht = join(nodes.filter(|_| !app.cfg.keep_address_private)?).ok()?;
+    timeout(POST, dht.bootstrapped()).await.ok()?;
+    let seen = dht.info().await.public_address()?;
+    Some(*seen.ip())
+}
+
 async fn post(app: &App, nodes: &Nodes, addresses: Vec<String>) -> Result<(), String> {
     let directory = &app.directory;
     let entry = DirectoryEntry {
@@ -92,12 +112,7 @@ async fn post(app: &App, nodes: &Nodes, addresses: Vec<String>) -> Result<(), St
     let nonce = random().map_err(|error| error.to_string())?;
     let sealed = seal(&directory.reading, &directory.public_key(), entry, nonce)
         .ok_or("the entry could not be sealed")?;
-    // Made for this one post and dropped, so it never becomes a node that serves others.
-    let mut dht = Dht::builder();
-    if let Nodes::At(nodes) = nodes {
-        dht.bootstrap(nodes).bind_address(Ipv4Addr::LOCALHOST);
-    }
-    let dht = dht.build().map_err(|error| error.to_string())?.as_async();
+    let dht = join(nodes)?;
     let signer = SigningKey::from_bytes(&directory.signing);
     // Later posts carry higher numbers, also after a restart.
     let item = MutableItem::new(signer, &sealed, app.now() / 1000, None);

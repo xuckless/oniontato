@@ -30,6 +30,8 @@ pub struct Calls {
     active: Mutex<HashMap<[u8; 16], Call>>,
     /// "host:port" of STUN and TURN, once they run.
     relay: OnceLock<String>,
+    /// The relay as it is reached from outside, while the router keeps a port open for it.
+    outside: Mutex<Option<String>>,
 }
 
 /// Ringing -> Talking -> Ended, or Ringing -> Ended. A channel's call starts as Talking: channels don't ring.
@@ -207,22 +209,21 @@ impl Call {
     }
 
     /// The call as one device sees it: only someone in it gets a way through the relay.
-    fn wire(
-        &self,
-        id: [u8; 16],
-        (device, user): Listener,
-        relay: Option<&String>,
-    ) -> protocol::Call {
-        let ice_servers = relay
-            .zip(self.peers.iter().find(|peer| peer.device == device))
-            .map(|(address, peer)| {
+    fn wire(&self, id: [u8; 16], (device, user): Listener, relays: &[String]) -> protocol::Call {
+        let ice_servers = self
+            .peers
+            .iter()
+            .find(|peer| peer.device == device)
+            .filter(|_| !relays.is_empty())
+            .map(|peer| {
+                let urls = |url: fn(&String) -> String| relays.iter().map(url).collect();
                 vec![
                     protocol::IceServer {
-                        urls: vec![format!("stun:{address}")],
+                        urls: urls(|address| format!("stun:{address}")),
                         ..Default::default()
                     },
                     protocol::IceServer {
-                        urls: vec![format!("turn:{address}?transport=udp")],
+                        urls: urls(|address| format!("turn:{address}?transport=udp")),
                         username: format!("{}:{}", hex(&id), hex(&device)),
                         credential: peer.pass.password.clone(),
                     },
@@ -270,6 +271,22 @@ impl Calls {
     pub(crate) fn offer_relay(&self, address: String) {
         // STUN and TURN start once; a second start keeps the first address.
         let _ = self.relay.set(address);
+    }
+
+    pub(crate) fn outside_relay(&self, address: Option<String>) {
+        *self.outside.lock().unwrap_or_else(PoisonError::into_inner) = address;
+    }
+
+    /// Where the relay is reached: from home, and from outside if the router lets it. None before it started.
+    fn relays(&self) -> Vec<String> {
+        let Some(relay) = self.relay.get() else {
+            return Vec::new();
+        };
+        let outside = self.outside.lock().unwrap_or_else(PoisonError::into_inner);
+        std::iter::once(relay)
+            .chain(outside.as_ref())
+            .cloned()
+            .collect()
     }
 
     /// What the TURN user "call:device" may use, while it is in the call.
@@ -332,7 +349,7 @@ async fn announce(app: &App, id: [u8; 16], last: Call, out: Vec<Listener>) -> Re
     for device in devices {
         app.registry.push_device(
             &device.0,
-            server_frame::Body::Call(call.wire(id, device, app.calls.relay.get())),
+            server_frame::Body::Call(call.wire(id, device, &app.calls.relays())),
         );
     }
     Ok(())
@@ -358,7 +375,7 @@ pub(crate) async fn greet(app: &App, s: &Session) -> Result<(), Error> {
         {
             app.registry.push_device(
                 &s.device,
-                server_frame::Body::Call(call.wire(id, me, app.calls.relay.get())),
+                server_frame::Body::Call(call.wire(id, me, &app.calls.relays())),
             );
         }
     }
@@ -449,7 +466,7 @@ pub async fn start_call(app: &Arc<App>, s: &Session, req: protocol::StartCall) -
             return Ok(server_frame::Body::Call(call.wire(
                 *id,
                 me,
-                app.calls.relay.get(),
+                &app.calls.relays(),
             )));
         }
         if !may_start {
@@ -496,7 +513,7 @@ pub async fn start_call(app: &Arc<App>, s: &Session, req: protocol::StartCall) -
         active.insert(id, call.clone());
         (id, call)
     };
-    let reply = started.wire(id, me, app.calls.relay.get());
+    let reply = started.wire(id, me, &app.calls.relays());
     announce(app, id, started, Vec::new()).await?;
     Ok(server_frame::Body::Call(reply))
 }
@@ -529,7 +546,7 @@ pub async fn join_call(app: &Arc<App>, s: &Session, req: protocol::JoinCall) -> 
             gone: None,
         };
         call.on(Event::Join(peer), app.now());
-        (call.clone(), call.wire(id, me, app.calls.relay.get()))
+        (call.clone(), call.wire(id, me, &app.calls.relays()))
     };
     announce(app, id, joined, Vec::new()).await?;
     Ok(server_frame::Body::Call(reply))
@@ -686,6 +703,17 @@ mod tests {
                 note_by.map_or(0, |device| device[0])
             ),
         }
+    }
+
+    #[test]
+    fn the_relay_is_named_from_home_and_from_outside() {
+        let calls = Calls::default();
+        calls.outside_relay(Some("203.0.113.5:3478".into()));
+        assert!(calls.relays().is_empty(), "none before the relay started");
+        calls.offer_relay(":3478".into());
+        assert_eq!(calls.relays(), [":3478", "203.0.113.5:3478"]);
+        calls.outside_relay(None);
+        assert_eq!(calls.relays(), [":3478"]);
     }
 
     #[test]

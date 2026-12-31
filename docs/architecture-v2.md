@@ -93,6 +93,21 @@ from it is held to the same rules as one from a link, and the server's answer un
 - Everyone who ever had an invite, or was signed in, can read the entry, **also people who were removed**. They learn
   where the server is now. Changing the reading key after removing someone is not built yet.
 
+### The router's port
+
+With `direct = "router"` the server asks the home router to open two ports: its HTTPS port (TCP) and the call port (UDP).
+It asks over PCP, NAT-PMP or UPnP, and only the router that the computer's traffic leaves by. It only ever asks for a
+mapping with a lease of one hour, renews it, and gives it back when the server stops. It never reads or changes another
+setting, needs no password for the router's settings page, and replaces nobody's mapping. It asks a few times within
+seconds and then stops until the computer is on another network or the host asks again.
+
+The outcome is one of: opened; no answer; refused; the home shares its address (the router's own address is private, in
+100.64/10, or another than the public directory sees). Both ports open or neither does. IPv6 is left out: the server
+listens on IPv4 only.
+
+While it is open, the outside address is one of the server's addresses, and calls are offered the relay at both its home
+and its outside address.
+
 ### Behind your own tunnel or proxy
 
 The owner enters the address people use (`public_origins`). `https://` anywhere; `http://` only for this computer and a

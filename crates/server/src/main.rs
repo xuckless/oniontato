@@ -8,6 +8,7 @@ use clap::{Parser, Subcommand};
 use oniontato_admin_api::EXIT_WONT_START;
 use oniontato_server::config::Config;
 use oniontato_server::directory::Nodes;
+use oniontato_server::portmap::Router;
 use oniontato_server::{App, Error, admin, backup, calls, jobs, reach, turn};
 
 #[derive(Parser)]
@@ -162,6 +163,8 @@ async fn run() -> Result<(), Error> {
             let app = App::open(config, &cli.data_dir).await?;
             // Only the program itself posts in the public directory; a server made by a test never does.
             app.directory.post_to(Nodes::Public);
+            // Likewise, only the program itself asks a router for anything, and only if the host chose that.
+            app.portmap.ask(Router::Default);
             admin::token(&cli.data_dir)?;
             // Chat works without calls through the server, so a taken port does not stop it.
             let _turn = turn::start(&app)

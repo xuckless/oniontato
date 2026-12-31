@@ -36,6 +36,7 @@ use crate::bandwidth::{Pace, Paced};
 use crate::config::Config;
 use crate::directory;
 use crate::helper::{self, Programs};
+use crate::portmap;
 use crate::tls::{self, CertHash};
 
 const HANDSHAKE: Duration = Duration::from_secs(10);
@@ -78,6 +79,8 @@ impl Way {
 
 pub struct Reachability {
     ways: [Reach; Way::COUNT],
+    /// The outside address, while the router keeps a port open for it.
+    router: Option<String>,
     /// The origin the relay gave, while the name is this server's.
     relay: Option<String>,
     /// Addresses the owner gave since the start.
@@ -92,6 +95,7 @@ impl Default for Reachability {
     fn default() -> Self {
         Self {
             ways: std::array::from_fn(|_| Reach::LocalOnly(Ack {})),
+            router: None,
             relay: None,
             added: Vec::new(),
             led_here: Vec::new(),
@@ -265,6 +269,7 @@ fn known(app: &App) -> Vec<String> {
         .into_iter()
         .chain(app.cfg.public_origins.iter().cloned())
         .chain(reach.added.iter().cloned())
+        .chain(reach.router.clone())
         .chain(reach.relay.clone())
         .chain(tunnel)
     {
@@ -325,6 +330,11 @@ fn moves(app: &App, change: impl FnOnce(&mut Reachability)) {
     }
 }
 
+/// Takes the outside address the router opened, or none.
+pub(crate) fn router_is(app: &App, origin: Option<String>) {
+    moves(app, |reach| reach.router = origin);
+}
+
 /// Takes the relay's origin, or none.
 fn relay_is(app: &App, origin: Option<String>) {
     moves(app, |reach| reach.relay = origin);
@@ -381,7 +391,11 @@ pub(crate) async fn leads_here(
 fn own(app: &App) -> Vec<String> {
     let theirs = {
         let reach = reading(app);
-        [reach.relay.clone(), Some(reach.tunnel.address.clone())]
+        [
+            reach.router.clone(),
+            reach.relay.clone(),
+            Some(reach.tunnel.address.clone()),
+        ]
     };
     let mut own = shareable(app);
     own.retain(|origin| !theirs.iter().flatten().any(|other| other == origin));
@@ -824,6 +838,7 @@ pub async fn serve_with(app: Arc<App>, router: Router<()>, options: Options) -> 
     ways.spawn(helper::run(Arc::clone(&app), local));
     ways.spawn(test_own(Arc::clone(&app)));
     ways.spawn(directory::run(Arc::clone(&app)));
+    ways.spawn(portmap::run(Arc::clone(&app), local.port()));
     if let Some(relay) = app.cfg.relay.clone() {
         ways.spawn(tunnel(Arc::clone(&app), relay, options, slots, to));
     }

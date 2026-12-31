@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use oniontato_admin_api::Direct;
 use oniontato_policy::Policy;
 use oniontato_protocol::{self as protocol, server_frame, sign};
 use rusqlite::OptionalExtension;
@@ -20,6 +21,7 @@ use crate::directory::Directory;
 use crate::helper::Tunnels;
 use crate::limits::{Limits, Rate};
 use crate::linking::Links;
+use crate::portmap::Portmap;
 use crate::reach::Reachability;
 use crate::tickets::Tickets;
 use crate::{Db, Error};
@@ -31,6 +33,8 @@ pub struct App {
     pub key: sign::Keys,
     /// The server's place in the public directory, where apps look when every address has failed.
     pub directory: Directory,
+    /// The ports the router keeps open for the server.
+    pub portmap: Portmap,
     pub registry: Registry,
     pub limits: Limits,
     /// The folder of file chunks.
@@ -76,11 +80,13 @@ impl App {
             kept_secret(&db, "directory_reading_key").await?,
         );
         let tunnels = Tunnels::new(cfg.tunnel());
+        let portmap = Portmap::new(cfg.direct() == Direct::Router);
         Ok(Arc::new(Self {
             cfg,
             db,
             key,
             directory,
+            portmap,
             registry: Registry::default(),
             limits,
             blobs,

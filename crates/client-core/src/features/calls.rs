@@ -4,7 +4,7 @@
 mod keys;
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     pin::Pin,
     sync::{Arc, PoisonError, Weak},
@@ -12,12 +12,13 @@ use std::{
 };
 
 use oniontato_media::{
-    CallMedia, Chosen, DeviceKind, Devices, IceServer, MediaConfig, MediaEvent, Signal, Source,
+    Access, CallMedia, Chosen, DeviceKind, Devices, IceServer, MediaConfig, MediaEvent, Signal,
+    Source,
 };
 use oniontato_policy::keys as settings;
 use oniontato_protocol::{
-    self as protocol, MediaState, address, call_signal_content::Body as Sealed, client_frame,
-    content, server_frame,
+    self as protocol, CallEnd, MediaState, address, call_signal_content::Body as Sealed,
+    client_frame, content, server_frame,
 };
 use tokio::sync::mpsc;
 
@@ -30,6 +31,7 @@ use crate::{
     messages,
     state::{
         AppState, Call, CallPeer, CallPhase, CallReaction, ConversationKind, Membership, Privacy,
+        call_end_words,
     },
 };
 
@@ -66,6 +68,25 @@ struct Joined {
     mine: MediaState,
     /// The other devices.
     peers: Vec<Vec<u8>>,
+    link: Link,
+}
+
+/// Whether sound and pictures ever got through: never connecting and losing the way are told apart.
+/// Never -> Made, at the first connection.
+#[derive(Clone, Copy)]
+enum Link {
+    Never,
+    Made,
+}
+
+impl Link {
+    /// Why the call is over when the way to the only other one is given up.
+    fn given_up(self) -> CallEnd {
+        match self {
+            Self::Never => CallEnd::NoPath,
+            Self::Made => CallEnd::PathLost,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -102,6 +123,7 @@ enum MediaChange {
     Connected(Vec<u8>),
     Lost(Vec<u8>),
     Stopped(Track),
+    Device(DeviceKind, Access),
 }
 
 pub(crate) enum PeerChange {
@@ -118,6 +140,7 @@ pub(crate) enum Event {
     Peer(Id, Vec<u8>, PeerChange),
     Own(Id, MediaState),
     Devices(Id, Devices),
+    Access(Id, DeviceKind, Access),
     Reaction(Id, CallReaction),
     ReactionOver(Id, Id),
     Ended(Id),
@@ -161,6 +184,7 @@ pub(super) fn reduce(state: &mut AppState, account: AccountId, event: Event) {
         | Event::Peer(id, ..)
         | Event::Own(id, _)
         | Event::Devices(id, _)
+        | Event::Access(id, ..)
         | Event::Reaction(id, _)
         | Event::ReactionOver(id, _)
         | Event::Ended(id) => *id,
@@ -175,6 +199,12 @@ pub(super) fn reduce(state: &mut AppState, account: AccountId, event: Event) {
             (_, next) => call.phase = next,
         },
         Event::Devices(_, devices) => call.devices = devices,
+        Event::Access(_, kind, Access::Open) => {
+            call.access.remove(&kind);
+        }
+        Event::Access(_, kind, access) => {
+            call.access.insert(kind, access);
+        }
         Event::Reaction(_, reaction) => {
             call.reactions.push(reaction);
             let extra = call.reactions.len().saturating_sub(REACTIONS);
@@ -278,6 +308,7 @@ fn shown(ctx: &Ctx, live: &Live, video: bool, phase: CallPhase, expires_at: i64)
         expires_at,
         reactions: Vec::new(),
         devices: Devices::default(),
+        access: HashMap::new(),
     }))
 }
 
@@ -378,6 +409,9 @@ fn listen(
                 }
                 Some(MediaEvent::Lost { peer }) => {
                     step(&ctx, Input::Media(id, MediaChange::Lost(peer))).await
+                }
+                Some(MediaEvent::Device { kind, access }) => {
+                    step(&ctx, Input::Media(id, MediaChange::Device(kind, access))).await
                 }
                 Some(MediaEvent::Stopped { source }) => {
                     let track = match source {
@@ -493,7 +527,7 @@ async fn connect(
             log::warn!("call media says more than can be followed");
         }
     });
-    // Opening the system's devices takes a moment, and everything else runs on this thread.
+    // Starting libwebrtc takes a moment, and everything else runs on this thread. No device is waited for.
     let media = tokio::task::spawn_blocking(move || factory(config, report))
         .await
         .map_err(|_| oniontato_media::Error::Failed("the media engine did not start".into()))??;
@@ -516,6 +550,7 @@ async fn connect(
         chosen,
         mine,
         peers: Vec::new(),
+        link: Link::Never,
     })
 }
 
@@ -574,10 +609,37 @@ fn finish(ctx: &Ctx, live: Live) {
     say(ctx, Event::Ended(live.id));
 }
 
-/// [`finish`], but the call stays on the screen with what went wrong until the person closes it.
-async fn fail(ctx: &Ctx, live: Live, why: String) -> Result<(), Error> {
+/// Keeps why the call ends, for its line in the chat.
+fn because(ctx: &Ctx, call: Id, end: CallEnd) {
+    *ctx.call_why.lock().unwrap_or_else(PoisonError::into_inner) = Some((call, end));
+}
+
+/// Why this call ends: what the server saw, else what a device said.
+fn end_of(ctx: &Ctx, id: Id, call: &protocol::Call) -> CallEnd {
+    let told = *ctx.call_why.lock().unwrap_or_else(PoisonError::into_inner);
+    match (call.end(), told) {
+        (CallEnd::HungUp, Some((of, end))) if of == id => end,
+        (seen, _) => seen,
+    }
+}
+
+/// Tells devices why this one is about to leave a call that nobody chose to.
+fn give_up(ctx: &Ctx, peers: &[Vec<u8>], end: CallEnd) {
+    for peer in peers {
+        // They see the call end either way.
+        if let Err(error) = send(ctx, peer, Sealed::GaveUp(end.into())) {
+            log::warn!("call signal: {error}");
+        }
+    }
+}
+
+/// [`finish`], but the call stays on the screen with what went wrong until the person closes it. The others are told
+/// that nobody chose this.
+async fn fail(ctx: &Ctx, live: Live, end: CallEnd, why: String) -> Result<(), Error> {
     let id = live.id;
+    because(ctx, id, end);
     if let Stage::Joined(joined) = live.stage {
+        give_up(ctx, &joined.peers, end);
         joined.media.hang_up();
     }
     *ctx.call_keys() = None;
@@ -626,7 +688,14 @@ async fn enter(ctx: &Arc<Ctx>, call: protocol::Call, video: bool) -> Result<Opti
     match entered {
         Ok(()) => Ok(Some(live)),
         // The call shows why.
-        Err(error) => fail(ctx, live, error.to_string()).await.map(|()| None),
+        Err(error) => {
+            // No connection is made yet: those to tell are whoever the server has in the call.
+            let others = call.peers.iter().map(|p| p.device_id.to_vec());
+            let others: Vec<_> = others.filter(|device| *device != me).collect();
+            give_up(ctx, &others, CallEnd::Failed);
+            let why = error.to_string();
+            fail(ctx, live, CallEnd::Failed, why).await.map(|()| None)
+        }
     }
 }
 
@@ -634,6 +703,12 @@ async fn enter(ctx: &Arc<Ctx>, call: protocol::Call, video: bool) -> Result<Opti
 async fn write_note(ctx: &Ctx, conversation: Id, call: &protocol::Call) -> Result<(), Error> {
     let note = protocol::CallNote {
         video: call.video,
+        end: end_of(
+            ctx,
+            Id::from_slice(&call.call_id).ok_or(Error::Protocol)?,
+            call,
+        )
+        .into(),
         duration_ms: match call.answered_at {
             0 => 0,
             answered_at => call.ended_at - answered_at,
@@ -808,7 +883,7 @@ async fn step(ctx: &Arc<Ctx>, input: Input) -> Result<(), Error> {
                     Err(Error::Offline) => *slot = Some(live),
                     Err(_) => {
                         let why = "The call ended while this device had no connection.";
-                        fail(ctx, live, why.into()).await?;
+                        fail(ctx, live, CallEnd::ServerLost, why.into()).await?;
                     }
                 },
                 None => {}
@@ -829,6 +904,25 @@ async fn step(ctx: &Arc<Ctx>, input: Input) -> Result<(), Error> {
         ) => *slot = live,
     }
     Ok(())
+}
+
+/// How a call that is over for this device leaves it.
+enum After {
+    /// The call goes from the screen, perhaps with a word to the person.
+    Gone(Option<&'static str>),
+    /// It ended by itself: the call stays on the screen and says why.
+    Shown(String),
+    /// Something went wrong here: we leave, and it stays on the screen.
+    Failed(String),
+}
+
+/// What is said of a call that rang here and ended by itself.
+fn missed(end: CallEnd) -> Option<&'static str> {
+    match end {
+        CallEnd::NoAnswer => Some("Missed call: it rang until the time was up."),
+        CallEnd::ServerLost => Some("Missed call: the caller lost the connection."),
+        _ => None,
+    }
 }
 
 /// How our call goes on now that the server describes one, ours or not. Returns the described call's conversation.
@@ -875,13 +969,16 @@ async fn follow(
         }
         Some(live) if live.id == id => {
             live.revision = call.revision;
-            // Why it is over for this device, when it is: what to say, and whether the call keeps showing it.
+            // What becomes of the call on this device, when it is over for it.
             let end = match &mut live.stage {
                 Stage::Ringing if call.ringing && !ours => None,
-                // Over, declined or answered on another of our devices, or it rang long enough.
-                Stage::Ringing => Some(Ok(None)),
-                Stage::Joined(_) if over => Some(Ok(None)),
-                Stage::Joined(_) if !listed => Some(Ok(Some(match ours {
+                // Declined or answered on another of our devices, or cancelled: chosen. Else it is said.
+                Stage::Ringing => Some(After::Gone(over.then(|| missed(call.end())).flatten())),
+                Stage::Joined(_) if over => Some(match call_end_words(end_of(ctx, id, call)) {
+                    Some(why) => After::Shown(why.into()),
+                    None => After::Gone(None),
+                }),
+                Stage::Joined(_) if !listed => Some(After::Gone(Some(match ours {
                     true => "The call goes on on another of your devices.",
                     false => "You are no longer in the call.",
                 }))),
@@ -892,20 +989,28 @@ async fn follow(
                         }
                         None
                     }
-                    Err(error) => Some(Err(error.to_string())),
+                    Err(error) => Some(After::Failed(error.to_string())),
                 },
             };
             if let Some(end) = end
                 && let Some(live) = slot.take()
             {
                 match end {
-                    Ok(why) => {
+                    After::Gone(why) => {
                         finish(ctx, live);
                         if let Some(why) = why {
                             notice(ctx, why.into());
                         }
                     }
-                    Err(why) => fail(ctx, live, why).await?,
+                    // The server's call is over: nothing to leave, and the window keeps saying why.
+                    After::Shown(why) => {
+                        if let Stage::Joined(joined) = live.stage {
+                            joined.media.hang_up();
+                        }
+                        *ctx.call_keys() = None;
+                        say(ctx, Event::Phase(id, CallPhase::Failed(why)));
+                    }
+                    After::Failed(why) => fail(ctx, live, CallEnd::Failed, why).await?,
                 }
             }
         }
@@ -925,6 +1030,7 @@ async fn media_changed(
     };
     match change {
         MediaChange::Connected(peer) => {
+            joined.link = Link::Made;
             say(ctx, Event::Phase(id, CallPhase::Active { since: now() }));
             say(
                 ctx,
@@ -936,21 +1042,38 @@ async fn media_changed(
             }
         }
         MediaChange::Lost(peer) => {
-            joined.peers.retain(|p| *p != peer);
             // Without the server either, it is this device that lost its network.
             if direct(ctx, live.conversation) || !ctx.conn.online() {
-                let why = "The connection was lost and could not be found again.";
-                return fail(ctx, live, why.into()).await.map(|()| None);
+                let end = joined.link.given_up();
+                let why = call_end_words(end).unwrap_or_default();
+                return fail(ctx, live, end, why.into()).await.map(|()| None);
             }
             // In a group they may come back: the server's next word on the call connects them again.
+            joined.peers.retain(|p| *p != peer);
         }
-        MediaChange::Stopped(track) => {
-            if let Err(error) = turn(ctx, &mut live, track, false) {
-                ctx.emit.problem(error);
+        MediaChange::Stopped(track) => switch_off(ctx, &mut live, track),
+        MediaChange::Device(kind, access) => {
+            say(ctx, Event::Access(id, kind, access));
+            // The call goes on without it, and the others are told.
+            let track = match kind {
+                DeviceKind::Microphone => Some(Track::Microphone),
+                DeviceKind::Camera => Some(Track::Camera),
+                DeviceKind::Speaker | DeviceKind::Screen => None,
+            };
+            let lost = matches!(access, Access::Refused | Access::Missing);
+            if let Some(track) = track.filter(|_| lost) {
+                switch_off(ctx, &mut live, track);
             }
         }
     }
     Ok(Some(live))
+}
+
+/// [`turn`] off, for a device that gave up by itself.
+fn switch_off(ctx: &Ctx, live: &mut Live, track: Track) {
+    if let Err(error) = turn(ctx, live, track, false) {
+        ctx.emit.problem(error);
+    }
 }
 
 /// Switches one of our tracks and tells the others.
@@ -1208,6 +1331,10 @@ fn take(
             let what = if captured.screen { "screen" } else { "camera" };
             let who = who.unwrap_or_else(|| "Someone".into());
             notice(ctx, format!("{who} took a picture of your {what}."));
+            return Ok(());
+        }
+        Some(Sealed::GaveUp(end)) => {
+            because(ctx, id, CallEnd::try_from(end).unwrap_or(CallEnd::Failed));
             return Ok(());
         }
         None => return Err(Error::Protocol),

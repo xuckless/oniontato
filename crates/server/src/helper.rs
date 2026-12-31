@@ -609,7 +609,7 @@ async fn once(app: &App, kind: &Kind, listening: SocketAddr, folder: &Path) -> (
             tokio::select! {
                 Some(line) = output.recv() => match read(&line, kind, domain) {
                     Said::Address(found) if address.as_ref() != Some(&found) => {
-                        log::info!("{} gave the address {found}", kind.name);
+                        log::info!("{} gave a new address", kind.name);
                         reach::tunnel_address(app, kind.tunnel, &found).await;
                         address = Some(found);
                         if kind.ready.is_none() {
@@ -666,7 +666,9 @@ async fn kept(app: &App, chosen: Tunnel, listening: SocketAddr, folder: &Path) {
         if answered {
             pauses = 1;
         }
-        log::warn!("{problem}");
+        // What went wrong names the address: Health shows it.
+        log::warn!("{} stopped or could not be reached; see Health", kind.name);
+        log::debug!("{problem}");
         reach::tunnel_ended(app, chosen, problem);
         sleep(app.tunnels.programs().pause * pauses).await;
         pauses = (pauses * 2).min(PATIENT);

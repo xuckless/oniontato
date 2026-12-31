@@ -15,9 +15,9 @@ use parallax::{
 };
 use tempfile::TempDir;
 
+use super::{Crashes, Ended, Here, Host, Link, LinkEvent, Process, Seen, Then, program};
 #[cfg(unix)]
-use super::{Crashes, Ended, GRACE, start};
-use super::{Here, Host, Link, LinkEvent, Process, Seen, Then, program};
+use super::{GRACE, start};
 use crate::{
     api::{Api, plain},
     dashboard::{Dashboard, Data, Load, Page},
@@ -68,6 +68,9 @@ fn seen() -> Seen {
             storage_used: 0,
             disk_free: 0,
             backups: None,
+            people_in_calls: 0,
+            files_moving: 0,
+            worst: None,
             tunnel: None,
             led_here: Vec::new(),
         },
@@ -371,7 +374,7 @@ pub fn own_folder(program: &Path) -> (TempDir, Here, u16) {
         backup_every_hours: 24,
         backup_keep: 7,
         backup_encrypted: true,
-        log_level: "warn".into(),
+        log_level: "info".into(),
         ..ServerConfig::default()
     };
     let config = serde_json::to_vec(&config).expect("serialised");

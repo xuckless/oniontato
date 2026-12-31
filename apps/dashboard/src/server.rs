@@ -187,6 +187,8 @@ pub enum Then {
     StartAgain,
 }
 
+// One at a time, and every few seconds: its size doesn't matter.
+#[allow(clippy::large_enum_variant)]
 pub enum LinkEvent {
     Start(Host),
     Reached(Seen),

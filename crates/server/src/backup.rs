@@ -130,8 +130,17 @@ pub(crate) async fn health(app: &App) -> Result<BackupHealth, Error> {
         place: place(app) as i32,
         folder: folder(app).to_string_lossy().into_owned(),
         kit_saved,
-        last_at: list(app).await?.first().map_or(0, |last| last.at),
     })
+}
+
+/// When the newest backup was made, for the health check; a chosen folder that is gone is an error.
+pub(crate) async fn last_at(app: &App) -> Result<Option<i64>, Error> {
+    match place(app) {
+        BackupPlace::Missing => Err(missing(&folder(app))),
+        BackupPlace::SameDisk | BackupPlace::OtherDisk => {
+            Ok(list(app).await?.first().map(|last| last.at))
+        }
+    }
 }
 
 /// The emergency kit: a secret, never logged.

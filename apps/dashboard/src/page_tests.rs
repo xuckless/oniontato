@@ -17,9 +17,10 @@ use crate::{
     backups::Restore,
     computer::{Awake, Computer},
     dashboard::{Dashboard, Data, Load, Shown},
+    leave::{Choice, Ending, Leave},
     letin::Setup,
     server::{
-        Here, Link,
+        Here, Link, Then,
         tests::{own_folder, until},
     },
     settings::{NETWORK_RISK, PLAIN_BACKUP_RISK, PLAIN_HTTP_RISK, WAYS_IN},
@@ -116,6 +117,20 @@ impl Window {
     }
 }
 
+fn seconds(dashboard: &Dashboard) -> usize {
+    match &dashboard.load {
+        Load::Ready(Data::Numbers(live)) => live.seconds.len(),
+        _ => 0,
+    }
+}
+
+fn lines(dashboard: &Dashboard) -> usize {
+    match &dashboard.load {
+        Load::Ready(Data::Logs(logs)) => logs.lines.len(),
+        _ => 0,
+    }
+}
+
 fn open_invites(dashboard: &Dashboard) -> usize {
     let Link::Up { seen, .. } = &dashboard.link else {
         return 0;
@@ -132,6 +147,43 @@ pub fn walk(program: &Path, cx: &mut TestAppContext) {
     app.screen.click("Run a server here");
     app.wait("the server is up", |d| matches!(d.link, Link::Up { .. }));
     app.loaded("the overview");
+    app.says("Upload now");
+    app.page("Live");
+    app.says("calls that go directly between devices");
+    app.says("No bandwidth limit is set");
+    app.says("Upload, last 5 minutes");
+    // It asks again by itself, and adds to what it has.
+    let had = app.read(seconds);
+    app.wait("more seconds", |d| seconds(d) > had + 1);
+    app.says("Answer time");
+    app.page("Health");
+    app.says("Database");
+    app.says("Fine. The database answers.");
+    app.says("Last backup");
+    app.page("Logs");
+    app.says("leaves out people's addresses");
+    app.says("listening on port");
+    // It goes on asking, and adds to what it has.
+    let had = app.read(lines);
+    app.screen.click("Pause");
+    app.screen.click("Go on");
+    app.fill("Find in the lines", "no such words");
+    app.screen.click("Copy");
+    assert!(had > 0);
+    app.page("Overview");
+    app.says("Health: ");
+    // With somebody in a call, stopping is asked about first; calling it off leaves all as it was.
+    app.dashboard.update(&mut app.screen.cx.cx, |d, cx| {
+        if let Link::Up { seen, .. } = &mut d.link {
+            seen.status.people_in_calls = 3;
+        }
+        d.leave(Choice::Ask(Ending::Stop(Then::Nothing)), cx);
+    });
+    app.wait("the question", |d| matches!(d.leaving, Leave::Asking(_)));
+    app.says("Stop the server?");
+    app.says("When the");
+    app.screen.click("Cancel");
+    assert!(app.read(|d| d.leaving == Leave::Stay && matches!(d.link, Link::Up { .. })));
     app.screen.click("Create your first org");
     app.loaded("the orgs");
 

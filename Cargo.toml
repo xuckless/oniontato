@@ -39,6 +39,10 @@ aws-lc-rs = "1"
 axum = { version = "0.8", features = ["ws"] }
 base64 = "0.22"
 bytes = "1"
+# macOS only: asking for the microphone and the camera. Already in the lock file, through Parallax.
+block2 = "0.6"
+objc2 = "0.6"
+objc2-foundation = "0.3"
 chacha20poly1305 = "0.10"
 ed25519-dalek = { version = "2.2", features = ["zeroize"] }
 dirs = "6"
@@ -60,6 +64,8 @@ rusqlite = { version = "0.41", features = ["bundled"] }
 rustix = { version = "1", features = ["process"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# The server's own memory and processor use, for the dashboard.
+sysinfo = { version = "0.39", default-features = false, features = ["system"] }
 sha2 = "0.10"
 tempfile = "3"
 thiserror = "2"

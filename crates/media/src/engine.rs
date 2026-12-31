@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::sync::{
     Arc, Mutex, MutexGuard, PoisonError,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::time::{Duration, Instant};
 
@@ -41,8 +41,8 @@ use tokio::task::JoinHandle;
 
 use crate::capture::{self, Capture, Device};
 use crate::{
-    CallMedia, Chosen, DeviceKind, Devices, Error, LAST_KEY_OPENS, MediaConfig, MediaEvent, Signal,
-    Source, VideoFrame, Watch,
+    Access, Ask, CallMedia, Chosen, DeviceKind, Devices, Error, LAST_KEY_OPENS, MediaConfig,
+    MediaEvent, Signal, Source, VideoFrame, Watch, access,
 };
 
 #[derive(Clone, Copy)]
@@ -146,6 +146,10 @@ enum Command {
     Restart(Vec<u8>),
     Switch(Track, bool),
     Choose(DeviceKind, Option<String>),
+    /// Ask for the speaker or the microphone.
+    Open(DeviceKind),
+    /// The person answered.
+    Asked(DeviceKind, bool),
     HangUp,
 }
 
@@ -390,6 +394,13 @@ struct Mesh {
     videos: [NativeVideoSource; 2],
     on: [bool; 3],
     captures: [Option<Capture>; 3],
+    ask: Ask,
+    open: OpenDevice,
+    record: fn(&PeerConnectionFactory, bool),
+    /// Whether the microphone records now.
+    recording: Arc<AtomicBool>,
+    /// The speaker's and the microphone's. The camera's lives with its capture.
+    access: HashMap<DeviceKind, Access>,
     peers: HashMap<Vec<u8>, Peer>,
     commands: UnboundedSender<Command>,
     shared: Arc<Shared>,
@@ -426,7 +437,9 @@ impl Mesh {
         }
         self.peers.clear();
         self.captures = Default::default();
-        self.factory.release_platform_adm();
+        if self.factory.is_platform_adm_active() {
+            self.factory.release_platform_adm();
+        }
     }
 
     async fn take(&mut self, command: Command) -> Result<(), Error> {
@@ -486,6 +499,8 @@ impl Mesh {
             Command::Remote(_, MediaStreamTrack::Audio(_), _) => {}
             Command::Switch(track, on) => self.switch(track, on),
             Command::Choose(kind, name) => self.choose(kind, name),
+            Command::Open(kind) => self.ask_for(kind),
+            Command::Asked(kind, allowed) => self.asked(kind, allowed),
             Command::HangUp => {}
         }
         Ok(())
@@ -647,11 +662,71 @@ impl Mesh {
 
     fn switch(&mut self, track: Track, on: bool) {
         let slot = track as usize;
+        if matches!(track, Track::Microphone) && on {
+            self.ask_for(DeviceKind::Microphone);
+        }
         if self.on[slot] != on {
             self.on[slot] = on;
-            self.tracks[slot].set_enabled(on);
+            self.enable(track);
             self.capture(track);
         }
+    }
+
+    /// A track sends what it is switched on for, and a microphone only once it is open.
+    ///
+    /// Muting alone is not enough for sound: libwebrtc sends the first frame of a muted track of each new connection,
+    /// fading it out only at its end, and then silence for as long as it is fed. So an off microphone does not record
+    /// at all, and its senders get nothing. A picture's device is stopped by [`Mesh::capture`].
+    fn enable(&self, track: Track) {
+        let slot = track as usize;
+        let microphone = matches!(track, Track::Microphone);
+        let open = !microphone || self.access.get(&DeviceKind::Microphone) == Some(&Access::Open);
+        let sends = self.on[slot] && open;
+        // Recording stops before the track is muted, and starts after it is unmuted.
+        if microphone && !sends {
+            self.record(false);
+        }
+        self.tracks[slot].set_enabled(sends);
+        if microphone && sends {
+            self.record(true);
+        }
+    }
+
+    fn record(&self, on: bool) {
+        if self.recording.swap(on, Ordering::Relaxed) != on {
+            (self.record)(&self.factory, on);
+        }
+    }
+
+    /// Asks on a thread of its own, unless that is under way or done.
+    fn ask_for(&mut self, kind: DeviceKind) {
+        if matches!(self.access.get(&kind), Some(Access::Asking | Access::Open)) {
+            return;
+        }
+        self.became(kind, Access::Asking);
+        let (ask, commands) = (self.ask.clone(), self.commands.clone());
+        std::thread::spawn(move || {
+            let allowed = ask(kind);
+            // The call may be over by now.
+            let _ = commands.send(Command::Asked(kind, allowed));
+        });
+    }
+
+    fn asked(&mut self, kind: DeviceKind, allowed: bool) {
+        let access = if !allowed {
+            Access::Refused
+        } else if (self.open)(&self.factory, kind, self.chosen.of(kind).as_ref()) {
+            Access::Open
+        } else {
+            Access::Missing
+        };
+        self.became(kind, access);
+        self.enable(Track::Microphone);
+    }
+
+    fn became(&mut self, kind: DeviceKind, access: Access) {
+        self.access.insert(kind, access);
+        self.shared.emit(MediaEvent::Device { kind, access });
     }
 
     /// Starts or stops the device behind a picture, as `on` says. The microphone is the audio device's own.
@@ -672,6 +747,7 @@ impl Mesh {
                 video.clone(),
                 self.caps,
                 self.shared.clone(),
+                self.ask.clone(),
             )
         });
     }
@@ -710,6 +786,21 @@ impl Mesh {
         }
     }
 
+    #[cfg(test)]
+    fn received(&self, peer: &[u8], stats: &libwebrtc::stats::InboundRtpStats) {
+        // The connections carry the places in [`STREAMS`] order.
+        let Ok(place) = stats.inbound.mid.parse() else {
+            return;
+        };
+        self.shared.emit(MediaEvent::Received {
+            peer: peer.to_vec(),
+            place,
+            packets: stats.received.packets_received,
+            energy: stats.inbound.total_audio_energy,
+            frames: stats.inbound.frames_received,
+        });
+    }
+
     /// Each peer's loudness, and ours, which every connection measures alike.
     async fn levels(&self) {
         let mut own = None;
@@ -720,7 +811,13 @@ impl Mesh {
             };
             for stat in stats {
                 match stat {
+                    #[cfg(test)]
+                    RtcStats::InboundRtp(ref s) if s.stream.kind == "video" => {
+                        self.received(id, s);
+                    }
                     RtcStats::InboundRtp(s) if s.stream.kind == "audio" => {
+                        #[cfg(test)]
+                        self.received(id, &s);
                         let level = s.inbound.audio_level as f32;
                         self.shared.emit(MediaEvent::Level {
                             peer: Some(id.clone()),
@@ -783,29 +880,54 @@ fn speak_with(factory: &PeerConnectionFactory, name: Option<&String>) {
     }
 }
 
+/// Puts an allowed device to use. False: there is none.
+type OpenDevice = fn(&PeerConnectionFactory, DeviceKind, Option<&String>) -> bool;
+
 /// What stands behind a call's tracks: this computer's devices, or in tests stand-ins.
 struct Backing {
     run: capture::Run,
     /// False only in tests.
     encrypts: bool,
-    /// Made inside the engine's runtime.
-    microphone: fn(&PeerConnectionFactory) -> RtcAudioTrack,
-    microphones: fn(&PeerConnectionFactory) -> Vec<String>,
+    open: OpenDevice,
+    record: fn(&PeerConnectionFactory, bool),
+    /// Made inside the engine's runtime. A stand-in makes sound only while the flag says it records.
+    microphone: fn(&PeerConnectionFactory, Arc<AtomicBool>) -> RtcAudioTrack,
     devices: fn(&PeerConnectionFactory) -> Devices,
 }
 
 const REAL: Backing = Backing {
     run: capture::real,
     encrypts: true,
-    // The system's microphone and speakers, with libwebrtc's echo cancellation. Without them a call still shows video.
-    microphone: |factory| {
-        if factory.acquire_platform_adm() {
-            factory.set_adm_recording_enabled(true);
-            factory.set_adm_playout_enabled(true);
+    // The system's microphone and speakers, with libwebrtc's echo cancellation. Until they are opened here, libwebrtc
+    // plays and records nothing, and connecting waits for neither.
+    open: |factory, kind, chosen| {
+        if !factory.is_platform_adm_active() && !factory.acquire_platform_adm() {
+            return false;
         }
-        factory.create_device_audio_track(STREAMS[0])
+        match kind {
+            DeviceKind::Speaker => {
+                speak_with(factory, chosen);
+                factory.set_adm_playout_enabled(true);
+                factory.playout_devices() > 0
+            }
+            DeviceKind::Microphone => {
+                listen_with(factory, chosen);
+                factory.recording_devices() > 0
+            }
+            DeviceKind::Camera | DeviceKind::Screen => true,
+        }
     },
-    microphones,
+    record: |factory, on| {
+        // Off: the device stops, the system no longer shows it in use, and libwebrtc can't start it again for a new
+        // connection.
+        factory.set_adm_recording_enabled(on);
+        // libwebrtc asked for recording while it was off, and won't ask again.
+        if on {
+            factory.init_recording();
+            factory.start_recording();
+        }
+    },
+    microphone: |factory, _| factory.create_device_audio_track(STREAMS[0]),
     devices: |factory| {
         let (cameras, screens) = capture::names();
         Devices {
@@ -821,8 +943,11 @@ const REAL: Backing = Backing {
 const SYNTHETIC: Backing = Backing {
     run: crate::synthetic::pictures,
     encrypts: true,
-    microphone: |factory| factory.create_audio_track(STREAMS[0], crate::synthetic::tone()),
-    microphones: |_| crate::synthetic::names(),
+    open: |_, _, _| true,
+    record: |_, _| {},
+    microphone: |factory, recording| {
+        factory.create_audio_track(STREAMS[0], crate::synthetic::tone(recording))
+    },
     devices: |_| Devices {
         cameras: crate::synthetic::names(),
         microphones: crate::synthetic::names(),
@@ -832,7 +957,6 @@ const SYNTHETIC: Backing = Backing {
 };
 
 struct Engine {
-    microphones: fn(&PeerConnectionFactory) -> Vec<String>,
     devices: fn(&PeerConnectionFactory) -> Devices,
     factory: PeerConnectionFactory,
     commands: UnboundedSender<Command>,
@@ -841,13 +965,19 @@ struct Engine {
 
 /// A call's media. `max_height` and `max_fps` of 0 mean 1080 and 30.
 pub fn engine(config: MediaConfig) -> Result<Box<dyn CallMedia>, Error> {
-    start(config, REAL)
+    start(config, REAL, Arc::new(access::ask))
 }
 
 /// [`engine`] with a test pattern and a tone in place of this computer's devices, and no sound played.
 #[cfg(any(test, feature = "synthetic"))]
 pub fn synthetic(config: MediaConfig) -> Result<Box<dyn CallMedia>, Error> {
-    start(config, SYNTHETIC)
+    synthetic_with(config, Arc::new(|_| true))
+}
+
+/// [`synthetic`] whose devices the person is asked about, as `ask` says: for tests of an answer that is slow or no.
+#[cfg(any(test, feature = "synthetic"))]
+pub fn synthetic_with(config: MediaConfig, ask: Ask) -> Result<Box<dyn CallMedia>, Error> {
+    start(config, SYNTHETIC, ask)
 }
 
 /// [`synthetic`] without frame encryption, as an engine that doesn't know it would be.
@@ -857,10 +987,10 @@ pub(crate) fn clear(config: MediaConfig) -> Result<Box<dyn CallMedia>, Error> {
         encrypts: false,
         ..SYNTHETIC
     };
-    start(config, clear)
+    start(config, clear, Arc::new(|_| true))
 }
 
-fn start(config: MediaConfig, backing: Backing) -> Result<Box<dyn CallMedia>, Error> {
+fn start(config: MediaConfig, backing: Backing, ask: Ask) -> Result<Box<dyn CallMedia>, Error> {
     // libwebrtc has its own threads; these only turn frames into pictures to show.
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
@@ -870,13 +1000,8 @@ fn start(config: MediaConfig, backing: Backing) -> Result<Box<dyn CallMedia>, Er
     // libwebrtc's video sources spawn a task when they are made.
     let entered = runtime.enter();
     let factory = PeerConnectionFactory::default();
-    let microphone = (backing.microphone)(&factory);
-    if config.chosen.microphone.is_some() {
-        listen_with(&factory, config.chosen.microphone.as_ref());
-    }
-    if config.chosen.speaker.is_some() {
-        speak_with(&factory, config.chosen.speaker.as_ref());
-    }
+    let recording = Arc::new(AtomicBool::new(false));
+    let microphone = (backing.microphone)(&factory, recording.clone());
     let mut rtc = RtcConfiguration::default();
     rtc.ice_servers = config
         .ice_servers
@@ -933,6 +1058,11 @@ fn start(config: MediaConfig, backing: Backing) -> Result<Box<dyn CallMedia>, Er
         videos,
         on: [false; 3],
         captures: Default::default(),
+        ask,
+        open: backing.open,
+        record: backing.record,
+        recording,
+        access: HashMap::new(),
         peers: HashMap::new(),
         commands: commands.clone(),
         shared: shared.clone(),
@@ -942,7 +1072,6 @@ fn start(config: MediaConfig, backing: Backing) -> Result<Box<dyn CallMedia>, Er
         .spawn(move || runtime.block_on(mesh.run(inbox)))
         .map_err(|e| Error::Failed(e.to_string()))?;
     Ok(Box::new(Engine {
-        microphones: backing.microphones,
         devices: backing.devices,
         factory,
         commands,
@@ -961,6 +1090,11 @@ impl Engine {
 impl CallMedia for Engine {
     fn events(&self, on_event: Box<dyn Fn(MediaEvent) + Send + Sync>) {
         *lock(&self.shared.on_event) = Some(on_event.into());
+        // The speaker first, so that one can listen while the microphone is asked about. Nothing to open once the
+        // call has ended.
+        for kind in [DeviceKind::Speaker, DeviceKind::Microphone] {
+            let _ = self.send(Command::Open(kind));
+        }
     }
 
     fn add_peer(&self, peer: &[u8], offer: bool) -> Result<(), Error> {
@@ -1008,9 +1142,6 @@ impl CallMedia for Engine {
     }
 
     fn set_microphone(&self, on: bool) -> Result<(), Error> {
-        if on && (self.microphones)(&self.factory).is_empty() {
-            return Err(Error::NotFound("microphone"));
-        }
         self.send(Command::Switch(Track::Microphone, on))
     }
 

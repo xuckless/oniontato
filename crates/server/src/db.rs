@@ -6,12 +6,14 @@
 use std::fs::File;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Instant;
 
 use oniontato_schema::{DAY_MS, Opened, Schema, Trial};
 use rusqlite::Connection;
 
 use crate::Error;
 use crate::app::system_ms;
+use crate::stats::Recent;
 
 /// The schema, one step for each version of it. Released steps never change: add one.
 pub const STEPS: [(i64, &str); 2] = [
@@ -40,6 +42,8 @@ enum Held {
 pub struct Db {
     conn: Arc<Mutex<Connection>>,
     held: Arc<Mutex<Held>>,
+    /// How long the latest writes took, waiting for the one before included.
+    pub(crate) writes: Arc<Recent>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -98,6 +102,7 @@ impl Db {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             held: Arc::new(Mutex::new(held)),
+            writes: Arc::default(),
         })
     }
 
@@ -156,11 +161,13 @@ impl Db {
         f: impl FnOnce(&Connection) -> Result<T, Error> + Send + 'static,
     ) -> Result<T, Error> {
         let conn = Arc::clone(&self.conn);
+        let (writes, asked) = (Arc::clone(&self.writes), Instant::now());
         tokio::task::spawn_blocking(move || {
             let mut conn = lock(&conn);
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let value = f(&tx)?;
             tx.commit()?;
+            writes.add(asked.elapsed());
             Ok(value)
         })
         .await

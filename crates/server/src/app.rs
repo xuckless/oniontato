@@ -20,6 +20,7 @@ use crate::helper::Tunnels;
 use crate::limits::{Limits, Rate};
 use crate::linking::Links;
 use crate::reach::Reachability;
+use crate::stats::Stats;
 use crate::tickets::Tickets;
 use crate::{Db, Error, backup, orgs};
 
@@ -40,6 +41,7 @@ pub struct App {
     /// The protocol versions spoken; tests of updates change it before anyone is served.
     pub versions: protocol::Versions,
     pub calls: Calls,
+    pub stats: Stats,
     pub(crate) pacer: Pacer,
     /// The server's total bandwidth cap, shared by its connections and the calls it relays.
     pub(crate) total: Arc<Pace>,
@@ -50,6 +52,8 @@ pub struct App {
     pub(crate) lobby: Lobby,
     pub(crate) tickets: Tickets,
     pub(crate) policies: Arc<RwLock<HashMap<[u8; 16], Arc<Policy>>>>,
+    /// Held while settings are read and sent out, so that the newest are sent last.
+    pub(crate) publishing: tokio::sync::Mutex<()>,
     clock_offset_ms: AtomicI64,
     /// Set once, when the server is asked to stop. Whoever holds a receiver has something to end first.
     pub stopping: watch::Sender<bool>,
@@ -115,6 +119,7 @@ impl App {
             started_at: system_ms(),
             versions: protocol::VERSIONS,
             calls: Calls::default(),
+            stats: Stats::default(),
             pacer: Pacer::default(),
             total: Arc::default(),
             reach: RwLock::default(),
@@ -123,6 +128,7 @@ impl App {
             lobby: Lobby::default(),
             tickets: Tickets::default(),
             policies: Arc::default(),
+            publishing: tokio::sync::Mutex::default(),
             clock_offset_ms: AtomicI64::new(0),
             stopping: watch::Sender::new(false),
         }))

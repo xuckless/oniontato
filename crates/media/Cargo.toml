@@ -25,6 +25,12 @@ libwebrtc.workspace = true
 nokhwa.workspace = true
 tokio.workspace = true
 
+# Asking for the microphone and the camera.
+[target.'cfg(target_os = "macos")'.dependencies]
+block2.workspace = true
+objc2.workspace = true
+objc2-foundation.workspace = true
+
 # Screen capture on Wayland goes through a portal that needs a GLib main loop.
 [target.'cfg(target_os = "linux")'.dependencies]
 libwebrtc = { workspace = true, features = ["glib-main-loop"] }

@@ -37,6 +37,7 @@ rustls-acme.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+sysinfo.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
@@ -44,6 +45,7 @@ turn.workspace = true
 webrtc-util.workspace = true
 
 [dev-dependencies]
+rcgen.workspace = true
 tempfile.workspace = true
 tower.workspace = true
 tokio-tungstenite.workspace = true

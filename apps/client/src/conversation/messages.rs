@@ -7,7 +7,7 @@ use oniontato_client_core::{
     action::OrgAction,
     state::{
         Account, AsideKind, Body, CallOutcome, Connection, Conversation, Delivery, File,
-        Membership, Message, Older, Role, Transfer,
+        Membership, Message, Older, Role, Transfer, call_end_words,
     },
 };
 use oniontato_policy::keys;
@@ -75,14 +75,22 @@ pub(super) fn line(body: &Body) -> String {
             .join(", "),
         Body::Text { text, .. } => text.lines().next().unwrap_or_default().to_owned(),
         Body::Deleted => "Message deleted".into(),
-        Body::Call { video, outcome } => {
+        Body::Call {
+            video,
+            outcome,
+            end,
+        } => {
             let kind = if *video { "video" } else { "voice" };
-            match outcome {
+            let line = match outcome {
                 CallOutcome::Missed => format!("Missed {kind} call"),
                 CallOutcome::Ended { duration_ms } => {
                     let seconds = duration_ms / 1000;
                     format!("{kind} call, {}:{:02}", seconds / 60, seconds % 60)
                 }
+            };
+            match call_end_words(*end) {
+                Some(why) => format!("{line} · {why}"),
+                None => line,
             }
         }
         Body::Note(note) => note.clone(),
@@ -665,5 +673,39 @@ impl ConversationPane {
             )
             .children(below)
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oniontato_client_core::state::CallEnd;
+
+    #[test]
+    fn a_calls_line_says_why_it_ended() {
+        let ended = CallOutcome::Ended {
+            duration_ms: 754_000,
+        };
+        let rows = [
+            (ended, CallEnd::HungUp, "video call, 12:34"),
+            (
+                ended,
+                CallEnd::Declined,
+                "video call, 12:34 · The call was declined.",
+            ),
+            (
+                CallOutcome::Missed,
+                CallEnd::NoAnswer,
+                "Missed video call · Nobody answered.",
+            ),
+        ];
+        for (outcome, end, words) in rows {
+            let body = Body::Call {
+                video: true,
+                outcome,
+                end,
+            };
+            assert_eq!(line(&body), words);
+        }
     }
 }

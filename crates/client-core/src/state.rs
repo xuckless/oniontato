@@ -1,8 +1,12 @@
 //! What the interface draws. Immutable from outside: only the reducer makes a new one.
 
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::PathBuf,
+    sync::Arc,
+};
 
-use oniontato_media::{Chosen, Devices};
+use oniontato_media::{Access, Chosen, DeviceKind, Devices};
 use oniontato_policy::keys;
 
 use crate::{AccountId, Id};
@@ -426,11 +430,29 @@ pub enum Body {
     Call {
         video: bool,
         outcome: CallOutcome,
+        end: CallEnd,
     },
     /// "Ana joined"
     Note(String),
     /// Could not be decrypted.
     Unreadable,
+}
+
+pub use oniontato_protocol::CallEnd;
+
+/// Why a call ended, for the person who didn't choose it. None: somebody chose.
+pub fn call_end_words(end: CallEnd) -> Option<&'static str> {
+    Some(match end {
+        CallEnd::HungUp => return None,
+        CallEnd::Declined => "The call was declined.",
+        CallEnd::NoAnswer => "Nobody answered.",
+        CallEnd::TooLong => "The call reached the longest this org allows.",
+        CallEnd::ServerLost => "A device lost its connection to the server.",
+        CallEnd::Removed => "Someone in it may no longer be in this conversation.",
+        CallEnd::PathLost => "The connection was lost and could not be found again.",
+        CallEnd::NoPath => "Couldn't connect: the two networks don't allow a direct connection.",
+        CallEnd::Failed => "Something went wrong with the call on a device.",
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -561,6 +583,8 @@ pub struct Call {
     pub reactions: Vec<CallReaction>,
     /// What there is to choose from, once `RefreshCallDevices` asked. What is chosen is in the settings.
     pub devices: Devices,
+    /// The speaker, microphone and camera that aren't open, and why.
+    pub access: HashMap<DeviceKind, Access>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

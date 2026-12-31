@@ -7,7 +7,7 @@ use oniontato_client_core::{
     action::OrgAction,
     state::{Account, Call, CallPhase},
 };
-use oniontato_media::{Chosen, DeviceKind, Devices, Source, VideoFrame, Watch};
+use oniontato_media::{Access, Chosen, DeviceKind, Devices, Source, VideoFrame, Watch};
 use oniontato_policy::keys;
 use oniontato_ui_kit::{
     avatar, choice, empty_state, note, page_header, section_label,
@@ -46,6 +46,66 @@ const DEVICES: [Choosable; 4] = [
     (DeviceKind::Speaker, "Speaker", |d| &d.speakers),
     (DeviceKind::Screen, "Screen", |d| &d.screens),
 ];
+
+/// The devices a call opens: what each is called, what is said while it opens, what going without it means, and its
+/// place in the system's privacy settings.
+const OPENED: [(DeviceKind, [&str; 4]); 3] = [
+    (
+        DeviceKind::Speaker,
+        [
+            "speaker",
+            "Opening the speaker…",
+            "you can't hear the others",
+            "Speaker",
+        ],
+    ),
+    (
+        DeviceKind::Microphone,
+        [
+            "microphone",
+            "Waiting for permission to use the microphone",
+            "the others can't hear you",
+            "Microphone",
+        ],
+    ),
+    (
+        DeviceKind::Camera,
+        [
+            "camera",
+            "Waiting for permission to use the camera",
+            "the others can't see you",
+            "Camera",
+        ],
+    ),
+];
+
+/// Where a refusal is taken back.
+fn allow(place: &str) -> String {
+    match std::env::consts::OS {
+        "macos" => format!("Allow it in System Settings, Privacy & Security, {place}."),
+        "windows" => format!("Allow it in Settings, Privacy & security, {place}."),
+        _ => "Allow it in your system's settings.".to_owned(),
+    }
+}
+
+/// What the call does without, in words.
+fn missing_devices(call: &Call) -> impl Iterator<Item = String> {
+    OPENED
+        .iter()
+        .filter_map(|(kind, [name, opening, without, place])| {
+            Some(match call.access.get(kind)? {
+                Access::Asking => (*opening).to_owned(),
+                Access::Refused => {
+                    format!(
+                        "No permission to use the {name}: {without}. {}",
+                        allow(place)
+                    )
+                }
+                Access::Missing => format!("No {name} was found: {without}."),
+                Access::Open => return None,
+            })
+        })
+}
 
 /// What stands beside the pictures.
 #[derive(Default)]
@@ -621,6 +681,11 @@ impl Render for CallWindow {
                 .children(panel),
         )
         .children(notice)
+        .children(
+            missing_devices(call)
+                .filter(|_| !failed)
+                .map(|words| div().flex().justify_center().child(note(words))),
+        )
         .children((!shown.is_empty()).then(|| div().flex().justify_center().child(note(shown))))
         .children((!failed).then(|| {
             div()

@@ -115,6 +115,7 @@ impl Stored {
             }
             Some(content::Body::Call(call)) => Body::Call {
                 video: call.video,
+                end: call.end(),
                 outcome: match call.missed {
                     true => CallOutcome::Missed,
                     false => CallOutcome::Ended {
@@ -813,6 +814,22 @@ pub(crate) async fn flush(ctx: &Ctx) -> Result<(), Error> {
             (Ok(accepted), Ok(mut message)) => {
                 let mut chat = Chat::load(&ctx.db, conversation)?;
                 let mine = (message.sender, message.sent_at);
+                // If an earlier answer was lost, history may have brought it already, with what others did to it since.
+                // It is one message, and stays where the person put it.
+                let copy = by_seq(ctx, conversation, accepted.seq)?;
+                if let Some((other, held)) = copy.filter(|(other, _)| *other != key) {
+                    let row = place(conversation, other);
+                    ctx.db.remove(Table::Messages, &row)?;
+                    ctx.db.remove(Table::Timers, &row)?;
+                    ctx.emit.change(
+                        ctx.account,
+                        Change::MessageRemoved {
+                            conversation,
+                            message: other,
+                        },
+                    );
+                    message = held;
+                }
                 (message.seq, message.sent_at) = (accepted.seq, accepted.sent_at);
                 // The preview goes by the server's time too.
                 if chat
@@ -1640,6 +1657,7 @@ mod tests {
             call: Default::default(),
             call_keys: Default::default(),
             call_numbers: Default::default(),
+            call_why: Default::default(),
             new_call_key: Default::default(),
             transfers: Default::default(),
         };

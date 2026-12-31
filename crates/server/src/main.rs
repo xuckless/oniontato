@@ -8,7 +8,7 @@ use clap::{Parser, Subcommand};
 use oniontato_admin_api::EXIT_WONT_START;
 use oniontato_server::backup::Occupied;
 use oniontato_server::config::Config;
-use oniontato_server::{App, Error, admin, backup, calls, jobs, reach, turn};
+use oniontato_server::{App, Error, admin, backup, calls, jobs, logs, reach, turn};
 
 #[derive(Parser)]
 #[command(version, about = "The Oniontato server.")]
@@ -166,15 +166,8 @@ async fn run() -> Result<(), Error> {
     }
     std::fs::create_dir_all(&cli.data_dir)?;
     let config = Config::load(&cli.data_dir)?;
-    env_logger::Builder::new()
-        .filter_level(
-            config
-                .log_level
-                .parse::<log::LevelFilter>()
-                .map_err(Error::internal)?,
-        )
-        .parse_default_env()
-        .init();
+    let level = std::env::var("RUST_LOG").unwrap_or_else(|_| config.log_level.clone());
+    logs::init(&level, env_logger::Target::Stderr);
     let serve = Command::Serve {
         until_stdin_closes: false,
     };

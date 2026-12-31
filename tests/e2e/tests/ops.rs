@@ -13,7 +13,7 @@ use common::{
     meddler::{Proxy, Verdict},
 };
 use oniontato_admin_api::{
-    Ack, BackupKey, BackupKit, BackupPlace, BackupRow, ServerConfig, Status,
+    Ack, BackupKey, BackupKit, BackupPlace, BackupRow, Health, ServerConfig, Status,
 };
 use oniontato_client_core::{
     Action, Id,
@@ -705,6 +705,9 @@ async fn backups_are_kept_where_chosen_and_a_missing_folder_is_told_at_once() {
         // The disk is unplugged: nothing is written into the empty place it leaves.
         std::fs::remove_dir_all(&folder).unwrap();
         assert_eq!(health().await.place(), BackupPlace::Missing);
+        let checks: Health = server.admin(Method::GET, "health", Ack {}).await;
+        let last = checks.checks.iter().find(|c| c.title == "Last backup");
+        assert!(last.unwrap().means.contains("is missing"));
         let refused = server.try_admin::<BackupRow>(Method::POST, "backups", Ack {});
         assert!(refused.await.unwrap_err().1.message.contains("is missing"));
         assert!(!folder.exists());

@@ -2,6 +2,7 @@ syntax = "proto3";
 package oniontato.v2;
 import "oniontato/v2/common.proto";
 import "oniontato/v2/account.proto";
+import "oniontato/v2/content.proto";
 
 enum ConversationKind {
   CONVERSATION_KIND_UNSPECIFIED = 0;
@@ -177,6 +178,7 @@ message Call {
   bytes note_by = 11;           // ended: the one device that writes the CallNote; empty: none can
   int64 expires_at = 12;        // when it stops ringing, or reaches the org's longest call; 0: never
   uint64 revision = 13;         // grows with every change; an older push that comes late is ignored
+  CallEnd end = 14;             // ended: why, as far as the server saw it
 }
 message CallPeer { bytes user_id = 1; bytes device_id = 2; }
 // A URL without a host ("turn::3478?transport=udp") means the host this client reached the server at.

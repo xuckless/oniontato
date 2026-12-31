@@ -2,7 +2,9 @@
 
 use oniontato_client_core::{
     action::OrgAction,
-    state::{Account, AsideKind, Connection, Conversation, ConversationKind, OrgPage, Trust},
+    state::{
+        Account, AsideKind, CallPhase, Connection, Conversation, ConversationKind, OrgPage, Trust,
+    },
 };
 use oniontato_policy::keys;
 use oniontato_ui_kit::{
@@ -15,6 +17,7 @@ use parallax::{
 };
 
 use super::{ConversationPane, aside, blocked_direct, send};
+use crate::store;
 
 fn vanishing(ms: i64) -> Option<String> {
     const UNITS: [(i64, &str); 4] = [
@@ -86,10 +89,16 @@ impl ConversationPane {
             (keys::CALLS_VOICE, "voice", "Call", "Join call", false),
             (keys::CALLS_VIDEO, "video", "Video", "Join with video", true),
         ];
+        // Nothing to start or join while one is in this conversation's call. One that rings here can still be joined,
+        // and one that only says why it ended can be followed by another.
+        let in_it = store::state(cx).call.as_ref().is_some_and(|call| {
+            (call.account, call.conversation) == (id, c)
+                && !matches!(call.phase, CallPhase::RingingIn | CallPhase::Failed(_))
+        });
         let calls = calls
             .into_iter()
             .filter(|(setting, ..)| {
-                account.policy.flag(setting) && !blocked_direct(account, conversation)
+                !in_it && account.policy.flag(setting) && !blocked_direct(account, conversation)
             })
             .map(|(_, key, start, join, video)| {
                 let label = if conversation.active_call.is_some() {

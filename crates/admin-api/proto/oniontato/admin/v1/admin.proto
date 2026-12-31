@@ -10,6 +10,10 @@ import "oniontato/v2/account.proto";
 // | Method and path                       | Body         | Answer                  |
 // |---------------------------------------|--------------|-------------------------|
 // | GET status                            |              | Status                  |
+// | GET live?since={n}                    |              | Live                    |
+// | GET health                            |              | Health                  |
+// | GET logs?since={n}                    |              | LogLines                |
+// | PUT log-level                         | LogLevel     | LogLevel                |
 // | GET, PUT config                       | ServerConfig | ServerConfig            |
 // | PUT way                               | WayChoice    | TunnelStatus            |
 // | GET orgs                              |              | Orgs                    |
@@ -51,7 +55,11 @@ message Status {
   TunnelStatus tunnel = 13;
   // `online` rests on an address of the owner's or a tunnel's having led back here, asked from this computer.
   repeated string led_here = 14;
-  BackupHealth backups = 18;  // 15 to 17 are the live numbers and health
+  // Who a stop or restart would cut off, as counts.
+  uint32 people_in_calls = 15;
+  uint32 files_moving = 16;
+  Check worst = 17;  // the worst of `GET health`
+  BackupHealth backups = 18;
 }
 
 // Where the backups are kept, in terms of the disk the data is on.
@@ -64,7 +72,6 @@ message BackupHealth {
   BackupPlace place = 1;
   string folder = 2;
   bool kit_saved = 3;        // or encryption is off, and there is no key to save
-  int64 last_at = 4;         // 0: there is no backup
 }
 // What opens the backups and how to use it, as text for a file. A secret.
 message BackupKit { string text = 1; }
@@ -74,6 +81,87 @@ message BackupInfo {
   uint32 schema = 2;
   string version = 3;
   repeated string orgs = 4;
+}
+
+enum CheckState {
+  CHECK_STATE_FINE = 0;
+  CHECK_STATE_LOOK = 1;    // look at it
+  CHECK_STATE_BROKEN = 2;
+}
+
+message Check {
+  string title = 1;
+  CheckState state = 2;
+  string means = 3;
+  string next = 4;          // what to do; empty when fine
+  optional int64 at = 5;    // the moment the check is about: when last asked, when it ends
+}
+message Health { repeated Check checks = 1; }  // worst first
+
+// A line of the server's log. Secrets and addresses are masked before it is printed or kept.
+message LogLine {
+  uint64 n = 1;
+  int64 at = 2;
+  string level = 3;   // error, warn, info or debug
+  string target = 4;  // the part of the program that said it
+  string text = 5;
+}
+message LogLines {
+  repeated LogLine lines = 1;  // the latest 2000 at most, after number `since`
+  string level = 2;            // what is recorded now
+}
+// off, error, warn, info or debug. In force until the server stops.
+message LogLevel { string level = 1; }
+
+// What a split of the traffic is about: a kind over every way in, or a way in over every kind.
+enum Traffic {
+  TRAFFIC_MESSAGES = 0;  // the app's connection: messages and everything else said over it
+  TRAFFIC_FILES = 1;
+  TRAFFIC_CALLS = 2;     // calls relayed here; those between devices directly never pass the server
+  TRAFFIC_OTHER = 3;     // handshakes, address checks, the dashboard from outside
+  TRAFFIC_DIRECT = 4;
+  TRAFFIC_RELAY = 5;
+  TRAFFIC_TUNNEL = 6;    // a tunnel or the owner's proxy
+}
+
+// Bytes, or bytes per second, from the server's side: up is what it sends.
+message Flow { uint64 up = 1; uint64 down = 2; }
+message Split { Traffic traffic = 1; Flow now = 2; Flow today = 3; Flow total = 4; }
+message Sample { uint64 n = 1; Flow flow = 2; }  // bytes per second
+message Timing {
+  uint32 median_us = 1;
+  uint32 p95_us = 2;
+  uint32 of = 3;  // how many of the latest these are
+}
+
+// Numbers of the whole server, never of a person. Nothing here is kept on disk; it all starts at zero with the server.
+message Live {
+  repeated Sample seconds = 1;  // the last 5 minutes, after number `since`
+  repeated Sample minutes = 2;  // the last hour, one for each minute, after number `since`
+  Flow now = 3;
+  Flow peak = 4;
+  Flow today = 5;               // since midnight UTC, or since the start
+  Flow total = 6;
+  repeated Split splits = 7;
+  uint64 bandwidth_bps = 8;     // the limit set; 0: none
+  uint32 messages_last_minute = 9;
+  uint32 connections = 10;
+  uint32 online_devices = 11;
+  uint64 sign_ins_refused = 12;
+  uint64 requests_limited = 13;
+  uint32 active_calls = 14;
+  uint32 people_in_calls = 15;
+  uint32 files_moving = 16;
+  uint64 undelivered = 17;
+  uint64 database_bytes = 18;
+  Timing writes = 19;
+  Timing answers = 20;
+  uint64 memory_bytes = 21;
+  float cpu_percent = 22;       // of one core
+  uint64 storage_used = 23;
+  uint64 disk_free = 24;
+  int64 started_at = 25;
+  int64 uptime_ms = 26;
 }
 
 // A way in that the server itself runs a program for.

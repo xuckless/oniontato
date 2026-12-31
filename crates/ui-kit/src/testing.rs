@@ -115,6 +115,9 @@ impl Screen {
         );
         let drawn = self.cx.update(|window, _| texts(window));
         words.extend(drawn.iter().map(|text| text.text().to_owned()));
+        // Windows and macOS ask in a dialog of their own, which is not drawn in the window.
+        let asked = self.cx.platform().pending_prompt();
+        words.extend(asked.into_iter().flat_map(|(said, more)| [said, more]));
         words
     }
 
@@ -156,9 +159,20 @@ impl Screen {
         self.draw();
     }
 
+    /// Chooses `name`, a button of the system's dialog if one is asking, and draws nothing after: for what closes
+    /// the window.
+    pub fn press_on(&mut self, name: &str) {
+        if self.cx.platform().has_pending_prompt() {
+            self.cx.platform().simulate_prompt_answer(name);
+        } else {
+            let at = self.at(name);
+            self.cx.simulate_click(at, Modifiers::default());
+        }
+        self.cx.run_until_parked();
+    }
+
     pub fn click(&mut self, name: &str) {
-        let at = self.at(name);
-        self.cx.simulate_click(at, Modifiers::default());
+        self.press_on(name);
         self.draw();
     }
 
@@ -198,6 +212,9 @@ impl Screen {
 
     /// Clicks the last thing named `name`: what lies over the rest, such as a dialog and its buttons.
     pub fn click_over(&mut self, name: &str) {
+        if self.cx.platform().has_pending_prompt() {
+            return self.click(name);
+        }
         let asked = self
             .nodes()
             .iter()

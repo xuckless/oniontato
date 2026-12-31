@@ -19,6 +19,7 @@ oniontato-media = { path = "crates/media" }
 oniontato-ui-kit = { path = "crates/ui-kit" }
 oniontato-tunnel = { path = "crates/tunnel" }
 oniontato-server = { path = "crates/server" }
+oniontato-relay = { path = "crates/relay" }
 
 parallax = "0.12"
 parallax-app-storage = "0.12"

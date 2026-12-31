@@ -159,17 +159,23 @@ async fn org_id(app: &App, slug: &str) -> Result<[u8; 16], Error> {
         .id)
 }
 
-fn invite_link(app: &App, org: &str, code: String) -> String {
+fn created(app: &App, org: &str, invite: InviteRow, code: String) -> CreatedInvite {
+    let addresses = reach::addresses(app);
+    let warning = reach::invite_warning(&addresses).map(str::to_owned);
     let link = protocol::InviteLink {
-        addresses: reach::addresses(app),
+        addresses,
         org: org.to_owned(),
         code,
         server_key: app.key.public().to_vec().into(),
     };
-    format!(
-        "oniontato://join/{}",
-        URL_SAFE_NO_PAD.encode(link.encode_to_vec())
-    )
+    CreatedInvite {
+        invite,
+        link: format!(
+            "oniontato://join/{}",
+            URL_SAFE_NO_PAD.encode(link.encode_to_vec())
+        ),
+        warning,
+    }
 }
 
 async fn status(State(app): State<Arc<App>>) -> Answer<Status> {
@@ -230,10 +236,7 @@ async fn create_org(
 ) -> Answer<CreatedOrg> {
     app.rate("admin-create", b"org", per_minute(30))?;
     let (org, invite, code) = orgs::admin_create(&app, new).await?;
-    let owner_invite = CreatedInvite {
-        invite,
-        link: invite_link(&app, &org.slug, code),
-    };
+    let owner_invite = created(&app, &org.slug, invite, code);
     Ok(Json(CreatedOrg { org, owner_invite }))
 }
 
@@ -328,10 +331,7 @@ async fn create_invite(
 ) -> Answer<CreatedInvite> {
     app.rate("admin-create", b"invite", per_minute(60))?;
     let (invite, code) = invites::admin_create(&app, org_id(&app, &slug).await?, new).await?;
-    Ok(Json(CreatedInvite {
-        invite,
-        link: invite_link(&app, &slug, code),
-    }))
+    Ok(Json(created(&app, &slug, invite, code)))
 }
 
 async fn revoke_invite(

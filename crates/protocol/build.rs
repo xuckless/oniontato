@@ -5,6 +5,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         [
             "proto/oniontato/v2/frame.proto",
             "proto/oniontato/v2/content.proto",
+            "proto/oniontato/v2/tunnel.proto",
         ],
         ["proto"],
     )?;

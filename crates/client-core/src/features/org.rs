@@ -102,7 +102,12 @@ pub(super) async fn handle(ctx: Arc<Ctx>, action: OrgAction) -> Result<(), Error
             )?;
             let facts = Facts::load(&ctx.db)?;
             let link = protocol::InviteLink {
-                addresses: facts.addresses,
+                // The server knows where it can be reached today; the addresses joined with may be stale.
+                addresses: if invite.addresses.is_empty() {
+                    facts.addresses
+                } else {
+                    invite.addresses
+                },
                 org: facts.org,
                 code: invite.code,
                 server_key: facts.server_key.into(),
@@ -112,6 +117,9 @@ pub(super) async fn handle(ctx: Arc<Ctx>, action: OrgAction) -> Result<(), Error
                 join::INVITE_PREFIX,
                 URL_SAFE_NO_PAD.encode(link.encode_to_vec())
             );
+            if !invite.warning.is_empty() {
+                ctx.emit.problem(invite.warning);
+            }
             tell(&ctx, FeatureEvent::Org(Event::InviteLink(link)));
             invites(&ctx).await?;
         }

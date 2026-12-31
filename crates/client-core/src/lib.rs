@@ -18,12 +18,15 @@ mod join;
 mod messages;
 mod net;
 mod reducer;
+mod trust;
 #[cfg(test)]
 mod trust_tests;
 
 pub use action::Action;
 pub use client::{Client, ClientConfig, MediaEvents, MediaFactory};
 pub use state::AppState;
+#[cfg(feature = "test-roots")]
+pub use trust::trust_test_root;
 
 /// 16 random bytes: a user, conversation, file or call.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]

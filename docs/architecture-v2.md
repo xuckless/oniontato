@@ -245,7 +245,7 @@ where they can't reach each other or the level or the org says so. The server is
 | Others in the call | Camera | Camera, relayed | Camera while you share your screen | Shared screen |
 |---|---|---|---|---|
 | 1 | as large as the line gives, 2 Mbit/s at most | same | 360 lines | 10 fps |
-| 2-3 | 360 lines, 24 fps | same | 180 lines | 8 fps |
+| 2-3 | 540 lines, 24 fps | 360 lines, 24 fps | 180 lines | 8 fps |
 | 4 and more | 360 lines, 24 fps, fewer bits | 180 lines, 15 fps | 180 lines | 5 fps |
 
 - The org's resolution and frame rate caps still hold. A shared screen keeps its size and gives up frames.
@@ -276,6 +276,9 @@ relay, camera or speakers. Upload is each person's, in Mbit/s; delays are median
 | 8, 10 | 180p30 -> 360p24 | 7.2 -> 5.6 | 75 -> 70 | 112 -> 112 |
 | 8, 40 | 180p30 -> 360p24 | 7.9 -> 5.7 | 95 -> 54 | 107 -> 78 |
 | 8, 10, one screen | camera 180 -> 360, screen 1080 both | 7.6 -> 5.6 | 93 -> 140 | 118 -> 130 |
+
+With four people the 360 lines were measured at 700 kbit/s; since then direct calls of three and four start at 540 lines
+and 1100 kbit/s, less than before this but not measured again. That comes to about 4.6 Mbit/s of upload for four.
 
 A picture that is looked at again is there after 0.16-0.32 s. Relayed calls were not measured.
 

@@ -33,7 +33,7 @@ const fn sharp(height: u32, fps: u32, kbps: u32) -> Rung {
 ///
 /// The bitrate is always said. Left to libwebrtc, a connection that starts small gets the small size's ceiling and
 /// never grows.
-const CAMERA: [Rung; 5] = [
+const CAMERA: [Rung; 6] = [
     Rung {
         height: u32::MAX,
         fps: u32::MAX,
@@ -41,6 +41,7 @@ const CAMERA: [Rung; 5] = [
         kbps: 2000,
         sharp: false,
     },
+    sharp(540, 24, 1100),
     sharp(360, 24, 700),
     sharp(360, 24, 450),
     sharp(180, 15, 150),
@@ -65,21 +66,21 @@ const BY_OTHERS: [Row; 3] = [
         others: 0,
         direct: 0,
         relayed: 0,
-        beside_screen: 1,
+        beside_screen: 2,
         screen: sharp(u32::MAX, 10, 2500),
     },
     Row {
         others: 2,
         direct: 1,
-        relayed: 1,
-        beside_screen: 3,
+        relayed: 2,
+        beside_screen: 4,
         screen: sharp(u32::MAX, 8, 1500),
     },
     Row {
         others: 4,
-        direct: 2,
-        relayed: 3,
-        beside_screen: 3,
+        direct: 3,
+        relayed: 4,
+        beside_screen: 4,
         screen: sharp(u32::MAX, 5, 800),
     },
 ];
@@ -253,6 +254,13 @@ mod tests {
                 "three",
                 load(2, false, false),
                 0,
+                (540, 24, 1100),
+                (1080, 8, 1500),
+            ),
+            (
+                "four, a step down",
+                load(3, false, false),
+                1,
                 (360, 24, 700),
                 (1080, 8, 1500),
             ),

@@ -411,9 +411,10 @@ struct Peer {
     remote: Remote,
     path: Path,
     viewing: Vec<JoinHandle<()>>,
-    /// Which of our camera and screen it shows, and which of its own we last said we show. Both all, until said.
+    /// Which of our camera and screen it shows: both, until it says.
     looks: [bool; 2],
-    said: [bool; 2],
+    /// Which of its own we last said we show; None: to be said, on a new path too, as the last word may be lost.
+    said: Option<[bool; 2]>,
 }
 
 impl Peer {
@@ -679,8 +680,8 @@ impl Mesh {
                 Source::PeerScreen(id.clone()),
             ]
             .map(|source| self.shared.watched(&source));
-            if peer.path == Path::Up && peer.said != shows {
-                peer.said = shows;
+            if peer.path == Path::Up && peer.said != Some(shows) {
+                peer.said = Some(shows);
                 news.push((id.clone(), shows));
             }
         }
@@ -824,7 +825,7 @@ impl Mesh {
             },
             viewing: Vec::new(),
             looks: [true; 2],
-            said: [true; 2],
+            said: None,
         };
         if offer {
             Self::attach(&new.connection, &self.tracks)?;
@@ -974,9 +975,8 @@ impl Mesh {
         match effect {
             Effect::Nothing => {}
             Effect::Connected => {
-                // Said again for a path found anew: the last word may not have arrived.
                 if let Some(of) = self.peers.get_mut(id) {
-                    of.said = [true; 2];
+                    of.said = None;
                 }
                 self.shared.emit(MediaEvent::Connected { peer });
             }

@@ -102,7 +102,8 @@ fn missing_devices(call: &Call) -> impl Iterator<Item = String> {
                     )
                 }
                 Access::Missing => format!("No {name} was found: {without}."),
-                Access::Open => return None,
+                // The microphone's own button says it.
+                Access::Opening | Access::Open => return None,
             })
         })
 }
@@ -401,6 +402,12 @@ impl Render for CallWindow {
             .and_then(|a| a.conversations.iter().find(|c| c.id == call.conversation))
             .map_or_else(|| "Call".to_owned(), |c| c.title.clone());
 
+        // Whether the others can hear us: the microphone is switched on, and on.
+        let coming = matches!(
+            call.access.get(&DeviceKind::Microphone),
+            Some(Access::Asking | Access::Opening)
+        );
+        let heard = call.microphone && !coming;
         let own = |screen: bool, video: Option<Source>| Tile {
             name: "You".into(),
             picture: me.and_then(|m| m.avatar.clone()),
@@ -408,7 +415,7 @@ impl Render for CallWindow {
             screen,
             own: true,
             speaking: false,
-            muted: !screen && !call.microphone,
+            muted: !screen && !heard,
             connecting: false,
             capture: None,
         };
@@ -554,7 +561,7 @@ impl Render for CallWindow {
             (
                 "microphone",
                 call.microphone,
-                ["Mute", "Unmute"],
+                [if coming { "Turning on…" } else { "Mute" }, "Unmute"],
                 OrgAction::SetMicrophone,
             ),
             (

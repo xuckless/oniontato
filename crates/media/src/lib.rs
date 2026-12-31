@@ -74,8 +74,10 @@ pub enum DeviceKind {
 /// Where a device of a call stands. A call connects whatever this says; the device joins when it opens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Access {
-    /// The system is asking the person, or the device is being opened.
+    /// The system is asking the person.
     Asking,
+    /// Allowed, and being switched on: nothing is heard yet.
+    Opening,
     Open,
     Refused,
     /// There is none.

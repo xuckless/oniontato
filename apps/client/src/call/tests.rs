@@ -289,6 +289,31 @@ fn that_calls_may_not_connect_is_said_before_one(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_microphone_is_not_said_to_be_on_before_it_is(cx: &mut TestAppContext) {
+    // Whether it is switched on, where the device stands, and the button.
+    let rows = [
+        (true, None, "Mute"),
+        (true, Some(Access::Asking), "Turning on…"),
+        (true, Some(Access::Opening), "Turning on…"),
+        (false, Some(Access::Asking), "Unmute"),
+    ];
+    for (on, access, button) in rows {
+        let state = in_call(CallPhase::Connecting, |call| {
+            call.microphone = on;
+            call.access
+                .extend(access.map(|access| (DeviceKind::Microphone, access)));
+        });
+        let (mut screen, _media) = call_window(cx, state);
+        // Our own picture says muted until the others can hear.
+        let muted = screen.words().iter().any(|word| word == "You · muted");
+        assert_eq!(muted, !(on && access.is_none()), "{on} {access:?}");
+        screen.click(button);
+        assert_eq!(screen.taken(), [mine(OrgAction::SetMicrophone(!on))]);
+        screen.close();
+    }
+}
+
+#[gpui::test]
 fn the_banner_answers_and_declines(cx: &mut TestAppContext) {
     let answer = |video| mine(OrgAction::AnswerCall { video });
     for (video, kind) in [(false, "voice"), (true, "video")] {

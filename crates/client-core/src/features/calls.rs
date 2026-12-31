@@ -4,7 +4,7 @@
 mod keys;
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     pin::Pin,
     sync::{Arc, PoisonError, Weak},
@@ -12,7 +12,8 @@ use std::{
 };
 
 use oniontato_media::{
-    CallMedia, Chosen, DeviceKind, Devices, IceServer, MediaConfig, MediaEvent, Signal, Source,
+    Access, CallMedia, Chosen, DeviceKind, Devices, IceServer, MediaConfig, MediaEvent, Signal,
+    Source,
 };
 use oniontato_policy::keys as settings;
 use oniontato_protocol::{
@@ -102,6 +103,7 @@ enum MediaChange {
     Connected(Vec<u8>),
     Lost(Vec<u8>),
     Stopped(Track),
+    Device(DeviceKind, Access),
 }
 
 pub(crate) enum PeerChange {
@@ -118,6 +120,7 @@ pub(crate) enum Event {
     Peer(Id, Vec<u8>, PeerChange),
     Own(Id, MediaState),
     Devices(Id, Devices),
+    Access(Id, DeviceKind, Access),
     Reaction(Id, CallReaction),
     ReactionOver(Id, Id),
     Ended(Id),
@@ -161,6 +164,7 @@ pub(super) fn reduce(state: &mut AppState, account: AccountId, event: Event) {
         | Event::Peer(id, ..)
         | Event::Own(id, _)
         | Event::Devices(id, _)
+        | Event::Access(id, ..)
         | Event::Reaction(id, _)
         | Event::ReactionOver(id, _)
         | Event::Ended(id) => *id,
@@ -175,6 +179,12 @@ pub(super) fn reduce(state: &mut AppState, account: AccountId, event: Event) {
             (_, next) => call.phase = next,
         },
         Event::Devices(_, devices) => call.devices = devices,
+        Event::Access(_, kind, Access::Open) => {
+            call.access.remove(&kind);
+        }
+        Event::Access(_, kind, access) => {
+            call.access.insert(kind, access);
+        }
         Event::Reaction(_, reaction) => {
             call.reactions.push(reaction);
             let extra = call.reactions.len().saturating_sub(REACTIONS);
@@ -278,6 +288,7 @@ fn shown(ctx: &Ctx, live: &Live, video: bool, phase: CallPhase, expires_at: i64)
         expires_at,
         reactions: Vec::new(),
         devices: Devices::default(),
+        access: HashMap::new(),
     }))
 }
 
@@ -378,6 +389,9 @@ fn listen(
                 }
                 Some(MediaEvent::Lost { peer }) => {
                     step(&ctx, Input::Media(id, MediaChange::Lost(peer))).await
+                }
+                Some(MediaEvent::Device { kind, access }) => {
+                    step(&ctx, Input::Media(id, MediaChange::Device(kind, access))).await
                 }
                 Some(MediaEvent::Stopped { source }) => {
                     let track = match source {
@@ -493,7 +507,7 @@ async fn connect(
             log::warn!("call media says more than can be followed");
         }
     });
-    // Opening the system's devices takes a moment, and everything else runs on this thread.
+    // Starting libwebrtc takes a moment, and everything else runs on this thread. No device is waited for.
     let media = tokio::task::spawn_blocking(move || factory(config, report))
         .await
         .map_err(|_| oniontato_media::Error::Failed("the media engine did not start".into()))??;
@@ -939,13 +953,29 @@ async fn media_changed(
             }
             // In a group they may come back: the server's next word on the call connects them again.
         }
-        MediaChange::Stopped(track) => {
-            if let Err(error) = turn(ctx, &mut live, track, false) {
-                ctx.emit.problem(error);
+        MediaChange::Stopped(track) => switch_off(ctx, &mut live, track),
+        MediaChange::Device(kind, access) => {
+            say(ctx, Event::Access(id, kind, access));
+            // The call goes on without it, and the others are told.
+            let track = match kind {
+                DeviceKind::Microphone => Some(Track::Microphone),
+                DeviceKind::Camera => Some(Track::Camera),
+                DeviceKind::Speaker | DeviceKind::Screen => None,
+            };
+            let lost = matches!(access, Access::Refused | Access::Missing);
+            if let Some(track) = track.filter(|_| lost) {
+                switch_off(ctx, &mut live, track);
             }
         }
     }
     Ok(Some(live))
+}
+
+/// [`turn`] off, for a device that gave up by itself.
+fn switch_off(ctx: &Ctx, live: &mut Live, track: Track) {
+    if let Err(error) = turn(ctx, live, track, false) {
+        ctx.emit.problem(error);
+    }
 }
 
 /// Switches one of our tracks and tells the others.

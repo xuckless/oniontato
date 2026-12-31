@@ -16,7 +16,7 @@ use nokhwa::pixel_format::RgbAFormat;
 use nokhwa::utils::{CameraIndex, CameraInfo, RequestedFormat, RequestedFormatType};
 
 use crate::engine::Shared;
-use crate::{Error, MediaEvent, Source};
+use crate::{Access, Ask, DeviceKind, Error, MediaEvent, Source};
 
 /// Linux has one kind of source, picked in the portal's own dialog.
 #[cfg(target_os = "linux")]
@@ -158,6 +158,7 @@ pub(crate) fn start(
     video: NativeVideoSource,
     (max_height, max_fps): (u32, u32),
     shared: Arc<Shared>,
+    ask: Ask,
 ) -> Capture {
     let stop = Arc::new(AtomicBool::new(false));
     let own = match device {
@@ -174,11 +175,36 @@ pub(crate) fn start(
     };
     let stopped = stop.clone();
     std::thread::spawn(move || {
-        let ended = run(device, name, sink, &stopped);
-        if let Err(error) = ended {
-            shared.emit(MediaEvent::Problem {
+        let camera = |access| {
+            shared.emit(MediaEvent::Device {
+                kind: DeviceKind::Camera,
+                access,
+            })
+        };
+        // The system asks about a screen by itself, when it is captured.
+        let ended = match device {
+            Device::Screen => run(device, name, sink, &stopped),
+            Device::Camera => {
+                camera(Access::Asking);
+                if ask(DeviceKind::Camera) {
+                    camera(Access::Open);
+                    // Switched off again while the person was answering.
+                    match stopped.load(Ordering::Relaxed) {
+                        true => Ok(()),
+                        false => run(device, name, sink, &stopped),
+                    }
+                } else {
+                    Err(Error::NotAllowed("camera"))
+                }
+            }
+        };
+        match ended {
+            Ok(()) => {}
+            Err(Error::NotAllowed("camera")) => camera(Access::Refused),
+            Err(Error::NotFound("camera")) => camera(Access::Missing),
+            Err(error) => shared.emit(MediaEvent::Problem {
                 message: error.to_string(),
-            });
+            }),
         }
         // Nobody asked it to stop.
         if !stopped.load(Ordering::Relaxed) {
@@ -189,19 +215,12 @@ pub(crate) fn start(
 }
 
 fn camera(name: Option<String>, sink: Sink, stop: &AtomicBool) -> Result<(), Error> {
-    // macOS asks the person the first time; elsewhere this is already true.
-    if !nokhwa::nokhwa_check() {
-        let (answer, asked) = std::sync::mpsc::channel();
-        nokhwa::nokhwa_initialize(move |allowed| {
-            let _ = answer.send(allowed);
-        });
-        if !asked.recv().unwrap_or(false) {
-            return Err(Error::NotAllowed("camera"));
-        }
-    }
     let failed = |e: nokhwa::NokhwaError| Error::Failed(format!("camera: {e}"));
     let format = RequestedFormat::new::<RgbAFormat>(RequestedFormatType::AbsoluteHighestFrameRate);
     let cameras = cameras();
+    if cameras.is_empty() {
+        return Err(Error::NotFound("camera"));
+    }
     let index = position(&camera_names(&cameras), name.as_ref())
         .map_or(CameraIndex::Index(0), |at| cameras[at].index().clone());
     let mut camera = nokhwa::Camera::new(index, format).map_err(failed)?;

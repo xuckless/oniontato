@@ -1,8 +1,12 @@
 //! What the interface draws. Immutable from outside: only the reducer makes a new one.
 
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::PathBuf,
+    sync::Arc,
+};
 
-use oniontato_media::{Chosen, Devices};
+use oniontato_media::{Access, Chosen, DeviceKind, Devices};
 use oniontato_policy::keys;
 
 use crate::{AccountId, Id};
@@ -558,6 +562,8 @@ pub struct Call {
     pub reactions: Vec<CallReaction>,
     /// What there is to choose from, once `RefreshCallDevices` asked. What is chosen is in the settings.
     pub devices: Devices,
+    /// The speaker, microphone and camera that aren't open, and why.
+    pub access: HashMap<DeviceKind, Access>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

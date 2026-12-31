@@ -3,6 +3,7 @@
 //!
 //! No Parallax, no Oniontato types, no networking of its own: signals go out and come in as values.
 
+mod access;
 mod capture;
 mod engine;
 mod save;
@@ -15,7 +16,7 @@ use std::sync::Arc;
 
 pub use engine::engine;
 #[cfg(any(test, feature = "synthetic"))]
-pub use engine::synthetic;
+pub use engine::{synthetic, synthetic_with};
 pub use save::{Saved, save};
 
 /// How long frames under the key before still open, for those on their way when the key changes.
@@ -62,13 +63,27 @@ pub struct Devices {
     pub screens: Vec<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DeviceKind {
     Camera,
     Microphone,
     Speaker,
     Screen,
 }
+
+/// Where a device of a call stands. A call connects whatever this says; the device joins when it opens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    /// The system is asking the person, or the device is being opened.
+    Asking,
+    Open,
+    Refused,
+    /// There is none.
+    Missing,
+}
+
+/// Asks the person for a device and blocks until they answer. False: refused.
+pub type Ask = Arc<dyn Fn(DeviceKind) -> bool + Send + Sync>;
 
 /// What to use, by the names in [`Devices`]. None, or one that isn't there any more: the system's default.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -107,6 +122,11 @@ pub enum MediaEvent {
     /// No way to the peer was found. The engine has let go of it.
     Lost {
         peer: Vec<u8>,
+    },
+    /// The microphone, the speaker or the camera moved on to another [`Access`].
+    Device {
+        kind: DeviceKind,
+        access: Access,
     },
     /// Our camera or screen stopped by itself: no permission, unplugged, or ended in the system's own dialog.
     Stopped {
@@ -159,7 +179,8 @@ pub trait CameraFrames: Send {
 
 /// One call. Mesh: a peer connection for each other device. Methods may be called from any thread and don't block.
 pub trait CallMedia: Send + Sync {
-    /// Where [`MediaEvent`]s go, on a thread of the media engine. Set it before the first peer.
+    /// Where [`MediaEvent`]s go, on a thread of the media engine. Set it before the first peer: the speaker and the
+    /// microphone are opened from then on.
     fn events(&self, on_event: Box<dyn Fn(MediaEvent) + Send + Sync>);
     /// `offer`: this side makes the offer (the smaller device id does).
     fn add_peer(&self, peer: &[u8], offer: bool) -> Result<(), Error>;
@@ -169,6 +190,7 @@ pub trait CallMedia: Send + Sync {
     /// frame, and without its sender's key a frame is neither sent nor played. The last key still opens for
     /// [`LAST_KEY_OPENS`]. Saying an epoch again does nothing.
     fn set_key(&self, sender: Option<&[u8]>, epoch: u64, key: &[u8; 32]) -> Result<(), Error>;
+    /// On: a microphone that was refused or missing is asked for again.
     fn set_microphone(&self, on: bool) -> Result<(), Error>;
     fn set_camera(&self, on: bool) -> Result<(), Error>;
     fn set_screen(&self, on: bool) -> Result<(), Error>;

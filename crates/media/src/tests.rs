@@ -2,11 +2,12 @@
 
 use std::collections::HashSet;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::{
-    CallMedia, DeviceKind, Error, IceServer, LAST_KEY_OPENS, MediaConfig, MediaEvent, Signal,
-    Source, Watch, engine::clear, save, synthetic,
+    Access, Ask, CallMedia, DeviceKind, Error, IceServer, LAST_KEY_OPENS, MediaConfig, MediaEvent,
+    Signal, Source, Watch, engine::clear, save, synthetic, synthetic_with,
 };
 
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -40,6 +41,8 @@ struct Mesh {
     /// (who, about whom, what).
     facts: HashSet<(usize, u8, Fact)>,
     signals: Vec<Signal>,
+    /// (who, which device, where it stands), in order.
+    access: Vec<(usize, DeviceKind, Access)>,
     tallest: u32,
     _watches: Vec<Watch>,
 }
@@ -54,7 +57,7 @@ fn seen(bytes: &[u8]) -> Option<Seen> {
     }
 }
 
-type Start = fn(MediaConfig) -> Result<Box<dyn CallMedia>, Error>;
+type Start<'a> = &'a dyn Fn(MediaConfig) -> Result<Box<dyn CallMedia>, Error>;
 
 /// The key of `sender`'s frames in `epoch`, as a group would give it out.
 fn key(sender: usize, epoch: u64) -> [u8; 32] {
@@ -95,7 +98,7 @@ impl Mesh {
     }
 
     fn with(count: usize, config: MediaConfig) -> Self {
-        Self::of(&vec![synthetic as Start; count], config)
+        Self::of(&vec![&synthetic as Start; count], config)
     }
 
     /// One engine for each of `starts`, every one holding every key of epoch 0.
@@ -141,6 +144,7 @@ impl Mesh {
             news,
             facts: HashSet::new(),
             signals: Vec::new(),
+            access: Vec::new(),
             tallest: 0,
             _watches: watches,
         }
@@ -177,6 +181,10 @@ impl Mesh {
                 level,
             }) if level > 0.05 => Some((me, peer[0], Fact::Heard)),
             News::Event(MediaEvent::Problem { message }) => panic!("{me}: {message}"),
+            News::Event(MediaEvent::Device { kind, access }) => {
+                self.access.push((me, kind, access));
+                None
+            }
             News::Event(_) => None,
         };
         self.facts.extend(fact.clone());
@@ -383,14 +391,14 @@ fn frames_open_only_with_their_senders_key() {
     for (name, first, change, read_back) in [
         (
             "1 holds a wrong key for 0",
-            synthetic as Start,
+            &synthetic as Start,
             wrong as fn(&Mesh),
             true,
         ),
         // It can't read sealed frames either: their sound decodes to noise, and no picture at all.
-        ("0 sends clear frames", clear, unchanged, false),
+        ("0 sends clear frames", &clear, unchanged, false),
     ] {
-        let mut mesh = Mesh::of(&[first, synthetic], MediaConfig::default());
+        let mut mesh = Mesh::of(&[first, &synthetic], MediaConfig::default());
         change(&mesh);
         mesh.speak();
         mesh.until(&[0, 1], &[Fact::Connected]);
@@ -445,4 +453,75 @@ fn one_left_out_of_a_new_epoch_gets_nothing_and_the_others_go_on() {
         !Mesh::got(&facts, 2, 0) && !Mesh::got(&facts, 2, 1),
         "{facts:?}"
     );
+}
+
+/// A new connection lets a moment of a switched-off track's sound through before it goes quiet; this is past it.
+const SETTLED: Duration = Duration::from_secs(1);
+
+/// Carries until `who`'s `kind` says `access`.
+fn until_access(mesh: &mut Mesh, wanted: (usize, DeviceKind, Access)) {
+    let until = Instant::now() + PATIENCE;
+    while !mesh.access.contains(&wanted) {
+        assert!(mesh.carry(until).is_some(), "{wanted:?}: {:?}", mesh.access);
+    }
+}
+
+/// Engine 0 is asked about one device and the person takes their time; engine 1 is not asked. Returns both, and where
+/// the answers go.
+fn asked_about(kind: DeviceKind) -> (Mesh, Sender<bool>) {
+    let (answer, answers) = channel();
+    let answers = Mutex::new(answers);
+    let ask: Ask =
+        Arc::new(move |asked| asked != kind || answers.lock().unwrap().recv().unwrap_or(false));
+    let slow = move |config| synthetic_with(config, ask.clone());
+    let mesh = Mesh::of(&[&slow, &synthetic], MediaConfig::default());
+    mesh.speak();
+    (mesh, answer)
+}
+
+#[test]
+fn a_call_connects_while_a_device_is_asked_about_and_the_device_joins_later() {
+    // Each row: the device 0 is asked about, and what 1 gets from 0 only once the answer is yes.
+    for (kind, held_back) in [
+        (DeviceKind::Microphone, Some(Fact::Heard)),
+        (DeviceKind::Camera, Some(Fact::Camera(Seen::Blue))),
+        (DeviceKind::Speaker, None),
+    ] {
+        let (mut mesh, answer) = asked_about(kind);
+        until_access(&mut mesh, (0, kind, Access::Asking));
+        mesh.until(&[0, 1], &[Fact::Connected]);
+        // 0 hears and sees 1 meanwhile.
+        let both = [Fact::Heard, Fact::Camera(Seen::Blue)];
+        let until = Instant::now() + PATIENCE;
+        while !both.iter().all(|f| mesh.facts.contains(&(0, 1, f.clone()))) {
+            assert!(mesh.carry(until).is_some(), "{kind:?}: {:?}", mesh.facts);
+        }
+        if let Some(held_back) = &held_back {
+            mesh.watched(SETTLED);
+            let facts = mesh.watched(SETTLED);
+            assert!(!facts.contains(&(1, 0, held_back.clone())), "{kind:?}");
+        }
+        answer.send(true).unwrap();
+        until_access(&mut mesh, (0, kind, Access::Open));
+        mesh.until(&[0, 1], &both);
+    }
+}
+
+#[test]
+fn a_refused_microphone_is_asked_for_again_when_it_is_switched_on() {
+    let (mut mesh, answer) = asked_about(DeviceKind::Microphone);
+    let microphone = |access| (0, DeviceKind::Microphone, access);
+    answer.send(false).unwrap();
+    until_access(&mut mesh, microphone(Access::Refused));
+    mesh.until(&[0, 1], &[Fact::Connected]);
+    mesh.watched(SETTLED);
+    let facts = mesh.watched(SETTLED);
+    assert!(!facts.contains(&(1, 0, Fact::Heard)), "{facts:?}");
+    mesh.access.clear();
+    mesh.at(0).set_microphone(false).unwrap();
+    mesh.at(0).set_microphone(true).unwrap();
+    until_access(&mut mesh, microphone(Access::Asking));
+    answer.send(true).unwrap();
+    until_access(&mut mesh, microphone(Access::Open));
+    mesh.until(&[0, 1], &[Fact::Heard]);
 }

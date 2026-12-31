@@ -41,8 +41,8 @@ use tokio::task::JoinHandle;
 
 use crate::capture::{self, Capture, Device};
 use crate::{
-    CallMedia, Chosen, DeviceKind, Devices, Error, LAST_KEY_OPENS, MediaConfig, MediaEvent, Signal,
-    Source, VideoFrame, Watch,
+    Access, Ask, CallMedia, Chosen, DeviceKind, Devices, Error, LAST_KEY_OPENS, MediaConfig,
+    MediaEvent, Signal, Source, VideoFrame, Watch, access,
 };
 
 #[derive(Clone, Copy)]
@@ -146,6 +146,10 @@ enum Command {
     Restart(Vec<u8>),
     Switch(Track, bool),
     Choose(DeviceKind, Option<String>),
+    /// Ask for the speaker or the microphone.
+    Open(DeviceKind),
+    /// The person answered.
+    Asked(DeviceKind, bool),
     HangUp,
 }
 
@@ -390,6 +394,10 @@ struct Mesh {
     videos: [NativeVideoSource; 2],
     on: [bool; 3],
     captures: [Option<Capture>; 3],
+    ask: Ask,
+    open: OpenDevice,
+    /// The speaker's and the microphone's. The camera's lives with its capture.
+    access: HashMap<DeviceKind, Access>,
     peers: HashMap<Vec<u8>, Peer>,
     commands: UnboundedSender<Command>,
     shared: Arc<Shared>,
@@ -426,7 +434,9 @@ impl Mesh {
         }
         self.peers.clear();
         self.captures = Default::default();
-        self.factory.release_platform_adm();
+        if self.factory.is_platform_adm_active() {
+            self.factory.release_platform_adm();
+        }
     }
 
     async fn take(&mut self, command: Command) -> Result<(), Error> {
@@ -486,6 +496,8 @@ impl Mesh {
             Command::Remote(_, MediaStreamTrack::Audio(_), _) => {}
             Command::Switch(track, on) => self.switch(track, on),
             Command::Choose(kind, name) => self.choose(kind, name),
+            Command::Open(kind) => self.ask_for(kind),
+            Command::Asked(kind, allowed) => self.asked(kind, allowed),
             Command::HangUp => {}
         }
         Ok(())
@@ -647,11 +659,53 @@ impl Mesh {
 
     fn switch(&mut self, track: Track, on: bool) {
         let slot = track as usize;
+        if matches!(track, Track::Microphone) && on {
+            self.ask_for(DeviceKind::Microphone);
+        }
         if self.on[slot] != on {
             self.on[slot] = on;
-            self.tracks[slot].set_enabled(on);
+            self.enable(track);
             self.capture(track);
         }
+    }
+
+    /// A microphone sends only once it is open.
+    fn enable(&self, track: Track) {
+        let slot = track as usize;
+        let open = !matches!(track, Track::Microphone)
+            || self.access.get(&DeviceKind::Microphone) == Some(&Access::Open);
+        self.tracks[slot].set_enabled(self.on[slot] && open);
+    }
+
+    /// Asks on a thread of its own, unless that is under way or done.
+    fn ask_for(&mut self, kind: DeviceKind) {
+        if matches!(self.access.get(&kind), Some(Access::Asking | Access::Open)) {
+            return;
+        }
+        self.became(kind, Access::Asking);
+        let (ask, commands) = (self.ask.clone(), self.commands.clone());
+        std::thread::spawn(move || {
+            let allowed = ask(kind);
+            // The call may be over by now.
+            let _ = commands.send(Command::Asked(kind, allowed));
+        });
+    }
+
+    fn asked(&mut self, kind: DeviceKind, allowed: bool) {
+        let access = if !allowed {
+            Access::Refused
+        } else if (self.open)(&self.factory, kind, self.chosen.of(kind).as_ref()) {
+            Access::Open
+        } else {
+            Access::Missing
+        };
+        self.became(kind, access);
+        self.enable(Track::Microphone);
+    }
+
+    fn became(&mut self, kind: DeviceKind, access: Access) {
+        self.access.insert(kind, access);
+        self.shared.emit(MediaEvent::Device { kind, access });
     }
 
     /// Starts or stops the device behind a picture, as `on` says. The microphone is the audio device's own.
@@ -672,6 +726,7 @@ impl Mesh {
                 video.clone(),
                 self.caps,
                 self.shared.clone(),
+                self.ask.clone(),
             )
         });
     }
@@ -783,29 +838,50 @@ fn speak_with(factory: &PeerConnectionFactory, name: Option<&String>) {
     }
 }
 
+/// Puts an allowed device to use. False: there is none.
+type OpenDevice = fn(&PeerConnectionFactory, DeviceKind, Option<&String>) -> bool;
+
 /// What stands behind a call's tracks: this computer's devices, or in tests stand-ins.
 struct Backing {
     run: capture::Run,
     /// False only in tests.
     encrypts: bool,
+    open: OpenDevice,
     /// Made inside the engine's runtime.
     microphone: fn(&PeerConnectionFactory) -> RtcAudioTrack,
-    microphones: fn(&PeerConnectionFactory) -> Vec<String>,
     devices: fn(&PeerConnectionFactory) -> Devices,
 }
 
 const REAL: Backing = Backing {
     run: capture::real,
     encrypts: true,
-    // The system's microphone and speakers, with libwebrtc's echo cancellation. Without them a call still shows video.
-    microphone: |factory| {
-        if factory.acquire_platform_adm() {
-            factory.set_adm_recording_enabled(true);
-            factory.set_adm_playout_enabled(true);
+    // The system's microphone and speakers, with libwebrtc's echo cancellation. Until they are opened here, libwebrtc
+    // plays and records nothing, and connecting waits for neither.
+    open: |factory, kind, chosen| {
+        if !factory.is_platform_adm_active() && !factory.acquire_platform_adm() {
+            return false;
         }
-        factory.create_device_audio_track(STREAMS[0])
+        match kind {
+            DeviceKind::Speaker => {
+                speak_with(factory, chosen);
+                factory.set_adm_playout_enabled(true);
+                factory.playout_devices() > 0
+            }
+            DeviceKind::Microphone => {
+                listen_with(factory, chosen);
+                let found = factory.recording_devices() > 0;
+                if found {
+                    factory.set_adm_recording_enabled(true);
+                    // libwebrtc asked for recording while it was off, and won't ask again.
+                    factory.init_recording();
+                    factory.start_recording();
+                }
+                found
+            }
+            DeviceKind::Camera | DeviceKind::Screen => true,
+        }
     },
-    microphones,
+    microphone: |factory| factory.create_device_audio_track(STREAMS[0]),
     devices: |factory| {
         let (cameras, screens) = capture::names();
         Devices {
@@ -821,8 +897,8 @@ const REAL: Backing = Backing {
 const SYNTHETIC: Backing = Backing {
     run: crate::synthetic::pictures,
     encrypts: true,
+    open: |_, _, _| true,
     microphone: |factory| factory.create_audio_track(STREAMS[0], crate::synthetic::tone()),
-    microphones: |_| crate::synthetic::names(),
     devices: |_| Devices {
         cameras: crate::synthetic::names(),
         microphones: crate::synthetic::names(),
@@ -832,7 +908,6 @@ const SYNTHETIC: Backing = Backing {
 };
 
 struct Engine {
-    microphones: fn(&PeerConnectionFactory) -> Vec<String>,
     devices: fn(&PeerConnectionFactory) -> Devices,
     factory: PeerConnectionFactory,
     commands: UnboundedSender<Command>,
@@ -841,13 +916,19 @@ struct Engine {
 
 /// A call's media. `max_height` and `max_fps` of 0 mean 1080 and 30.
 pub fn engine(config: MediaConfig) -> Result<Box<dyn CallMedia>, Error> {
-    start(config, REAL)
+    start(config, REAL, Arc::new(access::ask))
 }
 
 /// [`engine`] with a test pattern and a tone in place of this computer's devices, and no sound played.
 #[cfg(any(test, feature = "synthetic"))]
 pub fn synthetic(config: MediaConfig) -> Result<Box<dyn CallMedia>, Error> {
-    start(config, SYNTHETIC)
+    synthetic_with(config, Arc::new(|_| true))
+}
+
+/// [`synthetic`] whose devices the person is asked about, as `ask` says: for tests of an answer that is slow or no.
+#[cfg(any(test, feature = "synthetic"))]
+pub fn synthetic_with(config: MediaConfig, ask: Ask) -> Result<Box<dyn CallMedia>, Error> {
+    start(config, SYNTHETIC, ask)
 }
 
 /// [`synthetic`] without frame encryption, as an engine that doesn't know it would be.
@@ -857,10 +938,10 @@ pub(crate) fn clear(config: MediaConfig) -> Result<Box<dyn CallMedia>, Error> {
         encrypts: false,
         ..SYNTHETIC
     };
-    start(config, clear)
+    start(config, clear, Arc::new(|_| true))
 }
 
-fn start(config: MediaConfig, backing: Backing) -> Result<Box<dyn CallMedia>, Error> {
+fn start(config: MediaConfig, backing: Backing, ask: Ask) -> Result<Box<dyn CallMedia>, Error> {
     // libwebrtc has its own threads; these only turn frames into pictures to show.
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
@@ -871,12 +952,6 @@ fn start(config: MediaConfig, backing: Backing) -> Result<Box<dyn CallMedia>, Er
     let entered = runtime.enter();
     let factory = PeerConnectionFactory::default();
     let microphone = (backing.microphone)(&factory);
-    if config.chosen.microphone.is_some() {
-        listen_with(&factory, config.chosen.microphone.as_ref());
-    }
-    if config.chosen.speaker.is_some() {
-        speak_with(&factory, config.chosen.speaker.as_ref());
-    }
     let mut rtc = RtcConfiguration::default();
     rtc.ice_servers = config
         .ice_servers
@@ -933,6 +1008,9 @@ fn start(config: MediaConfig, backing: Backing) -> Result<Box<dyn CallMedia>, Er
         videos,
         on: [false; 3],
         captures: Default::default(),
+        ask,
+        open: backing.open,
+        access: HashMap::new(),
         peers: HashMap::new(),
         commands: commands.clone(),
         shared: shared.clone(),
@@ -942,7 +1020,6 @@ fn start(config: MediaConfig, backing: Backing) -> Result<Box<dyn CallMedia>, Er
         .spawn(move || runtime.block_on(mesh.run(inbox)))
         .map_err(|e| Error::Failed(e.to_string()))?;
     Ok(Box::new(Engine {
-        microphones: backing.microphones,
         devices: backing.devices,
         factory,
         commands,
@@ -961,6 +1038,11 @@ impl Engine {
 impl CallMedia for Engine {
     fn events(&self, on_event: Box<dyn Fn(MediaEvent) + Send + Sync>) {
         *lock(&self.shared.on_event) = Some(on_event.into());
+        // The speaker first, so that one can listen while the microphone is asked about. Nothing to open once the
+        // call has ended.
+        for kind in [DeviceKind::Speaker, DeviceKind::Microphone] {
+            let _ = self.send(Command::Open(kind));
+        }
     }
 
     fn add_peer(&self, peer: &[u8], offer: bool) -> Result<(), Error> {
@@ -1008,9 +1090,6 @@ impl CallMedia for Engine {
     }
 
     fn set_microphone(&self, on: bool) -> Result<(), Error> {
-        if on && (self.microphones)(&self.factory).is_empty() {
-            return Err(Error::NotFound("microphone"));
-        }
         self.send(Command::Switch(Track::Microphone, on))
     }
 

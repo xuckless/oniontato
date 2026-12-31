@@ -22,8 +22,8 @@ use oniontato_client_core::{
     state::{Body, Call, CallOutcome, CallPhase, ConversationKind, Membership, OrgPage, Privacy},
 };
 use oniontato_media::{
-    CallMedia, DeviceKind, Devices, Error, MediaConfig, MediaEvent, Signal, Source, VideoFrame,
-    Watch, synthetic,
+    Access, Ask, CallMedia, DeviceKind, Devices, Error, MediaConfig, MediaEvent, Signal, Source,
+    VideoFrame, Watch, synthetic_with,
 };
 use oniontato_policy::{Value, keys};
 use oniontato_server::{calls, turn};
@@ -1280,6 +1280,11 @@ struct Reals(Arc<Mutex<Vec<Arc<Real>>>>);
 
 impl Reals {
     fn factory(&self) -> MediaFactory {
+        self.asking(Arc::new(|_| true))
+    }
+
+    /// Engines whose person is asked about each device, as `ask` says.
+    fn asking(&self, ask: Ask) -> MediaFactory {
         let made = self.0.clone();
         // The test's server is "localhost". libwebrtc has no loopback interface to reach that from, so it gets the
         // address this computer has on its network, as people elsewhere would. Asking sends nothing.
@@ -1292,7 +1297,7 @@ impl Reals {
                     *url = url.replace("localhost", &host);
                 }
             }
-            let engine: Arc<dyn CallMedia> = Arc::from(synthetic(config)?);
+            let engine: Arc<dyn CallMedia> = Arc::from(synthetic_with(config, ask.clone())?);
             let sent = Arc::new(Mutex::new(Vec::new()));
             let record = sent.clone();
             engine.events(Box::new(move |event| {
@@ -1340,6 +1345,73 @@ async fn eventually(who: &Caller, what: &str, is: impl Fn(&Call) -> bool) {
     let settled = tokio::time::timeout(Duration::from_secs(60), settled).await;
     let call = who.person.client.state().call.clone();
     settled.unwrap_or_else(|_| panic!("{} waited for: {what}\n{call:?}", who.person.name));
+}
+
+/// What a Mac does while it asks about the microphone: the question stays open for as long as the person likes. The
+/// call connects and one can listen; the microphone joins when it may.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_does_not_wait_for_the_microphone_question() {
+    let host = Host::start().await;
+    let (ann, ben, direct) = pair(&host).await;
+    // Who is asked (the caller or who answers), and what they say first.
+    for (asked, first) in [(0, true), (1, true), (1, false)] {
+        let name = format!("asked {asked}, saying {first}");
+        let (answer, answers) = std::sync::mpsc::channel::<bool>();
+        let answers = Mutex::new(answers);
+        let ask: Ask = Arc::new(move |kind| {
+            kind != DeviceKind::Microphone || answers.lock().unwrap().recv().unwrap_or(false)
+        });
+        let engines = [Reals::default(), Reals::default()];
+        for (at, who) in [&ann, &ben].into_iter().enumerate() {
+            let factory = match at == asked {
+                true => engines[at].asking(ask.clone()),
+                false => engines[at].factory(),
+            };
+            who.person.client.media(factory);
+        }
+        let (slow, other) = match asked {
+            0 => (&ann, &ben),
+            _ => (&ben, &ann),
+        };
+        ann.call(direct);
+        ben.ringing().await;
+        ben.answer();
+        eventually(slow, &format!("{name}: listening, still asked"), |c| {
+            c.access.get(&DeviceKind::Microphone) == Some(&Access::Asking)
+                && c.peers.len() == 1
+                && c.peers.iter().all(|p| p.connected && p.speaking)
+        })
+        .await;
+        eventually(other, &format!("{name}: connected"), |c| {
+            matches!(c.phase, CallPhase::Active { .. })
+        })
+        .await;
+        answer.send(first).unwrap();
+        if !first {
+            eventually(slow, &format!("{name}: going on without"), |c| {
+                !c.microphone && c.access.get(&DeviceKind::Microphone) == Some(&Access::Refused)
+            })
+            .await;
+            eventually(other, &format!("{name}: told"), |c| {
+                c.peers.iter().all(|p| p.connected && !p.microphone)
+            })
+            .await;
+            // Switched on again: asked again, and this time allowed.
+            slow.act(OrgAction::SetMicrophone(true));
+            answer.send(true).unwrap();
+        }
+        eventually(slow, &format!("{name}: the microphone is in"), |c| {
+            c.microphone && c.access.is_empty()
+        })
+        .await;
+        eventually(other, &format!("{name}: heard"), |c| {
+            c.peers.iter().all(|p| p.speaking && p.microphone)
+        })
+        .await;
+        ann.hang_up();
+        ann.over().await;
+        ben.over().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

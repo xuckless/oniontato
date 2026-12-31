@@ -10,8 +10,9 @@ mod route;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
-use common::{PATIENCE, Seat, Server, a_file_arrives, readdressed};
+use common::{PATIENCE, Seat, Server, a_file_arrives, lan, readdressed};
 use oniontato_client_core::action::OrgAction;
 use oniontato_client_core::state::{Connection, Delivery};
 use oniontato_policy::{Value, keys};
@@ -234,4 +235,39 @@ async fn the_orgs_address_rules_follow_a_quic_connection_that_moves() {
             .then_some(())
     })
     .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn whoever_may_not_connect_is_not_answered_over_quic() {
+    let network = lan();
+    let server = Server::start_with(
+        |config, _| {
+            let port = config.0.listen.parse::<SocketAddr>().unwrap().port();
+            config.0.listen = format!("0.0.0.0:{port}");
+        },
+        Default::default(),
+    )
+    .await;
+    let port = listening(&server).port();
+    // Under its own certificate and with no way in chosen, other computers are turned away.
+    for (from, answered) in [(IpAddr::from([127, 0, 0, 1]), true), (network, false)] {
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let tls = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth();
+        let tls = quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
+        let endpoint = quinn::Endpoint::client((from, 0).into()).unwrap();
+        let connecting = endpoint
+            .connect_with(
+                quinn::ClientConfig::new(Arc::new(tls)),
+                (from, port).into(),
+                "127.0.0.1",
+            )
+            .unwrap();
+        // Any answer ends the attempt at once, in a refusal of the certificate; silence does not.
+        let heard = tokio::time::timeout(Duration::from_secs(2), connecting).await;
+        assert_eq!(heard.is_ok(), answered, "from {from}: {heard:?}");
+    }
 }

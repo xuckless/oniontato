@@ -4,8 +4,9 @@
 
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
@@ -56,6 +57,10 @@ pub struct Route {
     pub moved: Arc<Notify>,
     /// Ends the TCP connections there are.
     pub cut: Arc<Notify>,
+    /// Milliseconds a new TCP connection is held back.
+    pub late_tcp: Arc<AtomicU64>,
+    /// Milliseconds each datagram towards the far end is held back.
+    pub late_udp: Arc<AtomicU64>,
     tasks: JoinSet<()>,
 }
 
@@ -90,10 +95,12 @@ impl Route {
             opening: Arc::default(),
             moved: Arc::default(),
             cut: Arc::default(),
+            late_tcp: Arc::default(),
+            late_udp: Arc::default(),
             tasks: JoinSet::new(),
         };
         let (tcp, cut) = (path.tcp.clone(), path.cut.clone());
-        let shut = path.shut.clone();
+        let (shut, late) = (path.shut.clone(), path.late_tcp.clone());
         path.tasks.spawn(async move {
             let mut connections = JoinSet::new();
             loop {
@@ -104,7 +111,9 @@ impl Route {
                             continue;
                         }
                         tcp.fetch_add(1, Ordering::SeqCst);
+                        let held = Duration::from_millis(late.load(Ordering::SeqCst));
                         connections.spawn(async move {
+                            tokio::time::sleep(held).await;
                             let mut there = TcpStream::connect(far).await.unwrap();
                             let _ = tokio::io::copy_bidirectional(&mut home, &mut there).await;
                         });
@@ -116,6 +125,7 @@ impl Route {
         let (udp, heard, moved) = (path.udp.clone(), path.heard.clone(), path.moved.clone());
         let (opening, carried) = (path.opening.clone(), path.carried.clone());
         let (source, callers) = (path.from.clone(), path.callers.clone());
+        let late = path.late_udp.clone();
         path.tasks.spawn(async move {
             let behind = || async {
                 let from = *source.lock().unwrap();
@@ -141,6 +151,7 @@ impl Route {
                                 id.extend_from_slice(&up[6..6 + usize::from(up[5])]);
                             }
                         }
+                        tokio::time::sleep(Duration::from_millis(late.load(Ordering::SeqCst))).await;
                         if passes(&[Udp::Both, Udp::Up]) {
                             carried.fetch_add(read, Ordering::SeqCst);
                             let _ = back.send(&up[..read]).await;

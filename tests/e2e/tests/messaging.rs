@@ -1245,8 +1245,12 @@ async fn a_message_that_history_brings_first_is_still_one_message() {
     ann.set(&[on(keys::SECURITY_READABLE_CHANNELS)]).await;
     let chat = ann.makes("open", Some(true), &["ben"]).await;
     ben.enters(chat).await;
+    // Nothing said live arrives either: ann's reaction, getting here first, would be newer than ben's unnumbered
+    // message, and then only the resend's answer numbers it.
     proxy.filter(|frame| match frame.body {
-        Some(server_frame::Body::MessageAccepted(_)) => Verdict::Drop,
+        Some(server_frame::Body::MessageAccepted(_) | server_frame::Body::Events(_)) => {
+            Verdict::Drop
+        }
         _ => Verdict::Pass,
     });
     ben.person.say(ben.account, chat, "once");

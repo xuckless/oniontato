@@ -1,5 +1,7 @@
 //! Who the admin API answers: every route, with and without the token, from this computer and from another.
 
+#![allow(clippy::unwrap_used)]
+
 use std::net::SocketAddr;
 use std::sync::Arc;
 

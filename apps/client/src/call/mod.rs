@@ -2,6 +2,8 @@
 
 mod banner;
 mod sound;
+#[cfg(test)]
+pub mod tests;
 mod window;
 
 use std::{

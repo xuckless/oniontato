@@ -5,7 +5,7 @@ use std::{collections::HashMap, sync::PoisonError, time::Duration};
 use oniontato_client_core::{AccountId, Action, action::OrgAction, state::CallPhase};
 use oniontato_media::{Source, VideoFrame, Watch};
 use oniontato_ui_kit::{
-    avatar, empty_state, page_header,
+    avatar, empty_state, note, page_header,
     text::{encryption_words, now_ms},
     theme,
 };
@@ -68,7 +68,7 @@ struct Tile {
     muted: bool,
 }
 
-struct CallWindow {
+pub(super) struct CallWindow {
     engine: Engine,
     layout: Layout,
     /// What is being watched; dropping an entry stops it.
@@ -79,7 +79,7 @@ struct CallWindow {
 }
 
 impl CallWindow {
-    fn new(engine: Engine, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(super) fn new(engine: Engine, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut subscriptions = vec![store::observe(window, cx, |_: &mut Self, _, cx| {
             cx.notify()
         })];
@@ -372,7 +372,7 @@ impl Render for CallWindow {
         base.child(
             page_header(title, window, cx)
                 .child(Text::caption(encryption_words(false)))
-                .child(Text::muted(status)),
+                .child(note(status)),
         )
         .child(stage)
         .child(controls)

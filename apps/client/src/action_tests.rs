@@ -5,13 +5,14 @@ use std::collections::BTreeSet;
 use oniontato_client_core::{
     Action, Id,
     action::OrgAction,
-    state::{AppState, Join, Link, OrgPage, Route},
+    state::{AppState, CallPhase, Join, Link, OrgPage, Route},
 };
 use oniontato_policy::{Kind, SETTINGS};
 use parallax::gpui::{self, TestAppContext};
 
 use crate::{
     app_tests::{at, home},
+    call::tests::{call_window, in_call},
     testing::{
         Step::{self, *},
         WIDE, open,
@@ -77,8 +78,8 @@ fn name(action: &Action) -> &'static str {
     }
 }
 
-/// Every name `name` can give, but the call window's (no test yet).
-const ALL: [&str; 45] = [
+/// Every name `name` can give.
+const ALL: [&str; 49] = [
     "Go",
     "DismissNotice",
     "ChangeSettings",
@@ -124,6 +125,10 @@ const ALL: [&str; 45] = [
     "RevokeDevice",
     "StartCall",
     "AnswerCall",
+    "EndCall",
+    "SetMicrophone",
+    "SetCamera",
+    "SetScreen",
 ];
 
 #[gpui::test]
@@ -163,6 +168,7 @@ fn every_action_has_a_control(cx: &mut TestAppContext) {
         .expect("a switch that works")
         .label;
 
+    let ringing = || in_call(CallPhase::RingingIn, |_| {});
     let rows: Vec<(AppState, Vec<Step>)> = vec![
         (welcome(), vec![Click("Settings")]),
         (chat(), vec![Click("Close"), Press("shift")]),
@@ -307,24 +313,12 @@ fn every_action_has_a_control(cx: &mut TestAppContext) {
         sent.extend(seen.iter().map(name));
         screen.close();
     }
+    for button in ["Mute", "Start video", "Share screen", "Leave"] {
+        let (mut screen, _media) = call_window(cx, in_call(CallPhase::Connecting, |_| {}));
+        screen.click(button);
+        sent.extend(screen.taken().iter().map(name));
+        screen.close();
+    }
     let missing: Vec<_> = ALL.iter().filter(|name| !sent.contains(**name)).collect();
     assert!(missing.is_empty(), "no control sends {missing:?}");
-}
-
-/// The demo while a call rings.
-fn ringing() -> AppState {
-    use oniontato_client_core::state::{Call, CallPhase};
-    let mut state = at(OrgPage::Home, |_| {});
-    state.call = Some(Call {
-        account: home(),
-        conversation: Id([14; 16]),
-        id: Id([60; 16]),
-        phase: CallPhase::RingingIn,
-        video: false,
-        microphone: true,
-        camera: false,
-        screen: false,
-        peers: Vec::new(),
-    });
-    state
 }

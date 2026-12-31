@@ -101,7 +101,7 @@ impl Screen {
         self.frames(2);
     }
 
-    fn nodes(&mut self) -> Vec<Node> {
+    pub fn nodes(&mut self) -> Vec<Node> {
         let update = self.cx.a11y_tree_updates().pop().expect("a tree update");
         update.nodes.into_iter().map(|(_, node)| node).collect()
     }

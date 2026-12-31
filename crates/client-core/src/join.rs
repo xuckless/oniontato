@@ -503,6 +503,7 @@ pub(crate) async fn connected(
     facts.set_org(challenge.org.as_ref());
     facts.keeps = session.keeps.unwrap_or_default().encode_to_vec();
     facts.learn(&session.addresses);
+    features::calls_reached(ctx, &session.no_call_help);
     let me = session.me.ok_or(Error::Protocol)?;
     // Let in while it waited: this is its first session.
     if facts.user_id == [0; 16] {

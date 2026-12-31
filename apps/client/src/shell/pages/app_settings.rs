@@ -15,11 +15,13 @@ use parallax::{
         generic::{Button, Switch, TextField},
     },
 };
+use parallax_permissions::PermissionAnswer;
 
 use super::{action_button, confirmed_button, explained_button, follow, page};
 use crate::{
     background::{StartAtLogin, start_at_login},
     shell::PinForm,
+    shell::{Permitted, learn_permission},
     store,
 };
 
@@ -104,15 +106,30 @@ pub struct AppSettingsPage {
     pin: Entity<PinForm>,
     _state: Subscription,
     _login: Subscription,
+    _permitted: [Subscription; 2],
 }
+
+/// Said where the system was told not to show this app's notifications.
+pub const NOTIFICATIONS_OFF: &str = "The system isn't letting Oniontato notify you. To allow it, open System \
+                                     Settings, then Notifications, then Oniontato.";
 
 impl AppSettingsPage {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        // Read again when the window comes back: the person may have been to the system's settings.
+        let read = |window: &mut Window, cx: &mut App| {
+            let asked = parallax_notifications::permission(window, cx);
+            learn_permission(asked, cx);
+        };
+        read(window, cx);
         Self {
             device_name: None,
             pin: cx.new(|cx| PinForm::new(window, cx)),
             _state: follow(window, cx),
             _login: cx.observe_global_in::<StartAtLogin>(window, |_, _, cx| cx.notify()),
+            _permitted: [
+                cx.observe_global_in::<Permitted>(window, |_, _, cx| cx.notify()),
+                cx.observe_window_activation(window, move |_, window, cx| read(window, cx)),
+            ],
         }
     }
 }
@@ -135,6 +152,12 @@ impl Render for AppSettingsPage {
                     .into_any_element()
             })
             .collect();
+        if let Some(Permitted(
+            PermissionAnswer::Refused | PermissionAnswer::Blocked | PermissionAnswer::Restricted,
+        )) = cx.try_global()
+        {
+            body.push(note(NOTIFICATIONS_OFF).into_any_element());
+        }
         body.push(device_name_field(
             &self.device_name,
             |this: &mut Self, v| this.device_name = Some(v),

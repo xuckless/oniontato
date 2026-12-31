@@ -5974,6 +5974,7 @@ dependencies = [
  "parallax-command-palette",
  "parallax-desktop-app-lifecycle",
  "parallax-notifications",
+ "parallax-permissions",
  "parallax-rich-text",
  "parallax-system",
  "parallax-tray-icon",

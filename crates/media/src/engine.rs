@@ -396,7 +396,7 @@ struct Mesh {
     captures: [Option<Capture>; 3],
     ask: Ask,
     open: OpenDevice,
-    record: fn(&PeerConnectionFactory, bool),
+    record: Record,
     /// Whether the microphone records now.
     recording: Arc<AtomicBool>,
     /// The speaker's and the microphone's. The camera's lives with its capture.
@@ -677,7 +677,7 @@ impl Mesh {
     /// Muting alone is not enough for sound: libwebrtc sends the first frame of a muted track of each new connection,
     /// fading it out only at its end, and then silence for as long as it is fed. So an off microphone does not record
     /// at all, and its senders get nothing. A picture's device is stopped by [`Mesh::capture`].
-    fn enable(&self, track: Track) {
+    fn enable(&mut self, track: Track) {
         let slot = track as usize;
         let microphone = matches!(track, Track::Microphone);
         let open = !microphone || self.access.get(&DeviceKind::Microphone) == Some(&Access::Open);
@@ -692,9 +692,24 @@ impl Mesh {
         }
     }
 
-    fn record(&self, on: bool) {
-        if self.recording.swap(on, Ordering::Relaxed) != on {
-            (self.record)(&self.factory, on);
+    /// Starts or stops recording. Starting takes a moment, so it is said before and after.
+    fn record(&mut self, on: bool) {
+        if self.recording.swap(on, Ordering::Relaxed) == on {
+            return;
+        }
+        let kind = DeviceKind::Microphone;
+        if on {
+            let access = Access::Opening;
+            self.shared.emit(MediaEvent::Device { kind, access });
+        }
+        let started = (self.record)(&self.factory, on);
+        match (on, started) {
+            (true, true) => self.became(kind, Access::Open),
+            (true, false) => {
+                self.recording.store(false, Ordering::Relaxed);
+                self.became(kind, Access::Missing);
+            }
+            (false, _) => {}
         }
     }
 
@@ -880,6 +895,9 @@ fn speak_with(factory: &PeerConnectionFactory, name: Option<&String>) {
     }
 }
 
+/// Starts or stops the microphone's recording. False: it did not start.
+type Record = fn(&PeerConnectionFactory, bool) -> bool;
+
 /// Puts an allowed device to use. False: there is none.
 type OpenDevice = fn(&PeerConnectionFactory, DeviceKind, Option<&String>) -> bool;
 
@@ -889,7 +907,7 @@ struct Backing {
     /// False only in tests.
     encrypts: bool,
     open: OpenDevice,
-    record: fn(&PeerConnectionFactory, bool),
+    record: Record,
     /// Made inside the engine's runtime. A stand-in makes sound only while the flag says it records.
     microphone: fn(&PeerConnectionFactory, Arc<AtomicBool>) -> RtcAudioTrack,
     devices: fn(&PeerConnectionFactory) -> Devices,
@@ -922,10 +940,7 @@ const REAL: Backing = Backing {
         // connection.
         factory.set_adm_recording_enabled(on);
         // libwebrtc asked for recording while it was off, and won't ask again.
-        if on {
-            factory.init_recording();
-            factory.start_recording();
-        }
+        !on || factory.init_recording() && factory.start_recording()
     },
     microphone: |factory, _| factory.create_device_audio_track(STREAMS[0]),
     devices: |factory| {
@@ -944,7 +959,7 @@ const SYNTHETIC: Backing = Backing {
     run: crate::synthetic::pictures,
     encrypts: true,
     open: |_, _, _| true,
-    record: |_, _| {},
+    record: |_, _| true,
     microphone: |factory, recording| {
         factory.create_audio_track(STREAMS[0], crate::synthetic::tone(recording))
     },

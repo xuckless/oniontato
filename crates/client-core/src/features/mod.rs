@@ -95,6 +95,8 @@ pub(crate) async fn on_push(ctx: Arc<Ctx>, body: &server_frame::Body) -> Result<
 }
 
 /// What the features ask for after each sign-in; `role` is the person's own.
+pub(crate) use calls::reached as calls_reached;
+
 pub(crate) async fn signed_in(ctx: &Ctx, role: Role) -> Result<(), Error> {
     org::signed_in(ctx, role).await
 }

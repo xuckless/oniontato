@@ -28,6 +28,7 @@ use crate::{
     action::OrgAction,
     conversations::{self, Chat},
     ctx::{Ctx, Error, now, random, reply},
+    event::Change,
     messages,
     state::{
         AppState, Call, CallPeer, CallPhase, CallReaction, ConversationKind, Membership, Privacy,
@@ -1244,6 +1245,15 @@ pub(super) async fn handle(ctx: Arc<Ctx>, action: OrgAction) -> Result<(), Error
         _ => return Ok(()),
     };
     step(&ctx, input).await
+}
+
+/// The server says which of its addresses can't carry calls: is the one in use among them?
+pub(crate) fn reached(ctx: &Ctx, no_call_help: &[String]) {
+    let address = ctx.conn.address();
+    let may = no_call_help
+        .iter()
+        .any(|origin| origin.eq_ignore_ascii_case(&address));
+    ctx.emit.change(ctx.account, Change::CallsMayFail(may));
 }
 
 /// After every sign-in, before anything the server pushes.

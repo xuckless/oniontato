@@ -321,6 +321,17 @@ pub(crate) fn shareable(app: &App) -> Vec<String> {
     shareable
 }
 
+/// The origins that lead here and can't carry a call: a tunnel's or a relay's, which pass on the app's traffic and
+/// nothing over UDP. Without STUN and TURN, every one.
+pub(crate) fn no_call_help(app: &App) -> Vec<String> {
+    if !app.calls.relays() {
+        return known(app);
+    }
+    let reach = reading(app);
+    let tunnel = Some(reach.tunnel.address.clone()).filter(|address| !address.is_empty());
+    reach.relay.clone().into_iter().chain(tunnel).collect()
+}
+
 /// Changes where the server is, and tells whoever is signed in when that changes what they should keep.
 fn moves(app: &App, change: impl FnOnce(&mut Reachability)) {
     let before = shareable(app);
@@ -328,7 +339,10 @@ fn moves(app: &App, change: impl FnOnce(&mut Reachability)) {
     let addresses = shareable(app);
     if addresses != before {
         app.registry
-            .push_all(server_frame::Body::Addresses(Addresses { addresses }));
+            .push_all(server_frame::Body::Addresses(Addresses {
+                addresses,
+                no_call_help: no_call_help(app),
+            }));
     }
 }
 

@@ -72,8 +72,9 @@ message Session {
   // 0 until the server's data came back from a backup. Then every event and message since has a number above this, and
   // a group made while it was another is dead: nothing is sent under it.
   uint64 restore_floor = 8;
+  repeated string no_call_help = 10;  // origins that carry the app's traffic only: a tunnel or relay, with no way for calls
 }
-message Addresses { repeated string addresses = 1; }  // push: where the server is reached has changed
+message Addresses { repeated string addresses = 1; repeated string no_call_help = 3; }  // push: where the server is reached has changed
 // How long the server keeps what no org setting governs, so that members can see it. Hours.
 message ServerKeeps {
   uint32 backup_hours = 1;             // backups may hold deleted data this long; 0: until the owner removes them

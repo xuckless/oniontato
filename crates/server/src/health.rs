@@ -36,7 +36,8 @@ struct Facts {
     certificate_ends: Option<i64>,
     /// The newest moment the database holds, or why it didn't answer.
     database: Result<i64, String>,
-    last_backup: Option<i64>,
+    /// When the newest backup was made, or why the folder of backups can't be read.
+    last_backup: Result<Option<i64>, String>,
     backup_every_hours: u32,
     disk_free: u64,
     keep_disk_free: u64,
@@ -166,7 +167,17 @@ fn database(f: &Facts) -> Option<Check> {
 fn last_backup(f: &Facts) -> Option<Check> {
     const TITLE: &str = "Last backup";
     let every = i64::from(f.backup_every_hours) * HOUR_MS;
-    let check = match f.last_backup {
+    let last = match &f.last_backup {
+        Ok(last) => *last,
+        Err(problem) => {
+            return Some(broken(
+                TITLE,
+                format!("The backup folder can't be read: {problem}"),
+                "Check the folder in Server settings, and that its disk is there.",
+            ));
+        }
+    };
+    let check = match last {
         None if every == 0 => look(
             TITLE,
             "There is no backup, and none is scheduled.",
@@ -189,10 +200,7 @@ fn last_backup(f: &Facts) -> Option<Check> {
         ),
         Some(_) => fine(TITLE, "Backups are being made."),
     };
-    Some(Check {
-        at: f.last_backup,
-        ..check
-    })
+    Some(Check { at: last, ..check })
 }
 
 fn disk(f: &Facts) -> Option<Check> {
@@ -338,7 +346,10 @@ pub async fn check(app: &Arc<App>) -> Result<Vec<Check>, Error> {
         has_certificate: app.cfg.certificate.is_some(),
         certificate_ends: (ends > 0).then_some(ends),
         database,
-        last_backup: backup::list(app).await?.first().map(|backup| backup.at),
+        last_backup: backup::list(app)
+            .await
+            .map(|backups| backups.first().map(|backup| backup.at))
+            .map_err(|error| error.to_string()),
         backup_every_hours: app.cfg.backup_every_hours,
         disk_free,
         keep_disk_free: app.cfg.keep_disk_free,
@@ -415,7 +426,7 @@ mod tests {
             has_certificate: true,
             certificate_ends: Some(NOW + 60 * DAY_MS),
             database: Ok(NOW),
-            last_backup: Some(NOW - HOUR_MS),
+            last_backup: Ok(Some(NOW - HOUR_MS)),
             backup_every_hours: 24,
             disk_free: 100 * GIB,
             keep_disk_free: 5 * GIB,
@@ -435,7 +446,7 @@ mod tests {
     fn each_check_says_how_bad_it_is_and_the_worst_comes_first() {
         use CheckState::{Broken, Fine, Look};
         type Case = (fn(&mut Facts), &'static str, CheckState);
-        let cases: [Case; 24] = [
+        let cases: [Case; 25] = [
             (
                 |f| f.reach = Reach::LocalOnly(Ack {}),
                 "Reachable from outside",
@@ -476,10 +487,15 @@ mod tests {
                 Broken,
             ),
             (|f| f.database = Err("gone".into()), "Database", Broken),
-            (|f| f.last_backup = None, "Last backup", Look),
+            (|f| f.last_backup = Ok(None), "Last backup", Look),
+            (
+                |f| f.last_backup = Err("gone".into()),
+                "Last backup",
+                Broken,
+            ),
             (|f| f.backup_every_hours = 0, "Last backup", Look),
             (
-                |f| f.last_backup = Some(NOW - 49 * HOUR_MS),
+                |f| f.last_backup = Ok(Some(NOW - 49 * HOUR_MS)),
                 "Last backup",
                 Broken,
             ),

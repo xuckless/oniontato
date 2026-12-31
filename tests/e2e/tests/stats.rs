@@ -170,3 +170,22 @@ async fn health_names_what_is_wrong_worst_first_and_status_carries_the_worst() {
     let status: Status = server.admin(Method::GET, "status", Ack {}).await;
     assert_eq!(status.worst.as_ref(), health.checks.first());
 }
+
+/// A check that fails is something to say, never a status that can't be had.
+#[tokio::test]
+async fn an_unreadable_backup_folder_is_a_finding_and_status_still_answers() {
+    let server = Server::start_with(
+        |config, dir| {
+            let file = dir.join("not-a-folder");
+            std::fs::write(&file, "").unwrap();
+            config.0.backup_folder = Some(file.to_string_lossy().into_owned());
+        },
+        Default::default(),
+    )
+    .await;
+    let status: Status = server.admin(Method::GET, "status", Ack {}).await;
+    let health: Health = server.admin(Method::GET, "health", Ack {}).await;
+    let backup = health.checks.iter().find(|c| c.title == "Last backup");
+    assert_eq!(backup.unwrap().state(), CheckState::Broken);
+    assert!(status.worst.is_some());
+}

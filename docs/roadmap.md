@@ -44,6 +44,10 @@ Small throwaway programs, before any porting.
 
 ## 5. Reachable from anywhere → public alpha
 - Privacy levels in the client.
+- Full setup in one or two clicks: name the org, press one button, get a working invite. It uses a free tunnel that needs no
+  account, and says first what the tunnel's provider can see. A lasting address through Tailscale is offered beside it.
+- Live numbers in the dashboard: upload and download speed, throughput, connections, load; a health page that says what to
+  do next; the server's log. Kept in memory, for the whole server and never per person.
 - The Oniontato relay: an HTTPS address for orgs without a domain. It passes encrypted traffic through unread.
 - Server registration, limits and blocking for the relay.
 - HTTP/3, for servers on home Wi-Fi, where a lost packet shouldn't hold up everyone. Built on `quinn` and a ready-made

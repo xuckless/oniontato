@@ -176,7 +176,7 @@ A hard line (owner's decision, 2026-12-31). Anything outside the first table is 
 
 | Not covered | Whose it is |
 |---|---|
-| What the server must know: who is in the org and in which conversation, names, topics and profiles, who writes when, sizes, call times, IP addresses | The org, which runs the server |
+| What the server must know: who is in the org and in which conversation, names, topics and profiles, who writes when, sizes, call times, IP addresses, and which devices were in a conversation lately (as long as undelivered messages are kept) | The org, which runs the server |
 | Everything in a server-readable channel, files included: the org can read it | The org |
 | The server's disk, its backups once copied elsewhere, and who has access to that computer | The org |
 | A downloaded file: it is an ordinary, readable file, so that other apps can open it | The person and their device |

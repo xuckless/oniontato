@@ -3,7 +3,7 @@
 use oniontato_client_core::{
     AccountId, Action, Client, ClientConfig,
     action::OrgAction,
-    state::{Connection, Lock, OrgPage, Route},
+    state::{Connection, KitStep, Lock, OrgPage, Route},
 };
 use oniontato_ui_kit::{empty_state, note, theme};
 use parallax::{
@@ -26,7 +26,7 @@ use crate::{
     call::{self, CallBanner},
     conversation::{self, ConversationPane},
     shell::{
-        self, Announcer, ListPane, OpenPalette, PinForm, Run, Welcome, announce,
+        self, Announcer, KitPanel, ListPane, OpenPalette, PinForm, Run, Welcome, announce,
         pages::{
             AppSettingsPage, DevicesPage, InvitesPage, OrgSettingsPage, PeoplePage, ProfilePage,
             ReportsPage, confirmed_button, withdraw_button,
@@ -284,6 +284,8 @@ pub struct Main {
     focus: FocusHandle,
     announcer: Announcer,
     welcome: Entity<Welcome>,
+    /// Covers the app while a recovery kit is being made or used.
+    kit: Entity<KitPanel>,
     list: Entity<ListPane>,
     settings: Entity<AppSettingsPage>,
     pin: Entity<PinForm>,
@@ -319,6 +321,7 @@ impl Main {
             welcome: cx.new(|_| Welcome::default()),
             list: cx.new(|_| ListPane::new(AccountId::default())),
             settings: cx.new(|cx| AppSettingsPage::new(window, cx)),
+            kit: cx.new(|cx| KitPanel::new(window, cx)),
             pin: cx.new(|cx| PinForm::new(window, cx)),
             locked: false,
             page: None,
@@ -393,6 +396,21 @@ impl Render for Main {
             return self
                 .locked(window, cx)
                 .size_full()
+                .bg(cx.theme().colors.background)
+                .text_color(cx.theme().colors.foreground)
+                .into_any_element();
+        }
+        if state.kit_step != KitStep::Idle {
+            self.page = None;
+            let panel = vec![self.kit.clone().into_any_element()];
+            // A call still rings over the panel, which stays with what it shows while the call is answered.
+            let panel = shell::centred("Recovery kit", panel, window, cx);
+            return div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(CallBanner)
+                .child(div().flex_1().min_h_0().child(panel))
                 .bg(cx.theme().colors.background)
                 .text_color(cx.theme().colors.foreground)
                 .into_any_element();
@@ -493,6 +511,7 @@ impl Render for Main {
             .track_focus(&self.focus)
             .on_action(|_: &OpenPalette, window, cx| shell::open_palette(window, cx))
             .child(CallBanner)
+            .children(shell::kit_bar(&state, window, cx))
             .child(
                 div()
                     .flex_1()

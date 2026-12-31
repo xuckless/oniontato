@@ -5,7 +5,7 @@
 pub mod meddler;
 
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicU32, Ordering},
@@ -16,18 +16,20 @@ use std::{
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use futures::StreamExt as _;
 use oniontato_admin_api::{
-    ApiError, CONTENT_TYPE, CreatedInvite, CreatedOrg, NewInvite, NewOrg, prost::Message as Proto,
+    Ack, ApiError, BackupKey, BackupRow, CONTENT_TYPE, CreatedInvite, CreatedOrg, NewInvite,
+    NewOrg, prost::Message as Proto,
 };
 use oniontato_client_core::{
     AccountId, Action, AppState, Client, ClientConfig, Id,
     action::OrgAction,
     state::{
-        Account, Body, Connection, Conversation, ConversationKind, Delivery, Link, Membership,
-        Message,
+        Account, Body, Connection, Conversation, ConversationKind, Delivery, KitStatus, KitStep,
+        Link, Membership, Message, Secret,
     },
 };
 use oniontato_policy::Value as Setting;
 use oniontato_protocol::{InviteLink, VERSIONS, Versions};
+use oniontato_server::backup::{self, Occupied};
 use oniontato_server::{
     App, Db, admin,
     config::Config,
@@ -37,6 +39,7 @@ use oniontato_server::{
     reach, router,
 };
 use oniontato_tunnel::Options;
+use reqwest::Method;
 use tempfile::TempDir;
 use tokio::runtime::Runtime;
 
@@ -790,4 +793,76 @@ pub fn in_account(state: &AppState, account: AccountId) -> Option<&Account> {
         .iter()
         .find(|a| a.id == account)
         .map(|a| &**a)
+}
+
+/// Makes a kit, types the asked groups back and saves it. Returns the code.
+pub async fn make_kit(who: &Person, path: &Path) -> Secret {
+    who.client.send(Action::MakeKit);
+    let (code, ask) = who
+        .until("the code", |s| match &s.kit_step {
+            KitStep::Showing { code, ask } => Some((code.clone(), *ask)),
+            _ => None,
+        })
+        .await;
+    let groups: Vec<&str> = code.expose().split('-').collect();
+    who.client.send(Action::SaveKit {
+        typed: ask.map(|at| Secret::from(groups[at])),
+        path: path.to_owned(),
+    });
+    who.until("the kit saved", |s| {
+        matches!(s.kit, KitStatus::Saved(_)).then_some(())
+    })
+    .await;
+    code
+}
+
+/// Opens the kit and brings back what isn't there. Returns the accounts it brought.
+pub async fn use_kit(
+    who: &Person,
+    path: &Path,
+    code: &Secret,
+    sign_out_others: bool,
+) -> Vec<AccountId> {
+    who.client.send(Action::OpenKit {
+        path: path.to_owned(),
+        code: code.clone(),
+    });
+    who.until("what is in the kit", |s| {
+        matches!(s.kit_step, KitStep::Opened { .. }).then_some(())
+    })
+    .await;
+    who.client.send(Action::Restore { sign_out_others });
+    who.until("the accounts back", |s| match &s.kit_step {
+        KitStep::Restored { accounts } => Some(accounts.clone()),
+        _ => None,
+    })
+    .await
+}
+
+pub fn kit_file() -> (TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("kit");
+    (dir, path)
+}
+
+pub async fn back_up(server: &Server) -> (tempfile::TempDir, PathBuf, [u8; 32]) {
+    let row: BackupRow = server.admin(Method::POST, "backups", Ack {}).await;
+    let key: BackupKey = server.admin(Method::GET, "backup-key", Ack {}).await;
+    let held = tempfile::tempdir().unwrap();
+    let file = held.path().join(&row.file);
+    std::fs::copy(server.dir.path().join("backups").join(&row.file), &file).unwrap();
+    (held, file, backup::read_key(&key.key).unwrap())
+}
+
+/// The stopped server's computer dies, and the backup is restored into a new, empty folder.
+pub fn go_back(server: &Server, backup_file: &Path, key: [u8; 32]) {
+    let dir = server.dir.path();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        match path.is_dir() {
+            true => std::fs::remove_dir_all(path).unwrap(),
+            false => std::fs::remove_file(path).unwrap(),
+        }
+    }
+    backup::restore(backup_file, Some(key), dir, Occupied::Refuse).unwrap();
 }

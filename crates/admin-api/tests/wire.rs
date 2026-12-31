@@ -34,7 +34,7 @@ NewOrg slug=1 name=2 description=3
 CreatedOrg org=1 owner_invite=2
 OrgPatch name=1 description=2
 PolicyValues settings=1
-MemberRow username=1 display_name=2 role=3 joined_at=4 last_seen_at=5 online=6 suspended=7 devices=8 storage_used=9
+MemberRow username=1 display_name=2 role=3 joined_at=4 last_seen_at=5 online=6 suspended=7 devices=8 storage_used=9 kit_used=10
 Members members=1
 MemberChange set_role=1 moderate=2
 NewInvite ttl_hours=1 uses=2 role=3

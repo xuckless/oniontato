@@ -33,6 +33,8 @@ pub enum Step {
     Over(&'static str),
     /// Answers the system's question of where to save.
     Save(&'static str),
+    /// Answers the system's question of which file to open.
+    Pick(&'static str),
 }
 
 pub struct Screen {
@@ -238,6 +240,12 @@ impl Screen {
                 self.cx
                     .platform()
                     .simulate_new_path_selection(|_| Some(path.into()));
+                self.draw();
+            }
+            Step::Pick(path) => {
+                self.cx
+                    .platform()
+                    .simulate_path_prompt_response(|_| Some(vec![path.into()]));
                 self.draw();
             }
         }

@@ -22,7 +22,8 @@ use crate::session::{self, Entry, Greeting, Session, SignedIn};
 use crate::tls::CertHash;
 use crate::{
     Error, Reply, account, approvals, calls, conversations, delivery, devices, files, history,
-    invites, keys as key_packages, linking, mailbox, members, orgs, policy, reports, roles,
+    invites, keys as key_packages, linking, mailbox, members, orgs, policy, recovery, reports,
+    roles,
 };
 
 pub fn routes() -> Router<Arc<App>> {
@@ -258,12 +259,16 @@ async fn handle(
             *conn = Conn::Greeted(greeting);
             Ok(reply)
         }
-        (Conn::Greeted(greeting), body @ (B::Authenticate(_) | B::Resume(_) | B::Register(_))) => {
+        (
+            Conn::Greeted(greeting),
+            body @ (B::Authenticate(_) | B::Resume(_) | B::Register(_) | B::Recover(_)),
+        ) => {
             let joined = matches!(body, B::Register(_));
             let entry = match body {
                 B::Authenticate(req) => session::authenticate(app, greeting, req, address).await,
                 B::Resume(req) => session::resume(app, greeting, req, address).await,
                 B::Register(req) => session::register(app, greeting, req, address).await,
+                B::Recover(req) => recovery::recover(app, greeting, req, address).await,
                 _ => return Err(Error::internal("not a sign-in")),
             };
             let entry = entry.inspect_err(|_| {
@@ -300,6 +305,9 @@ async fn handle(
             if let Err(error) = calls::greet(app, &session).await {
                 log::error!("{error}");
             }
+            if let Err(error) = recovery::warn_device(app, device).await {
+                log::error!("{error}");
+            }
             Ok(server_frame::Body::Session(*reply))
         }
         (Conn::Greeted(greeting), B::LinkOpen(req)) => {
@@ -310,7 +318,12 @@ async fn handle(
         }
         (
             Conn::SignedIn(..),
-            B::Hello(_) | B::Authenticate(_) | B::Resume(_) | B::Register(_) | B::LinkOpen(_),
+            B::Hello(_)
+            | B::Authenticate(_)
+            | B::Resume(_)
+            | B::Register(_)
+            | B::Recover(_)
+            | B::LinkOpen(_),
         ) => Err(Error::bad_request("This connection is already signed in.")),
         (Conn::SignedIn(signed, id, _), body) => {
             // Sent by the app on its own: none of these keeps an idle session alive.
@@ -388,6 +401,7 @@ async fn handle(
                 | B::Authenticate(_)
                 | B::Resume(_)
                 | B::Register(_)
+                | B::Recover(_)
                 | B::LinkOpen(_) => Err(Error::internal("handled before signing in")),
                 B::WithdrawJoinRequest(_) => Err(Error::bad_request(
                     "Only a device that waits has a request to take back.",

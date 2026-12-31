@@ -742,9 +742,8 @@ pub async fn choose(app: &App, choice: WayChoice) -> Result<TunnelStatus, Error>
     config.save()?;
     reach::keep_private(app, config.keep_address_private);
     // Before the tunnel, so that nothing the router says from now on undoes it.
-    app.portmap.want(router);
-    if router {
-        app.portmap.again();
+    if !router {
+        app.portmap.want(false);
     }
     // A tunnel that already stands in for the router stays, and its address with it.
     let stands_in = router && *app.tunnels.choice.borrow() == Tunnel::Cloudflare;
@@ -752,6 +751,10 @@ pub async fn choose(app: &App, choice: WayChoice) -> Result<TunnelStatus, Error>
         // Said here too, so that what was true of the one before is never read as true of this one.
         reach::tunnel_chosen(app, chosen);
         app.tunnels.choice.send_replace(chosen);
+    }
+    // After it: a router that refuses names the tunnel, which must not be undone here.
+    if router {
+        app.portmap.want(true);
     }
     Ok(reach::tunnel_status(app))
 }

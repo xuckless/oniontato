@@ -55,9 +55,10 @@ impl Render for PeoplePage {
         // Admins are sent who waits; everyone else has an empty list.
         body.extend(account.join_requests.iter().map(|request| {
             let id = account.id;
-            let asks = match request.member {
-                Some(_) => "asks for a new device",
-                None => "asks to join",
+            let asks = match (request.member, request.recovery) {
+                (Some(_), true) => "asks for a new device, with a recovery kit",
+                (Some(_), false) => "asks for a new device",
+                (None, _) => "asks to join",
             };
             let words = format!(
                 "{} (@{}) {asks} · {}",

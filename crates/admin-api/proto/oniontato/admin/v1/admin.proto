@@ -304,6 +304,7 @@ message MemberRow {
   bool suspended = 7;
   uint32 devices = 8;
   uint64 storage_used = 9;
+  bool kit_used = 10;  // only while suspended: a recovery kit was used, so restoring lets its holder back in
 }
 message Members { repeated MemberRow members = 1; }
 message MemberChange {

@@ -8,6 +8,7 @@ use oniontato_client_core::{
 use oniontato_policy::keys;
 use oniontato_ui_kit::{
     avatar, choice, empty_state, note, section_label,
+    text::KIT_RESTORE,
     text::{BLOCK, safety_lines},
 };
 use parallax::{
@@ -278,6 +279,9 @@ impl Render for ProfilePage {
                     "Suspend"
                 };
                 let name = &member.display_name;
+                if member.kit_used {
+                    body.push(note(KIT_RESTORE).into_any_element());
+                }
                 body.push(
                     div()
                         .flex()

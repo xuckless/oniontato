@@ -802,12 +802,12 @@ const DEVICES_PAGE: usize = 100;
 /// The devices of the current members (0), and those no longer listed that an accepted commit was made for (1), in
 /// device id order from after `?2`.
 const DEVICES: &str = "SELECT * FROM (
-    SELECT u.id, u.account_key, d.id AS device, d.cert, d.key, 0 FROM conversation_members m
+    SELECT u.id, u.account_key, d.id AS device, d.cert, d.key, 0, d.recovered_at IS NOT NULL FROM conversation_members m
     JOIN users u ON u.id = m.user_id JOIN devices d ON d.user_id = u.id
     WHERE m.conversation_id = ?1 AND d.revoked_at IS NULL AND NOT EXISTS
         (SELECT 1 FROM lost_devices l WHERE l.conversation_id = ?1 AND l.device_id = d.id)
     UNION ALL
-    SELECT u.id, u.account_key, d.id, d.cert, d.key, 1 FROM group_devices g
+    SELECT u.id, u.account_key, d.id, d.cert, d.key, 1, d.recovered_at IS NOT NULL FROM group_devices g
     JOIN devices d ON d.id = g.device_id JOIN users u ON u.id = d.user_id
     WHERE g.conversation_id = ?1 AND (d.revoked_at IS NOT NULL OR NOT EXISTS
         (SELECT 1 FROM conversation_members m WHERE m.conversation_id = ?1 AND m.user_id = u.id)
@@ -843,6 +843,7 @@ fn devices_listed(
                 cert: row.get::<_, Vec<u8>>(3)?.into(),
                 key: row.get::<_, Vec<u8>>(4)?.into(),
             }),
+            recovery: row.get(6)?,
         };
         match row.get(5)? {
             false => listed.push(one),

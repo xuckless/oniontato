@@ -224,6 +224,7 @@ pub fn demo() -> AppState {
             last_seen_at: T,
             current: true,
             pending: false,
+            recovery: false,
         }],
         invites: vec![Invite {
             id: id(50),

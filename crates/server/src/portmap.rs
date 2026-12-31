@@ -439,10 +439,13 @@ impl Portmap {
         self.asked.send_modify(|asked| asked.router = Some(router));
     }
 
-    /// Whether the ports are to be open.
+    /// Whether the ports are to be open. Wanting them asks the router now, once, also when they were wanted before.
     pub fn want(&self, open: bool) {
-        self.asked
-            .send_if_modified(|asked| std::mem::replace(&mut asked.wanted, open) != open);
+        self.asked.send_if_modified(|asked| {
+            let was = std::mem::replace(&mut asked.wanted, open);
+            asked.again = asked.again.wrapping_add(u32::from(open));
+            open || was
+        });
     }
 
     /// Try again now, as the host asks.

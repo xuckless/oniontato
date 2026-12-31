@@ -64,6 +64,27 @@ pub fn device_cert_valid(
         && verify(account_key, context::DEVICE_CERT, &[org, device_id], cert)
 }
 
+/// What the account key signs to bring a device in by its recovery kit, under [`context::RECOVERY`]: the server, org
+/// and connection it is for, the device, and whether the other devices go.
+pub fn recovery_parts<'a>(
+    server_id: &'a [u8],
+    org: &'a [u8],
+    client_nonce: &'a [u8],
+    server_nonce: &'a [u8],
+    device_id: &'a [u8],
+    replace_devices: bool,
+) -> [&'a [u8]; 6] {
+    let replace: &[u8] = if replace_devices { &[1] } else { &[0] };
+    [
+        server_id,
+        org,
+        client_nonce,
+        server_nonce,
+        device_id,
+        replace,
+    ]
+}
+
 struct Secret {
     classical: SigningKey,
     pq: PqdsaKeyPair,

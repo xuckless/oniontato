@@ -20,8 +20,7 @@ use parallax_permissions::PermissionAnswer;
 use super::{action_button, confirmed_button, explained_button, follow, page};
 use crate::{
     background::{StartAtLogin, start_at_login},
-    shell::PinForm,
-    shell::{Permitted, learn_permission, plugin_reachable},
+    shell::{KitPanel, Permitted, PinForm, learn_permission, plugin_reachable},
     store,
 };
 
@@ -104,6 +103,7 @@ pub struct AppSettingsPage {
     /// What is typed; `None` until it is edited, so the field never waits for the store.
     device_name: Option<SharedString>,
     pin: Entity<PinForm>,
+    kit: Entity<KitPanel>,
     _state: Subscription,
     _login: Subscription,
     _permitted: [Subscription; 2],
@@ -127,6 +127,7 @@ impl AppSettingsPage {
         Self {
             device_name: None,
             pin: cx.new(|cx| PinForm::new(window, cx)),
+            kit: cx.new(|cx| KitPanel::new(window, cx)),
             _state: follow(window, cx),
             _login: cx.observe_global_in::<StartAtLogin>(window, |_, _, cx| cx.notify()),
             _permitted: [
@@ -168,6 +169,7 @@ impl Render for AppSettingsPage {
         ));
         body.push(section_label("App lock", window, cx).into_any_element());
         body.push(self.pin.clone().into_any_element());
+        body.push(self.kit.clone().into_any_element());
         let blocked: Vec<_> = state
             .accounts
             .iter()

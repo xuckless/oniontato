@@ -41,6 +41,8 @@ pub mod context {
     pub const DEVICE_CERT: &[u8] = b"oniontato-device-cert-v3";
     /// Server key signs: the TLS exporter value(32) of its connection to the relay, then the name it asks for.
     pub const TUNNEL: &[u8] = b"oniontato-tunnel-v2";
+    /// Account key signs: [`crate::sign::recovery_parts`].
+    pub const RECOVERY: &[u8] = b"oniontato-recovery-v1";
     /// Associated data of a sealed directory entry, before the directory's public key.
     pub const DIRECTORY: &[u8] = b"oniontato-directory-v1";
     /// HPKE info for the linking bundle.

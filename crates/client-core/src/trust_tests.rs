@@ -45,6 +45,7 @@ fn listed(core: &Core) -> MemberDevice {
             device_id: me.device_id.into(),
             key: me.device_key.into(),
         }),
+        recovery: false,
     }
 }
 

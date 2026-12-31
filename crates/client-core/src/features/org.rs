@@ -51,6 +51,7 @@ fn join_requests(ctx: &Ctx, list: protocol::JoinRequests) {
                 display_name: r.display_name,
                 device_name: r.device_name,
                 created_at: r.created_at,
+                recovery: r.recovery,
             })
         })
         .collect();
@@ -113,7 +114,7 @@ fn link(facts: &Facts, addresses: Vec<String>, code: String) -> String {
     })
 }
 
-async fn devices(ctx: &Ctx) -> Result<(), Error> {
+pub(crate) async fn devices(ctx: &Ctx) -> Result<(), Error> {
     let body = client_frame::Body::ListDevices(protocol::ListDevices {});
     let list = reply!(ctx.conn.request(body).await?, Devices)?.devices;
     let devices = list
@@ -125,6 +126,7 @@ async fn devices(ctx: &Ctx) -> Result<(), Error> {
             last_seen_at: d.last_seen_at,
             current: d.current,
             pending: d.pending,
+            recovery: d.recovery,
         })
         .collect();
     tell(ctx, FeatureEvent::Org(Event::Devices(devices)));

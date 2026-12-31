@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::sync::{
     Arc, Mutex, MutexGuard, PoisonError,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::time::{Duration, Instant};
 
@@ -396,6 +396,9 @@ struct Mesh {
     captures: [Option<Capture>; 3],
     ask: Ask,
     open: OpenDevice,
+    record: fn(&PeerConnectionFactory, bool),
+    /// Whether the microphone records now.
+    recording: Arc<AtomicBool>,
     /// The speaker's and the microphone's. The camera's lives with its capture.
     access: HashMap<DeviceKind, Access>,
     peers: HashMap<Vec<u8>, Peer>,
@@ -669,12 +672,30 @@ impl Mesh {
         }
     }
 
-    /// A microphone sends only once it is open.
+    /// A track sends what it is switched on for, and a microphone only once it is open.
+    ///
+    /// Muting alone is not enough for sound: libwebrtc sends the first frame of a muted track of each new connection,
+    /// fading it out only at its end, and then silence for as long as it is fed. So an off microphone does not record
+    /// at all, and its senders get nothing. A picture's device is stopped by [`Mesh::capture`].
     fn enable(&self, track: Track) {
         let slot = track as usize;
-        let open = !matches!(track, Track::Microphone)
-            || self.access.get(&DeviceKind::Microphone) == Some(&Access::Open);
-        self.tracks[slot].set_enabled(self.on[slot] && open);
+        let microphone = matches!(track, Track::Microphone);
+        let open = !microphone || self.access.get(&DeviceKind::Microphone) == Some(&Access::Open);
+        let sends = self.on[slot] && open;
+        // Recording stops before the track is muted, and starts after it is unmuted.
+        if microphone && !sends {
+            self.record(false);
+        }
+        self.tracks[slot].set_enabled(sends);
+        if microphone && sends {
+            self.record(true);
+        }
+    }
+
+    fn record(&self, on: bool) {
+        if self.recording.swap(on, Ordering::Relaxed) != on {
+            (self.record)(&self.factory, on);
+        }
     }
 
     /// Asks on a thread of its own, unless that is under way or done.
@@ -765,6 +786,21 @@ impl Mesh {
         }
     }
 
+    #[cfg(test)]
+    fn received(&self, peer: &[u8], stats: &libwebrtc::stats::InboundRtpStats) {
+        // The connections carry the places in [`STREAMS`] order.
+        let Ok(place) = stats.inbound.mid.parse() else {
+            return;
+        };
+        self.shared.emit(MediaEvent::Received {
+            peer: peer.to_vec(),
+            place,
+            packets: stats.received.packets_received,
+            energy: stats.inbound.total_audio_energy,
+            frames: stats.inbound.frames_received,
+        });
+    }
+
     /// Each peer's loudness, and ours, which every connection measures alike.
     async fn levels(&self) {
         let mut own = None;
@@ -775,7 +811,13 @@ impl Mesh {
             };
             for stat in stats {
                 match stat {
+                    #[cfg(test)]
+                    RtcStats::InboundRtp(ref s) if s.stream.kind == "video" => {
+                        self.received(id, s);
+                    }
                     RtcStats::InboundRtp(s) if s.stream.kind == "audio" => {
+                        #[cfg(test)]
+                        self.received(id, &s);
                         let level = s.inbound.audio_level as f32;
                         self.shared.emit(MediaEvent::Level {
                             peer: Some(id.clone()),
@@ -847,8 +889,9 @@ struct Backing {
     /// False only in tests.
     encrypts: bool,
     open: OpenDevice,
-    /// Made inside the engine's runtime.
-    microphone: fn(&PeerConnectionFactory) -> RtcAudioTrack,
+    record: fn(&PeerConnectionFactory, bool),
+    /// Made inside the engine's runtime. A stand-in makes sound only while the flag says it records.
+    microphone: fn(&PeerConnectionFactory, Arc<AtomicBool>) -> RtcAudioTrack,
     devices: fn(&PeerConnectionFactory) -> Devices,
 }
 
@@ -869,19 +912,22 @@ const REAL: Backing = Backing {
             }
             DeviceKind::Microphone => {
                 listen_with(factory, chosen);
-                let found = factory.recording_devices() > 0;
-                if found {
-                    factory.set_adm_recording_enabled(true);
-                    // libwebrtc asked for recording while it was off, and won't ask again.
-                    factory.init_recording();
-                    factory.start_recording();
-                }
-                found
+                factory.recording_devices() > 0
             }
             DeviceKind::Camera | DeviceKind::Screen => true,
         }
     },
-    microphone: |factory| factory.create_device_audio_track(STREAMS[0]),
+    record: |factory, on| {
+        // Off: the device stops, the system no longer shows it in use, and libwebrtc can't start it again for a new
+        // connection.
+        factory.set_adm_recording_enabled(on);
+        // libwebrtc asked for recording while it was off, and won't ask again.
+        if on {
+            factory.init_recording();
+            factory.start_recording();
+        }
+    },
+    microphone: |factory, _| factory.create_device_audio_track(STREAMS[0]),
     devices: |factory| {
         let (cameras, screens) = capture::names();
         Devices {
@@ -898,7 +944,10 @@ const SYNTHETIC: Backing = Backing {
     run: crate::synthetic::pictures,
     encrypts: true,
     open: |_, _, _| true,
-    microphone: |factory| factory.create_audio_track(STREAMS[0], crate::synthetic::tone()),
+    record: |_, _| {},
+    microphone: |factory, recording| {
+        factory.create_audio_track(STREAMS[0], crate::synthetic::tone(recording))
+    },
     devices: |_| Devices {
         cameras: crate::synthetic::names(),
         microphones: crate::synthetic::names(),
@@ -951,7 +1000,8 @@ fn start(config: MediaConfig, backing: Backing, ask: Ask) -> Result<Box<dyn Call
     // libwebrtc's video sources spawn a task when they are made.
     let entered = runtime.enter();
     let factory = PeerConnectionFactory::default();
-    let microphone = (backing.microphone)(&factory);
+    let recording = Arc::new(AtomicBool::new(false));
+    let microphone = (backing.microphone)(&factory, recording.clone());
     let mut rtc = RtcConfiguration::default();
     rtc.ice_servers = config
         .ice_servers
@@ -1010,6 +1060,8 @@ fn start(config: MediaConfig, backing: Backing, ask: Ask) -> Result<Box<dyn Call
         captures: Default::default(),
         ask,
         open: backing.open,
+        record: backing.record,
+        recording,
         access: HashMap::new(),
         peers: HashMap::new(),
         commands: commands.clone(),

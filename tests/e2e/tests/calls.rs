@@ -1460,9 +1460,14 @@ async fn eventually(who: &Caller, what: &str, is: impl Fn(&Call) -> bool) {
 async fn a_call_does_not_wait_for_the_microphone_question() {
     let host = Host::start().await;
     let (ann, ben, direct) = pair(&host).await;
-    // Who is asked (the caller or who answers), and what they say first.
-    for (asked, first) in [(0, true), (1, true), (1, false)] {
-        let name = format!("asked {asked}, saying {first}");
+    // Who is asked (the caller or who answers), what they say first, and whether they mute while still asked.
+    for (asked, first, mutes) in [
+        (0, true, false),
+        (1, true, false),
+        (1, false, false),
+        (0, true, true),
+    ] {
+        let name = format!("asked {asked}, saying {first}, muting: {mutes}");
         let (answer, answers) = std::sync::mpsc::channel::<bool>();
         let answers = Mutex::new(answers);
         let ask: Ask = Arc::new(move |kind| {
@@ -1493,6 +1498,10 @@ async fn a_call_does_not_wait_for_the_microphone_question() {
             matches!(c.phase, CallPhase::Active { .. })
         })
         .await;
+        if mutes {
+            slow.act(OrgAction::SetMicrophone(false));
+            slow.sees("muted", |c| (!c.microphone).then_some(())).await;
+        }
         answer.send(first).unwrap();
         if !first {
             eventually(slow, &format!("{name}: going on without"), |c| {
@@ -1507,12 +1516,15 @@ async fn a_call_does_not_wait_for_the_microphone_question() {
             slow.act(OrgAction::SetMicrophone(true));
             answer.send(true).unwrap();
         }
+        // It joins when it is ready, unless it was muted meanwhile: then it stays off.
         eventually(slow, &format!("{name}: the microphone is in"), |c| {
-            c.microphone && c.access.is_empty()
+            c.microphone != mutes && c.access.is_empty()
         })
         .await;
         eventually(other, &format!("{name}: heard"), |c| {
-            c.peers.iter().all(|p| p.speaking && p.microphone)
+            c.peers
+                .iter()
+                .all(|p| p.speaking != mutes && p.microphone != mutes)
         })
         .await;
         ann.hang_up();

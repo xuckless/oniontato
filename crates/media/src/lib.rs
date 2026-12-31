@@ -140,6 +140,16 @@ pub enum MediaEvent {
     Problem {
         message: String,
     },
+    /// For this crate's tests: all that has ever arrived from `peer` in one place (microphone, camera, screen), from
+    /// the first packet on.
+    #[cfg(test)]
+    Received {
+        peer: Vec<u8>,
+        place: usize,
+        packets: u64,
+        energy: f64,
+        frames: u64,
+    },
 }
 
 #[derive(Clone, Debug, Default)]

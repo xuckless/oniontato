@@ -51,8 +51,8 @@ pub(crate) fn pictures(
     Ok(())
 }
 
-/// A steady tone until the runtime ends.
-pub(crate) fn tone() -> NativeAudioSource {
+/// A steady tone, while `recording` says so, until the runtime ends.
+pub(crate) fn tone(recording: Arc<AtomicBool>) -> NativeAudioSource {
     let source = NativeAudioSource::new(AudioSourceOptions::default(), RATE, 1, 0);
     let speaker = source.clone();
     tokio::spawn(async move {
@@ -63,6 +63,9 @@ pub(crate) fn tone() -> NativeAudioSource {
         let mut tick = tokio::time::interval(Duration::from_millis(10));
         loop {
             tick.tick().await;
+            if !recording.load(Ordering::Relaxed) {
+                continue;
+            }
             for sample in frame.data.to_mut() {
                 *sample = ((at as f32 * turn).sin() * 16_000.0) as i16;
                 at = (at + 1) % RATE;

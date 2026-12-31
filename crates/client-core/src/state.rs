@@ -427,11 +427,28 @@ pub enum Body {
     Call {
         video: bool,
         outcome: CallOutcome,
+        end: CallEnd,
     },
     /// "Ana joined"
     Note(String),
     /// Could not be decrypted.
     Unreadable,
+}
+
+pub use oniontato_protocol::CallEnd;
+
+/// Why a call ended, for the person who didn't choose it. None: somebody chose.
+pub fn call_end_words(end: CallEnd) -> Option<&'static str> {
+    Some(match end {
+        CallEnd::HungUp => return None,
+        CallEnd::Declined => "The call was declined.",
+        CallEnd::NoAnswer => "Nobody answered.",
+        CallEnd::TooLong => "The call reached the longest this org allows.",
+        CallEnd::ServerLost => "A device lost its connection to the server.",
+        CallEnd::Removed => "Someone in it may no longer be in this conversation.",
+        CallEnd::PathLost => "The connection was lost and could not be found again.",
+        CallEnd::Failed => "Something went wrong with the call on a device.",
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

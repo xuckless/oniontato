@@ -39,7 +39,19 @@ message Edit { uint64 seq = 1; string text = 2; }
 message Delete { uint64 seq = 1; }
 message Reaction { uint64 seq = 1; string emoji = 2; bool remove = 3; }
 message Receipt { uint64 read_up_to_seq = 1; }
-message CallNote { bool video = 1; int64 duration_ms = 2; bool missed = 3; }
+message CallNote { bool video = 1; int64 duration_ms = 2; bool missed = 3; CallEnd end = 4; }
+
+// Why a call is over. The server says what it sees itself; what only a device knows, it tells the others sealed.
+enum CallEnd {
+  CALL_END_HUNG_UP = 0;      // somebody chose it
+  CALL_END_DECLINED = 1;
+  CALL_END_NO_ANSWER = 2;    // it rang as long as a call rings
+  CALL_END_TOO_LONG = 3;     // the org's longest call
+  CALL_END_SERVER_LOST = 4;  // a device was away from the server for too long
+  CALL_END_REMOVED = 5;      // a device may no longer be in the conversation
+  CALL_END_PATH_LOST = 6;    // the two devices lost the way to each other
+  CALL_END_FAILED = 7;       // something else went wrong on a device
+}
 
 // Inside CallSignal.sealed.
 message SignedCallSignal {
@@ -56,6 +68,7 @@ message CallSignalContent {
     bool restart = 5;             // the path was lost: asks the side that offers for a new offer
     string reaction = 6;          // an emoji shown for a moment
     Captured captured = 7;        // the sender took a picture of the receiver
+    CallEnd gave_up = 9;          // why the sender is about to leave, when nobody chose it
   }
   uint64 sequence = 8;            // rises with each signal a device sends: one played again is dropped
 }

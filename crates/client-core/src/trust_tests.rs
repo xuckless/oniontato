@@ -191,6 +191,7 @@ impl Scene {
             call: tokio::sync::Mutex::default(),
             call_keys: std::sync::Mutex::default(),
             call_numbers: std::sync::Mutex::default(),
+            call_why: std::sync::Mutex::default(),
             new_call_key: Arc::default(),
             transfers: crate::features::files::Transfers::default(),
             due: Default::default(),

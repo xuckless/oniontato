@@ -344,6 +344,10 @@ impl Dashboard {
                 }
                 Err(problem) => {
                     this.notice = Some(problem);
+                    // A refused policy must not stay on the form as if it held: ask again for what does.
+                    if matches!(this.load, Load::Ready(Data::Policy(_))) {
+                        this.reset(cx);
+                    }
                     cx.notify();
                 }
             });

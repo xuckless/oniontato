@@ -12,8 +12,8 @@ use crate::store;
 
 pub struct OrgSettingsPage {
     account: AccountId,
-    /// The form, and the last values the org sent it.
-    form: Option<(Arc<Policy>, Entity<PolicyForm>)>,
+    /// The form, the last values the org sent it, and the newest problem there was then.
+    form: Option<(Arc<Policy>, u64, Entity<PolicyForm>)>,
     _state: Subscription,
 }
 
@@ -21,7 +21,7 @@ impl OrgSettingsPage {
     pub fn new(account: AccountId, window: &mut Window, cx: &mut Context<Self>) -> Self {
         // Going to another page drops this one with its fields, so no field hears that it was left.
         cx.on_release_in(window, |page, window, cx| {
-            if let Some((_, form)) = &page.form {
+            if let Some((.., form)) = &page.form {
                 form.update(cx, |form, cx| form.commit_all(window, cx));
             }
         })
@@ -45,9 +45,17 @@ impl Render for OrgSettingsPage {
             )
             .into_any_element();
         };
+        // A change the org refused comes back as a problem and nothing else: the form then shows what the org has.
+        let problem = store::state(cx)
+            .notices
+            .iter()
+            .filter(|notice| notice.problem)
+            .map(|notice| notice.id)
+            .max()
+            .unwrap_or(0);
         match &mut self.form {
-            Some((values, form)) if *values != account.policy => {
-                *values = account.policy.clone();
+            Some((values, heard, form)) if *values != account.policy || problem > *heard => {
+                (*values, *heard) = (account.policy.clone(), problem);
                 let new = (*account.policy).clone();
                 form.update(cx, |form, cx| form.update(new, window, cx));
             }
@@ -61,13 +69,13 @@ impl Render for OrgSettingsPage {
                         store::send(Action::Org(id, OrgAction::ChangePolicy(changes)), cx)
                     })
                 });
-                self.form = Some((account.policy.clone(), form));
+                self.form = Some((account.policy.clone(), problem, form));
             }
         }
         let body = self
             .form
             .iter()
-            .map(|(_, form)| form.clone().into_any_element())
+            .map(|(.., form)| form.clone().into_any_element())
             .collect();
         page("Org settings", body, window, cx)
     }

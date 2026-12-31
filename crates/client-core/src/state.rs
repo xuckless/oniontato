@@ -16,6 +16,8 @@ pub struct AppState {
     /// The one call this device is in, or that rings.
     pub call: Option<Call>,
     pub notices: Vec<Notice>,
+    /// How many there ever were: a notice's id, so that no two are ever the same.
+    pub notices_made: u64,
     pub settings: LocalSettings,
 }
 

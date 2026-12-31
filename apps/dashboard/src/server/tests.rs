@@ -16,7 +16,10 @@ use parallax::{
 use tempfile::TempDir;
 
 use super::{Here, Host, Link, LinkEvent, Seen, program, start};
-use crate::{api::Api, dashboard::Dashboard};
+use crate::{
+    api::Api,
+    dashboard::{Dashboard, Data, Load, Page},
+};
 
 /// Long enough for a build machine that is busy; reaching it is a failure.
 const PATIENCE: Duration = Duration::from_secs(60);
@@ -309,4 +312,34 @@ fn a_server_kept_as_a_child_does_not_outlive_its_keeper() {
             child.wait().expect("collected");
         }
     }
+}
+
+/// A save the server refuses must leave no value on the form that the org does not have.
+#[gpui::test]
+fn a_refused_policy_is_asked_for_again(cx: &mut TestAppContext) {
+    let dashboard = cx.new(|cx| Dashboard::new(Err("nowhere".into()), cx));
+    dashboard.update(cx, |dashboard, cx| {
+        dashboard.link = Link::Up {
+            host: attached("a"),
+            seen: seen(),
+        };
+        dashboard.page = Page::Settings;
+        dashboard.load = Load::Ready(Data::Policy(Default::default()));
+        dashboard.changes.insert("a".into(), serde_json::json!(1));
+        dashboard.act(
+            Arc::new(|_| Err("Your role does not allow this.".into())),
+            cx,
+        );
+    });
+    // The page is loaded anew: this server has no org to load it for, which shows that it was asked.
+    wait(cx, &dashboard, "the page is asked for again", |dashboard| {
+        matches!(dashboard.load, Load::Failed(_))
+    });
+    dashboard.read_with(cx, |dashboard, _| {
+        assert_eq!(
+            dashboard.notice.as_deref(),
+            Some("Your role does not allow this.")
+        );
+        assert!(dashboard.changes.is_empty() && dashboard.form.is_none());
+    });
 }

@@ -151,7 +151,8 @@ pub(crate) fn apply(state: &mut AppState, event: Event) {
     match event {
         Event::Settings(settings) => state.settings = settings,
         Event::Notice { text, problem } => {
-            let id = state.notices.last().map_or(1, |n| n.id + 1);
+            state.notices_made += 1;
+            let id = state.notices_made;
             state.notices.push(Notice { id, text, problem });
             let extra = state.notices.len().saturating_sub(NOTICES);
             state.notices.drain(..extra);
@@ -286,5 +287,28 @@ fn apply_change(account: &mut Account, change: Change) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The interface remembers which it has told: an id must not come back once its notice is gone.
+    #[test]
+    fn notice_ids_never_come_back() {
+        let mut state = AppState::default();
+        let mut ids = Vec::new();
+        for _ in 0..3 {
+            let notice = Event::Notice {
+                text: "Again.".into(),
+                problem: true,
+            };
+            apply(&mut state, notice);
+            let id = state.notices[0].id;
+            ids.push(id);
+            act(&mut state, &Action::DismissNotice(id));
+        }
+        assert_eq!(ids, [1, 2, 3]);
     }
 }

@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use crate::app::{App, hex, random, unhex};
 use crate::members::{parse_role, role_from, role_name};
 use crate::session::{Session, hash_secret, new_secret};
-use crate::{Error, Reply, audit, policy};
+use crate::{Error, Reply, audit, policy, reach};
 
 pub fn hash_code(code: &str) -> [u8; 32] {
     hash_secret(code.trim())
@@ -76,6 +76,7 @@ impl Stored {
             uses_left: self.uses_left,
             role: self.role as i32,
             created_by: self.created_by.clone(),
+            ..protocol::Invite::default()
         }
     }
 
@@ -193,7 +194,7 @@ pub async fn create_invite(app: &Arc<App>, s: &Session, req: protocol::CreateInv
         ));
     }
     let (org, user, username, now) = (s.org, s.user, s.username.clone(), app.now());
-    let invite = app
+    let mut invite = app
         .db
         .write(move |c| {
             let (invite, _) = insert(c, org, Some(user), &username, new, now)?;
@@ -201,6 +202,10 @@ pub async fn create_invite(app: &Arc<App>, s: &Session, req: protocol::CreateInv
             Ok(invite)
         })
         .await?;
+    invite.addresses = reach::addresses(app);
+    invite.warning = reach::invite_warning(&invite.addresses)
+        .unwrap_or_default()
+        .to_owned();
     Ok(server_frame::Body::Invite(invite))
 }
 

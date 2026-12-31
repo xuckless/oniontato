@@ -4,8 +4,9 @@ use std::path::PathBuf;
 use anyhow::Context;
 use clap::{Parser, Subcommand};
 use oniontato_relay::{Limits, Names, Relay};
-use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use std::sync::Arc;
+
+use oniontato_tunnel::certs::CertFiles;
 use tokio::net::TcpListener;
 
 /// Gives home servers a public HTTPS address without reading their traffic.
@@ -59,11 +60,8 @@ async fn main() -> anyhow::Result<()> {
             listen,
             limits,
         } => {
-            let chain = CertificateDer::pem_file_iter(&cert)
-                .and_then(Iterator::collect)
-                .context("can't read the certificate")?;
-            let key = PrivateKeyDer::from_pem_file(&key).context("can't read the private key")?;
-            let relay = Relay::new(&domain, chain, key, names, limits)?;
+            let certificate = Arc::new(CertFiles::open(cert, key)?);
+            let relay = Relay::new(&domain, certificate, names, limits)?;
             let listener = TcpListener::bind(listen)
                 .await
                 .with_context(|| format!("can't listen on {listen}"))?;

@@ -142,7 +142,9 @@ impl Render for AppSettingsPage {
         }
         body.extend(state.accounts.iter().map(|account| {
             // Offered where the org lets members do it themselves.
-            let export = account.policy.flag(keys::RETENTION_MEMBER_EXPORT).then(|| {
+            // Nothing of a session-only org may be written to disk.
+            let saves = account.policy.flag(keys::RETENTION_MEMBER_EXPORT) && !account.session_only;
+            let export = saves.then(|| {
                 let id = account.id;
                 Button::new(
                     SharedString::from(format!("export-{:?}", id.0)),

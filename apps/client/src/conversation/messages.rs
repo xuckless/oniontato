@@ -88,6 +88,7 @@ fn line(body: &Body) -> String {
 
 fn file(
     account: AccountId,
+    session_only: bool,
     conversation: Id,
     message: Id,
     file: &File,
@@ -95,7 +96,12 @@ fn file(
     cx: &App,
 ) -> Div {
     let id = file.id;
+    // Nothing of a session-only org may be saved, so there is nothing to ask for.
     let fetch = |label: &'static str| {
+        if session_only {
+            return note("This org keeps nothing on this computer, so files can't be saved.")
+                .into_any_element();
+        }
         Button::new(SharedString::from(format!("get-{:?}", id.0)), label)
             .variant(Variant::Secondary)
             .on_click(move |_, _, cx| {
@@ -306,7 +312,11 @@ impl ConversationPane {
                         // A message must not make this device fetch anything: that would tell a stranger who read it.
                         .image_source(|_| ImageSource::Custom(Arc::new(|_, _| None)))
                 }))
-                .children(files.iter().map(|f| file(id, c, key, f, window, cx))),
+                .children(
+                    files
+                        .iter()
+                        .map(|f| file(id, account.session_only, c, key, f, window, cx)),
+                ),
             other => div().child(Text::muted(line(other))),
         };
         let reactions = (!message.reactions.is_empty()).then(|| {

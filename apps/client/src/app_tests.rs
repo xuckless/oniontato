@@ -10,7 +10,7 @@ use oniontato_client_core::{
     },
 };
 use oniontato_policy::{Value, keys};
-use oniontato_ui_kit::text::READABLE_WARNING;
+use oniontato_ui_kit::text::{READABLE_WARNING, SESSION_ONLY};
 use parallax::gpui::{self, TestAppContext};
 
 use crate::testing::{Core as _, NARROW, WIDE, open};
@@ -367,4 +367,78 @@ fn the_server_s_own_answers_show(cx: &mut TestAppContext) {
     ] {
         assert!(screen.says(line), "{line}: {:#?}", screen.words());
     }
+}
+
+/// Joining or linking with nothing kept says what that costs, and asks for it.
+#[gpui::test]
+fn keeping_nothing_is_chosen_with_its_cost_said(cx: &mut TestAppContext) {
+    let welcome = |join| AppState {
+        route: Route::Welcome,
+        join,
+        ..AppState::default()
+    };
+    let preview = Join::Preview {
+        link: "l".into(),
+        org_name: "Farm".into(),
+        address: "farm".into(),
+        rules: "No slugs.".into(),
+        welcome: "Hello.".into(),
+        waits: true,
+        problem: Some("That name is taken.".into()),
+    };
+    let mut screen = open(cx, welcome(preview), WIDE);
+    screen.tall();
+    for said in [
+        "No slugs.",
+        "Hello.",
+        "An admin has to let you in",
+        "That name is taken.",
+        SESSION_ONLY,
+    ] {
+        assert!(screen.says(said), "{said}: {:#?}", screen.words());
+    }
+    for (field, typed) in [("Username", "sam"), ("Display name", "Sam")] {
+        screen.click(field);
+        screen.type_text(typed);
+    }
+    screen.click("Keep nothing on this computer");
+    screen.click("Accept the rules and join");
+    assert_eq!(
+        screen.taken(),
+        [Action::Join {
+            link: "l".into(),
+            username: "sam".into(),
+            display_name: "Sam".into(),
+            rules: "No slugs.".into(),
+            session_only: true,
+        }]
+    );
+
+    screen.show(welcome(Join::Idle));
+    screen.draw();
+    screen.click("Invite link");
+    screen.type_text("l");
+    screen.click("Link to my account");
+    assert_eq!(
+        screen.taken(),
+        [Action::StartLink {
+            invite: "l".into(),
+            session_only: true,
+        }]
+    );
+
+    // Nothing of such an org can be saved, so nothing offers to.
+    let mut kept_nothing = at(OrgPage::Conversation(Id([10; 16])), |a| {
+        a.session_only = true
+    });
+    screen.show(kept_nothing.clone());
+    screen.draw();
+    assert!(!screen.says("Download"), "{:#?}", screen.words());
+    kept_nothing.route = Route::AppSettings;
+    for account in &mut kept_nothing.accounts {
+        Arc::make_mut(account).session_only = true;
+    }
+    screen.show(kept_nothing);
+    screen.draw();
+    assert!(!screen.says("Save a copy of my data"));
 }

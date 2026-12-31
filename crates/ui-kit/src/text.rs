@@ -149,6 +149,9 @@ fn retention(policy: &Policy) -> Vec<String> {
         .collect()
 }
 
+/// Said beside the choice to keep nothing on this computer.
+pub const SESSION_ONLY: &str = "Closing the app then signs this device out. If it is the only device on the account, the account is gone for good and its username stays taken.";
+
 /// Said where a PIN is set.
 pub const PIN_KEEPS: &str = "A PIN keeps someone at this computer out of the app. It encrypts nothing more than is already encrypted on disk, and a forgotten PIN can't be recovered.";
 

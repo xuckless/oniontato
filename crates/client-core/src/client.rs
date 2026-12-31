@@ -29,7 +29,9 @@ use crate::{
     features, join, lock, messages,
     net::{Conn, Farewell, Link},
     reducer,
-    state::{self, AppState, Connection, Join, LocalSettings, Lock, OrgPage, Privacy, Route},
+    state::{
+        self, AppState, CallPhase, Connection, Join, LocalSettings, Lock, OrgPage, Privacy, Route,
+    },
 };
 
 const TYPING_SHOWS: Duration = Duration::from_secs(6);
@@ -234,6 +236,15 @@ async fn run(
             Input::Stop => break,
         }
     }
+    // Quitting hangs up. A call that only rings here is left to ring: quitting declines nothing.
+    let state = engine.publish.borrow().clone();
+    let calling = state
+        .call
+        .as_ref()
+        .filter(|c| c.phase != CallPhase::RingingIn);
+    if let Some(running) = calling.and_then(|c| engine.accounts.get(&c.account)) {
+        hang_up(running).await;
+    }
     // What leaves no trace here shouldn't leave a device at its server either.
     for account in engine.kept.keys().copied().collect::<Vec<_>>() {
         if let Err(error) = engine.sign_out(account).await {
@@ -319,9 +330,7 @@ impl Engine {
 
     /// Ends an account's call and its tasks.
     async fn stop(running: Running) {
-        let end = features::handle(running.ctx.clone(), OrgAction::EndCall);
-        // The call goes with the tasks whatever the server says.
-        let _ = timeout(SIGN_OUT_WAIT, end).await;
+        hang_up(&running).await;
         running.tasks.iter().for_each(AbortHandle::abort);
         // Nothing may write a download again once its account is stopped.
         running.ctx.transfers.stop_all().await;
@@ -665,6 +674,13 @@ impl Engine {
         self.apply(Event::Change(account, Change::Removed));
         self.save_order()
     }
+}
+
+/// Ends this account's call, if it has one, and waits a moment for the server to hear it.
+async fn hang_up(running: &Running) {
+    let end = features::handle(running.ctx.clone(), OrgAction::EndCall);
+    // The call goes with the tasks whatever the server says.
+    let _ = timeout(SIGN_OUT_WAIT, end).await;
 }
 
 /// Whether pushed events may be applied: Open -> (one failed for now) Held -> (signed in again) Open. Held ones come

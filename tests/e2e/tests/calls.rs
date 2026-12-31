@@ -1277,8 +1277,8 @@ async fn a_person_is_in_a_call_with_one_device() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn what_goes_wrong_ends_the_call_and_says_so() {
-    let mut host = Host::start().await;
-    let (ann, mut ben, direct) = pair(&host).await;
+    let host = Host::start().await;
+    let (ann, ben, direct) = pair(&host).await;
 
     // The engine can't make a connection: ben leaves, sees why, once.
     ben.engines.broken.store(true, Ordering::Relaxed);
@@ -1333,43 +1333,103 @@ async fn what_goes_wrong_ends_the_call_and_says_so() {
     for one in [&ann, &ben] {
         one.engines.unreachable.store(false, Ordering::Relaxed);
     }
+}
 
-    // The app ends in the middle of a call and starts again.
+/// Every place a call can stand against what can cut it off from outside. Hanging up, declining, ringing out,
+/// another device and what the engine reports have their own tests.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_that_is_cut_off_leaves_nobody_hanging() {
+    let mut host = Host::start().await;
+    let (mut ann, mut ben, direct) = pair(&host).await;
+
+    // Both call before either hears a ring: one call, and both are in it.
     ann.call(direct);
-    ben.ringing().await;
-    ben.answer();
+    ben.call(direct);
     ann.talking(1).await;
     ben.talking(1).await;
-    ben.person.restart().await;
-    ben.person.client.media(ben.engines.factory());
+    ann.hang_up();
     ann.over().await;
-    ben.person
-        .until("signed in again", |s| {
-            let account = in_account(s, ben.account)?;
-            (account.connection == oniontato_client_core::state::Connection::Online).then_some(())
-        })
-        .await;
-    assert!(ben.person.client.state().call.is_none());
+    ben.over().await;
 
-    // The server restarts: its calls are gone.
-    ben.knows(direct).await;
-    ann.call(direct);
-    ben.ringing().await;
-    ben.answer();
-    ann.talking(1).await;
-    ben.talking(1).await;
-    host.restart().await;
-    for one in [&ann, &ben] {
-        let call = one
-            .phase("over", |p| matches!(p, CallPhase::Failed(_)))
-            .await;
-        assert_eq!(
-            call.phase,
-            CallPhase::Failed("The call ended while this device had no connection.".into())
-        );
-        assert!(one.engines.last().has(&Did::HangUp));
-        one.hang_up();
-        one.over().await;
+    #[derive(Clone, Copy, Debug)]
+    enum Cut {
+        CallerQuits,
+        CalleeQuits,
+        ServerRestarts,
+    }
+    /// What someone then has on the screen.
+    #[derive(Clone, Copy, Debug)]
+    enum Then {
+        Nothing,
+        Calling,
+        Rung,
+        SaysLost,
+    }
+    use Cut::*;
+    use Then::*;
+    // Whether it was answered, what happens, then the caller's screen and the callee's. Who quit is looked at once
+    // back.
+    let rows = [
+        (false, CallerQuits, Nothing, Nothing),
+        // Quitting while it rings declines nothing: it rings again, and on other devices it never stopped.
+        (false, CalleeQuits, Calling, Rung),
+        (false, ServerRestarts, SaysLost, Nothing),
+        (true, CallerQuits, Nothing, Nothing),
+        (true, CalleeQuits, Nothing, Nothing),
+        (true, ServerRestarts, SaysLost, SaysLost),
+    ];
+    for row in rows {
+        let (answered, cut, callers, callees) = row;
+        ann.call(direct);
+        ben.ringing().await;
+        if answered {
+            ben.answer();
+            ann.talking(1).await;
+            ben.talking(1).await;
+        }
+        let quitter = match cut {
+            CallerQuits => Some((&mut ann, &ben, callees)),
+            CalleeQuits => Some((&mut ben, &ann, callers)),
+            ServerRestarts => {
+                host.restart().await;
+                None
+            }
+        };
+        if let Some((quitter, other, sees)) = quitter {
+            quitter.person.stop();
+            // The one who stays learns of it at once, long before the server would give up waiting.
+            if matches!(sees, Nothing) {
+                other.over().await;
+            }
+            quitter.person.restart().await;
+            quitter.person.client.media(quitter.engines.factory());
+            quitter.knows(direct).await;
+        }
+        for (one, then) in [(&ann, callers), (&ben, callees)] {
+            match then {
+                Nothing => one.over().await,
+                Calling => {
+                    one.phase("still calling", |p| *p == CallPhase::RingingOut)
+                        .await;
+                }
+                Rung => {
+                    one.ringing().await;
+                }
+                SaysLost => {
+                    let words = "The call ended while this device had no connection.";
+                    one.phase(words, |p| *p == CallPhase::Failed(words.into()))
+                        .await;
+                    assert!(one.engines.last().has(&Did::HangUp), "{row:?}");
+                    one.hang_up();
+                    one.over().await;
+                }
+            }
+        }
+        if matches!(callers, Calling) {
+            ann.hang_up();
+            ann.over().await;
+            ben.over().await;
+        }
     }
     // And calls work again.
     ann.call(direct);

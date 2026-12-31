@@ -399,10 +399,12 @@ pub(crate) async fn set_policy(ctx: &Ctx, settings: Vec<protocol::Setting>) -> R
             picture: picture as i32,
         };
         let body = client_frame::Body::GetOrgPicture(get);
-        *image = reply!(ctx.conn.request(body).await?, OrgPicture)?
-            .image
-            .to_vec();
-        *kept = id;
+        let answer = async { reply!(ctx.conn.request(body).await?, OrgPicture) };
+        match answer.await {
+            Ok(got) => (*image, *kept) = (got.image.to_vec(), id),
+            // The settings count without it; the next time they come, it is asked for again.
+            Err(error) => log::warn!("the org's picture: {error}"),
+        }
     }
     facts.save(&ctx.db)?;
     ctx.emit.change(ctx.account, Change::Policy(policy));

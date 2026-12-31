@@ -60,6 +60,13 @@ Small throwaway programs, before any porting.
 
 **Done when** an 8-person call holds up on a home connection, or the limit is lowered to what does.
 
+## Polishing round
+After the core is built and solid, together with the redesign of the screens.
+- GIF search (Giphy or similar), and links to pictures and GIFs shown as pictures. The sender's app fetches them and sends
+  them as encrypted files, so that readers never contact the other site. Off where the org or the person says so.
+- Emoji picker, `@` suggestions, pasting and dropping files, a full-size picture viewer, voice messages.
+- Notification levels, do not disturb, push to talk, who is in a channel's call.
+
 ## 7. Version 1.0
 - One command in a terminal installs the client or the server: `install.sh` for macOS and Linux, `install.ps1` for Windows.
   No signed binaries needed, so this comes first, with the alpha. The script checks each download against a signed list

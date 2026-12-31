@@ -286,9 +286,9 @@ pub struct Message {
 }
 
 impl Message {
-    /// Where it stands in a timeline: by time, then as the server numbered them; those not sent yet come last.
-    pub(crate) fn order(&self) -> (i64, u64) {
-        (self.sent_at, self.seq.wrapping_sub(1))
+    /// Where it stands in a timeline: by the server's time and number. Those it hasn't accepted come after all it has.
+    pub(crate) fn order(&self) -> (bool, i64, u64) {
+        (self.seq == 0, self.sent_at, self.seq)
     }
 }
 

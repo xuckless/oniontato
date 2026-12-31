@@ -19,6 +19,8 @@ use crate::{
 };
 
 const PAGE: usize = 50;
+/// Later than any time, and leaves room to add one to it.
+const UNSENT: i64 = 1 << 62;
 /// As many rows as there are.
 const ALL: usize = i64::MAX as usize - 1;
 const TYPING_EVERY_MS: i64 = 3000;
@@ -143,7 +145,9 @@ impl Stored {
     fn put(&self, ctx: &Ctx, conversation: Id, key: Id) -> Result<(), Error> {
         let row = place(conversation, key);
         let bytes = serde_json::to_vec(self).map_err(|e| Error::Storage(e.to_string()))?;
-        ctx.db.write(Table::Messages, &row, self.sent_at, &bytes)?;
+        // Pages are read by this; what the server hasn't accepted is after all it has.
+        let order = self.sent_at + if self.seq == 0 { UNSENT } else { 0 };
+        ctx.db.write(Table::Messages, &row, order, &bytes)?;
         if self.seq > 0 {
             ctx.db
                 .write(Table::Seqs, &numbered(conversation, self.seq), 0, &key.0)?;
@@ -275,7 +279,7 @@ fn standing(ctx: &Ctx, user: Id) -> Result<(protocol::Role, i64), Error> {
     let wire = conversations::stored_member(&ctx.db, &user.0)?
         .and_then(|stored| protocol::Member::decode(stored.wire.as_slice()).ok())
         .unwrap_or_default();
-    Ok((wire.role(), now() - wire.joined_at))
+    Ok((wire.role(), ctx.server_now() - wire.joined_at))
 }
 
 /// Marks our messages as read once everyone else has read that far.
@@ -460,6 +464,18 @@ enum Source {
     History,
 }
 
+/// What the list of conversations shows of a message.
+fn preview(content: &protocol::Content) -> String {
+    match &content.body {
+        Some(content::Body::Text(text)) => match text.attachments.first() {
+            Some(attachment) if text.text.is_empty() => attachment.name.clone(),
+            _ => text.text.clone(),
+        },
+        Some(content::Body::Call(_)) => "Call".to_owned(),
+        _ => "Unreadable message".to_owned(),
+    }
+}
+
 /// What one `Content` does to the conversation, ours or theirs. `message` is new: it takes `key` if it says something.
 fn absorb(
     ctx: &Ctx,
@@ -487,22 +503,15 @@ fn absorb(
     }
     let policy = policy(ctx);
     content.disappear_after_ms = policy.timer(content.disappear_after_ms);
-    let (shown, mentioned) = match &mut content.body {
-        Some(content::Body::Text(text)) => {
-            text.mentions_everyone &= policy
-                .who(keys::CHANNELS_WHO_MAY_MENTION_EVERYONE)
-                .allows(standing(ctx, sender)?.0);
-            message.edited = text.edited;
-            let shown = match text.attachments.first() {
-                Some(attachment) if text.text.is_empty() => attachment.name.clone(),
-                _ => text.text.clone(),
-            };
-            let mentioned = text.mentions_everyone || text.mentions.iter().any(|m| m[..] == me.0);
-            (shown, mentioned)
-        }
-        Some(content::Body::Call(_)) => ("Call".to_owned(), false),
-        _ => ("Unreadable message".to_owned(), false),
-    };
+    let mut mentioned = false;
+    if let Some(content::Body::Text(text)) = &mut content.body {
+        text.mentions_everyone &= policy
+            .who(keys::CHANNELS_WHO_MAY_MENTION_EVERYONE)
+            .allows(standing(ctx, sender)?.0);
+        message.edited = text.edited;
+        mentioned = text.mentions_everyone || text.mentions.iter().any(|m| m[..] == me.0);
+    }
+    let shown = preview(&content);
     if content.body.is_some() {
         message.content = content.encode_to_vec();
     }
@@ -549,7 +558,7 @@ fn check(
         content,
         role,
         member_for_ms,
-        age_ms: named.map_or(0, |message| now() - message.sent_at),
+        age_ms: named.map_or(0, |message| ctx.server_now() - message.sent_at),
         readable: chat.server_readable(),
     };
     if let Some(refusal) = policy(ctx).refuses(said) {
@@ -600,7 +609,7 @@ fn write_down(
         None => None,
     };
     let bytes = content.encode_to_vec();
-    let mut message = Stored::new(me(ctx), 0, now(), bytes.clone());
+    let mut message = Stored::new(me(ctx), 0, ctx.server_now(), bytes.clone());
     message.status = Status::Sending;
     absorb(ctx, conversation, key, message, Source::Live)?;
     queue(
@@ -703,10 +712,20 @@ pub(crate) async fn flush(ctx: &Ctx) -> Result<(), Error> {
         // Only what says something has a message of its own.
         match (outcome, read(ctx, conversation, key)) {
             (Ok(accepted), Ok(mut message)) => {
-                let read_by_all = Chat::load(&ctx.db, conversation)?.read_by_all;
+                let mut chat = Chat::load(&ctx.db, conversation)?;
+                let mine = (message.sender, message.sent_at);
                 (message.seq, message.sent_at) = (accepted.seq, accepted.sent_at);
+                // The preview goes by the server's time too.
+                if chat
+                    .last
+                    .as_ref()
+                    .is_some_and(|last| (last.0, last.2) == mine || last.2 <= accepted.sent_at)
+                {
+                    chat.last = Some((mine.0, preview(&message.content()), accepted.sent_at));
+                    chat.save(ctx, conversation)?;
+                }
                 // Their receipt may have overtaken our answer.
-                message.status = match accepted.seq <= read_by_all {
+                message.status = match accepted.seq <= chat.read_by_all {
                     true => Status::Read,
                     false => Status::Sent,
                 };

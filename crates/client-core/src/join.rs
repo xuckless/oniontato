@@ -262,6 +262,7 @@ pub(crate) async fn connected(
         },
     );
     set_policy(ctx, session.policy)?;
+    ctx.heard_clock(challenge.server_time)?;
 
     conversations::fetch_members(ctx).await?;
     conversations::sync(ctx).await?;

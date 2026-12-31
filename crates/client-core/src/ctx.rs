@@ -13,7 +13,7 @@ use tokio::{sync::watch, time::Instant};
 
 use crate::{
     AccountId, Id, MediaFactory,
-    db::Db,
+    db::{Db, Table},
     event::Emit,
     net::Conn,
     state::{Account, AppState},
@@ -63,11 +63,14 @@ macro_rules! reply {
 }
 pub(crate) use reply;
 
-/// Unix milliseconds.
+/// Unix milliseconds, by this device's clock.
 pub(crate) fn now() -> i64 {
-    SystemTime::now()
+    let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as i64)
+        .map_or(0, |d| d.as_millis() as i64);
+    #[cfg(feature = "test-roots")]
+    let now = now + crate::trust::clock_error();
+    now
 }
 
 pub(crate) fn random<const N: usize>() -> Result<[u8; N], Error> {
@@ -114,6 +117,22 @@ pub(crate) struct Ctx {
 }
 
 impl Ctx {
+    /// Keeps how far this device's clock is from the server's, as the server says on signing in.
+    pub(crate) fn heard_clock(&self, server_time: i64) -> Result<(), Error> {
+        let ahead = server_time - now();
+        self.db
+            .write(Table::Meta, b"server_clock", 0, &ahead.to_be_bytes())
+    }
+
+    /// The server's time, as near as this device knows it: for what is compared with times the server gave.
+    pub(crate) fn server_now(&self) -> i64 {
+        let ahead = self.db.read(Table::Meta, b"server_clock").ok().flatten();
+        now()
+            + ahead
+                .and_then(|b| b.try_into().ok())
+                .map_or(0, i64::from_be_bytes)
+    }
+
     /// Has the worker do this after `wait`, or when it was due already if that is sooner.
     pub(crate) fn later(&self, what: Due, wait: Duration) {
         let at = Instant::now() + wait;

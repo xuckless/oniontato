@@ -7,6 +7,35 @@ use tokio_tungstenite::Connector;
 #[cfg(feature = "test-roots")]
 static ROOTS: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new(Vec::new());
 
+#[cfg(feature = "test-roots")]
+static CLOCKS: std::sync::Mutex<Vec<(std::path::PathBuf, i64)>> = std::sync::Mutex::new(Vec::new());
+#[cfg(feature = "test-roots")]
+thread_local!(static CLOCK_ERROR: std::cell::Cell<i64> = const { std::cell::Cell::new(0) });
+
+/// Clients opened on this data folder from now on believe it to be `ahead_ms` later than it is.
+#[cfg(feature = "test-roots")]
+pub fn set_test_clock(data_dir: &std::path::Path, ahead_ms: i64) {
+    CLOCKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((data_dir.to_owned(), ahead_ms));
+}
+
+/// Takes up the clock set for this folder; each engine has a thread of its own.
+#[cfg(feature = "test-roots")]
+pub(crate) fn use_test_clock(data_dir: &std::path::Path) {
+    let clocks = CLOCKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let ahead = clocks.iter().rev().find(|(dir, _)| dir == data_dir);
+    CLOCK_ERROR.set(ahead.map_or(0, |(_, ahead)| *ahead));
+}
+
+#[cfg(feature = "test-roots")]
+pub(crate) fn clock_error() -> i64 {
+    CLOCK_ERROR.get()
+}
+
 /// Believe the authority with this DER certificate from now on, in this process.
 #[cfg(feature = "test-roots")]
 pub fn trust_test_root(der: &[u8]) {

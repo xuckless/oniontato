@@ -1692,6 +1692,57 @@ async fn someone_behind_follows_past_those_who_came_and_went() {
     ben.reads(group, "after").await;
 }
 
+/// The server, not a device's clock, says where a message stands, on the sender's screen as on everyone's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wrong_clock_misorders_nothing() {
+    let mut server = Server::start().await;
+    let [ann, mut ben] = Seat::org(&server, ["ann", "ben"]).await;
+    let window = [number(keys::MESSAGES_EDIT_WINDOW_MS, 10 * MINUTE_MS)];
+    ann.set(&window).await;
+    let chat = ann.direct("ben").await;
+    for (name, ahead) in [("fast", HOUR_MS), ("slow", -HOUR_MS)] {
+        ben.person.set_clock(ahead);
+        ben.person.restart().await;
+        ben.sees("a connection", |a| {
+            (a.connection == Connection::Online).then_some(())
+        })
+        .await;
+        ben.has(&window).await;
+        ben.enters(chat).await;
+        let say = |text: &str| format!("{name} {text}");
+        let first = ben.says(chat, &say("b1")).await;
+        ann.reads(chat, &say("b1")).await;
+        ann.says(chat, &say("a1")).await;
+        ben.reads(chat, &say("a1")).await;
+        ben.says(chat, &say("b2")).await;
+        // Within the window by the server's time, whatever this clock says.
+        ben.act(OrgAction::Edit {
+            conversation: chat,
+            message: first.key,
+            text: say("b1, edited"),
+        });
+        ann.reads(chat, &say("b1, edited")).await;
+        ben.reads(chat, &say("b1, edited")).await;
+        ann.says(chat, &say("a2")).await;
+        ben.reads(chat, &say("a2")).await;
+        let expected = ["b1, edited", "a1", "b2", "a2"].map(|t| Some(say(t)));
+        for who in [&ann, &ben] {
+            let timeline = who.timeline(chat);
+            assert_eq!(timeline[timeline.len() - 4..], expected, "{name}");
+            who.sees("the newest in the list", |a| {
+                let c = a.conversations.iter().find(|c| c.id == chat)?;
+                (c.last_message.as_ref()?.text == say("a2")).then_some(())
+            })
+            .await;
+        }
+    }
+    // What waits to be sent stays at the end, though by this clock it was written an hour ago.
+    server.crash();
+    ben.person.say(ben.account, chat, "waits");
+    ben.reads(chat, "waits").await;
+    assert_eq!(ben.timeline(chat).last().unwrap().as_deref(), Some("waits"));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_long_absence_ends_well() {
     let server = Server::start().await;

@@ -191,6 +191,8 @@ impl Server {
 pub struct Person {
     pub client: Client,
     dir: TempDir,
+    /// Where the stand-in of a stopped app lives. Its engine writes there, so the folder lasts as long as it does.
+    away: Option<TempDir>,
     pub name: &'static str,
 }
 
@@ -200,6 +202,7 @@ impl Person {
         Self {
             client: Self::open(dir.path()),
             dir,
+            away: None,
             name,
         }
     }
@@ -208,6 +211,7 @@ impl Person {
     pub fn stop(&mut self) {
         let empty = tempfile::tempdir().unwrap();
         self.client = Self::open(empty.path());
+        self.away = Some(empty);
     }
 
     /// Opens the app again on the same folder.
@@ -222,6 +226,11 @@ impl Person {
             storage_key: [7; 32],
             device_name: "Test".into(),
         })
+    }
+
+    /// From the next start, this device believes it to be `ahead_ms` later than it is.
+    pub fn set_clock(&self, ahead_ms: i64) {
+        oniontato_client_core::set_test_clock(self.dir.path(), ahead_ms);
     }
 
     /// Ends this app and starts it again on the same data.

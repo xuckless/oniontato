@@ -72,6 +72,8 @@ impl Client {
         let media = Arc::new(Mutex::new(None));
         let (emit, factory) = (Emit(input.clone()), media.clone());
         let engine = std::thread::spawn(move || {
+            #[cfg(feature = "test-roots")]
+            crate::trust::use_test_clock(&config.data_dir);
             match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()

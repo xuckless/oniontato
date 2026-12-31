@@ -9,6 +9,8 @@ mod group;
 mod identity;
 mod seal;
 mod store;
+#[cfg(test)]
+mod tests;
 
 pub use account::{Identity, LinkStart, NewAccount};
 pub use group::{CallRoute, PendingCommit, Received};

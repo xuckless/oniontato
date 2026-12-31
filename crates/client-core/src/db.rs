@@ -94,9 +94,12 @@ impl Db {
         Self::with(Connection::open(path).map_err(storage)?, key)
     }
 
-    #[cfg(test)]
+    /// For an account that leaves no trace: nothing of it reaches the disk, temporary tables included.
     pub(crate) fn in_memory(key: &[u8; 32]) -> Result<Self, Error> {
-        Self::with(Connection::open_in_memory().map_err(storage)?, key)
+        let conn = Connection::open_in_memory().map_err(storage)?;
+        conn.execute_batch("PRAGMA temp_store = MEMORY;")
+            .map_err(storage)?;
+        Self::with(conn, key)
     }
 
     fn with(conn: Connection, key: &[u8; 32]) -> Result<Self, Error> {

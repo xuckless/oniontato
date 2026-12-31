@@ -3,16 +3,16 @@
 use oniontato_client_core::{
     AccountId, Action, Client, ClientConfig,
     action::OrgAction,
-    state::{OrgPage, Route},
+    state::{Lock, OrgPage, Route},
 };
-use oniontato_ui_kit::{empty_state, theme};
+use oniontato_ui_kit::{empty_state, note, theme};
 use parallax::{
     AppOpened, OpenedBy,
     gpui::{
         AnyView, AsyncApp, Bounds, FocusHandle, Global, TaskExt as _, TitlebarOptions, WindowBounds,
     },
     prelude::*,
-    widgets::{button::elastic::Variant, generic::Button},
+    widgets::{button::elastic::Variant, dialog::Modals, generic::Button},
 };
 use parallax_app_storage::{app_folders, get_secret, set_secret};
 use parallax_desktop_app_lifecycle::{
@@ -24,9 +24,10 @@ use crate::{
     call::{self, CallBanner},
     conversation::{self, ConversationPane},
     shell::{
-        self, Announcer, ListPane, OpenPalette, Run, Welcome,
+        self, Announcer, ListPane, OpenPalette, PinForm, Run, Welcome,
         pages::{
             AppSettingsPage, DevicesPage, InvitesPage, OrgSettingsPage, PeoplePage, ProfilePage,
+            confirmed_button,
         },
     },
     store,
@@ -204,6 +205,8 @@ pub struct Main {
     welcome: Entity<Welcome>,
     list: Entity<ListPane>,
     settings: Entity<AppSettingsPage>,
+    pin: Entity<PinForm>,
+    locked: bool,
     /// The open page's view, kept while it stays open.
     page: Option<((AccountId, OrgPage), AnyView)>,
     _subscriptions: Vec<Subscription>,
@@ -212,6 +215,11 @@ pub struct Main {
 impl Main {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut subscriptions = vec![store::observe(window, cx, |this: &mut Self, window, cx| {
+            let locked = store::state(cx).lock == Lock::Locked;
+            if locked && !this.locked {
+                this.forget(window, cx);
+            }
+            this.locked = locked;
             this.announcer.on_change(window, cx);
             cx.notify();
         })];
@@ -228,9 +236,28 @@ impl Main {
             welcome: cx.new(|_| Welcome::default()),
             list: cx.new(|_| ListPane::new(AccountId::default())),
             settings: cx.new(|cx| AppSettingsPage::new(window, cx)),
+            pin: cx.new(|cx| PinForm::new(window, cx)),
+            locked: false,
             page: None,
             _subscriptions: subscriptions,
         }
+    }
+
+    /// On locking: no view keeps what it read or what was typed, and nothing stays open over the lock.
+    fn forget(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.welcome = cx.new(|_| Welcome::default());
+        self.list = cx.new(|_| ListPane::new(AccountId::default()));
+        self.settings = cx.new(|cx| AppSettingsPage::new(window, cx));
+        self.page = None;
+        if let Err(error) = Modals::close_all(window, cx) {
+            log::warn!("cannot close what was open: {error}");
+        }
+    }
+
+    /// All there is of a locked app.
+    fn locked(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let form = self.pin.clone().into_any_element();
+        shell::centred("Oniontato is locked", vec![form], window, cx)
     }
 
     fn page(
@@ -278,12 +305,47 @@ impl Main {
 impl Render for Main {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let state = store::state(cx);
+        if state.lock == Lock::Locked {
+            return self
+                .locked(window, cx)
+                .size_full()
+                .bg(cx.theme().colors.background)
+                .text_color(cx.theme().colors.foreground)
+                .into_any_element();
+        }
         let narrow = window.viewport_size().width < px(ONE_PANE);
         let org = match &state.route {
             Route::Org { account, page } => Some((*account, page)),
             _ => None,
         };
+        let gated = org.and_then(|(id, _)| {
+            let account = state.accounts.iter().find(|a| a.id == id)?;
+            state.needs_pin(account).then_some(account)
+        });
         let (list, content) = match org {
+            // The org asks for a PIN before anything of it is shown.
+            Some(_) if let Some(account) = gated => {
+                self.page = None;
+                let id = account.id;
+                let body = vec![
+                    note(format!(
+                        "{} asks for a PIN on this app. Set one to see it.",
+                        account.org_name
+                    ))
+                    .into_any_element(),
+                    self.pin.clone().into_any_element(),
+                    confirmed_button(
+                        "leave-gated",
+                        "Sign out",
+                        format!("Sign out of {} and delete its data here?", account.org_name),
+                        id,
+                        OrgAction::SignOut,
+                    )
+                    .into_any_element(),
+                ];
+                let gate = shell::centred("Set a PIN", body, window, cx);
+                (None, Some(div().flex_1().min_w_0().h_full().child(gate)))
+            }
             Some((account, page)) => {
                 self.list.update(cx, |list, cx| list.show(account, cx));
                 let home = *page == OrgPage::Home;
@@ -353,5 +415,6 @@ impl Render for Main {
                     .children(list)
                     .children(content),
             )
+            .into_any_element()
     }
 }

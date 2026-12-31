@@ -5,7 +5,7 @@ use std::{collections::BTreeSet, sync::Arc};
 use oniontato_client_core::{
     Action, Id,
     action::OrgAction,
-    state::{AppState, Body, CallPhase, Delivery, Join, Link, OrgPage, Route, Transfer},
+    state::{AppState, Body, CallPhase, Delivery, Join, Link, Lock, OrgPage, Route, Transfer},
 };
 use oniontato_policy::{Kind, SETTINGS};
 use parallax::gpui::{self, TestAppContext};
@@ -35,6 +35,9 @@ fn name(action: &Action) -> &'static str {
         A::ReadLinkCode { .. } => "ReadLinkCode",
         A::ApproveLink => "ApproveLink",
         A::CancelLink => "CancelLink",
+        A::SetPin { .. } => "SetPin",
+        A::Lock => "Lock",
+        A::Unlock { .. } => "Unlock",
         A::Org(_, org) => match org {
             O::Open(_) => "Open",
             O::Reconnect => "Reconnect",
@@ -80,6 +83,13 @@ fn name(action: &Action) -> &'static str {
             // The core sends it itself after `ChangeSettings`: it has no control.
             O::UseCallDevices => "UseCallDevices",
             O::CaptureCall { .. } => "CaptureCall",
+            // No screen draws these yet either.
+            O::SetCustomRole { .. } => "SetCustomRole",
+            O::ShareLink => "ShareLink",
+            O::AnswerJoinRequest { .. } => "AnswerJoinRequest",
+            O::SaveCustomRole { .. } => "SaveCustomRole",
+            O::DeleteCustomRole(_) => "DeleteCustomRole",
+            O::SetOrgPicture { .. } => "SetOrgPicture",
             // The core sends it itself for small files: it has no control.
             O::AutoDownload { .. } => "AutoDownload",
             O::CancelUpload { .. } => "CancelUpload",
@@ -157,11 +167,13 @@ const CALLS: [&str; 9] = [
     "CaptureCall",
 ];
 
+const PIN: [&str; 3] = ["SetPin", "Lock", "Unlock"];
+
 #[test]
 fn no_action_is_left_out_of_every_area() {
-    let areas: [&[&str]; 5] = [&JOINING, &CONVERSATIONS, &MESSAGES, &ORG, &CALLS];
+    let areas: [&[&str]; 6] = [&JOINING, &CONVERSATIONS, &MESSAGES, &ORG, &CALLS, &PIN];
     let names: BTreeSet<_> = areas.into_iter().flatten().collect();
-    assert_eq!(names.len(), 55);
+    assert_eq!(names.len(), 58);
 }
 
 /// Acts out every row, each in a window of its own so that no view keeps what the last row did, and gives what they
@@ -169,7 +181,17 @@ fn no_action_is_left_out_of_every_area() {
 fn acted(cx: &mut TestAppContext, rows: Vec<(AppState, Vec<Step>)>) -> BTreeSet<&'static str> {
     let mut sent = BTreeSet::new();
     for (row, (state, steps)) in rows.into_iter().enumerate() {
+        let long = matches!(
+            &state.route,
+            Route::Org {
+                page: OrgPage::OrgSettings,
+                ..
+            }
+        );
         let mut screen = open(cx, state, WIDE);
+        if long {
+            screen.tall();
+        }
         let mut seen: Vec<Action> = screen.taken();
         steps.iter().for_each(|step| screen.act(step));
         seen.extend(screen.taken());
@@ -221,6 +243,10 @@ fn joining_and_devices_have_controls(cx: &mut TestAppContext) {
             link: "oniontato://join/x".into(),
             org_name: "Farm".into(),
             address: "farm".into(),
+            rules: String::new(),
+            welcome: String::new(),
+            waits: false,
+            problem: None,
         },
         ..welcome()
     };
@@ -424,4 +450,32 @@ fn calls_have_controls(cx: &mut TestAppContext) {
         screen.close();
     }
     all_sent(&sent, &CALLS);
+}
+
+#[gpui::test]
+fn the_lock_has_controls(cx: &mut TestAppContext) {
+    let locked = AppState {
+        lock: Lock::Locked,
+        ..AppState::default()
+    };
+    let settings = |lock| AppState {
+        route: Route::AppSettings,
+        lock,
+        ..chat()
+    };
+    let rows = vec![
+        (
+            settings(Lock::Off),
+            vec![
+                Click("New PIN"),
+                Type("1234"),
+                Click("New PIN again"),
+                Type("1234"),
+                Click("Set PIN"),
+            ],
+        ),
+        (settings(Lock::Open), vec![Click("Lock now")]),
+        (locked, vec![Click("PIN"), Type("1234"), Click("Unlock")]),
+    ];
+    all_sent(&acted(cx, rows), &PIN);
 }

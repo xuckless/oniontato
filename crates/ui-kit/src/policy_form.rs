@@ -55,7 +55,10 @@ pub struct PolicyForm {
 
 /// The settings the form shows.
 fn shown(group: Group) -> impl Iterator<Item = &'static Setting> {
-    SETTINGS.iter().filter(move |s| s.group == group && s.works)
+    // Pictures are chosen on the org's own page.
+    SETTINGS
+        .iter()
+        .filter(move |s| s.group == group && s.works && s.kind != Kind::Picture)
 }
 
 /// What the field of a typed setting says when it holds no draft.
@@ -207,7 +210,7 @@ impl PolicyForm {
                 )
                 .into_any_element()
             }
-            Kind::Number { .. } | Kind::Text { .. } => div()
+            Kind::Number { .. } | Kind::Text { .. } | Kind::Picture => div()
                 .flex()
                 .flex_col()
                 .child(Text::body(label(setting)))

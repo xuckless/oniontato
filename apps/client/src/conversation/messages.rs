@@ -503,7 +503,7 @@ impl ConversationPane {
                         .child(Spinner::new("loading"))
                         .into_any_element(),
                 ),
-                Connection::Offline | Connection::Refused { .. } => empty(
+                Connection::Offline | Connection::Waiting | Connection::Refused { .. } => empty(
                     "Couldn't load messages",
                     "They load when the org is connected again.",
                 ),

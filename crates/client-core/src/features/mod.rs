@@ -9,7 +9,7 @@ use crate::{
     action::OrgAction,
     ctx::{Ctx, Error},
     event::Event,
-    state::{AppState, OrgPage},
+    state::{AppState, OrgPage, Role},
 };
 
 mod account;
@@ -54,21 +54,35 @@ pub(crate) async fn handle(ctx: Arc<Ctx>, action: OrgAction) -> Result<(), Error
         | A::UpdateProfile { .. }
         | A::SetVerified { .. }
         | A::SetRole { .. }
+        | A::SetCustomRole { .. }
         | A::Suspend { .. }
         | A::Kick(_)
         | A::Ban(_) => people::handle(ctx, action).await,
         A::Open(OrgPage::Devices | OrgPage::Invites)
         | A::CreateInvite { .. }
         | A::RevokeInvite(_)
+        | A::ShareLink
+        | A::AnswerJoinRequest { .. }
+        | A::SaveCustomRole { .. }
+        | A::DeleteCustomRole(_)
+        | A::SetOrgPicture { .. }
         | A::ChangePolicy(_)
         | A::RevokeDevice(_) => org::handle(ctx, action).await,
         _ => Ok(()),
     }
 }
 
-/// Only calls have pushes of their own. True: it was one of them.
+/// The pushes the features have. True: it was one of them.
 pub(crate) async fn on_push(ctx: Arc<Ctx>, body: &server_frame::Body) -> Result<bool, Error> {
+    if org::on_push(&ctx, body) {
+        return Ok(true);
+    }
     calls::on_push(ctx, body).await
+}
+
+/// What the features ask for after each sign-in; `role` is the person's own.
+pub(crate) async fn signed_in(ctx: &Ctx, role: Role) -> Result<(), Error> {
+    org::signed_in(ctx, role).await
 }
 
 pub(crate) fn reduce(state: &mut AppState, account: AccountId, event: FeatureEvent) {

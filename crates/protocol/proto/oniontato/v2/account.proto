@@ -18,6 +18,7 @@ message Challenge {
   bytes signature = 5;        // context SERVER_HELLO
   int64 server_time = 6;
   OrgInfo org = 7;
+  string min_client_version = 8;  // "1.2.0"; empty: any. Only then does the app say its own when signing in
 }
 message OrgInfo {
   bytes org_id = 1;
@@ -25,13 +26,22 @@ message OrgInfo {
   string name = 3;
   string description = 4;
   bytes icon = 5;             // PNG, JPEG or WebP, at most 256 KiB
+  JoinMode join_mode = 6;
+  string rules = 7;           // to accept when registering
+  string welcome_message = 8;
+}
+enum JoinMode {
+  JOIN_MODE_UNSPECIFIED = 0;
+  JOIN_MODE_INVITE = 1;
+  JOIN_MODE_APPROVAL = 2;     // without an invite: JoinPending, until an admin decides
+  JOIN_MODE_OPEN = 3;
 }
 
-// Reply to each of these: Session.
-message Authenticate { bytes device_id = 1; bytes signature = 2; }  // context AUTH
-message ResumeSession { string token = 1; }
+// Reply to each of these: Session; or JoinPending while an admin has yet to let the account or device in.
+message Authenticate { bytes device_id = 1; bytes signature = 2; string client_version = 3; }  // context AUTH
+message ResumeSession { string token = 1; string client_version = 2; }
 message Register {
-  string invite_code = 1;
+  string invite_code = 1;     // empty: join as the org's join mode allows
   string username = 2;        // [a-z0-9_.]{3,32}, permanent, unique in the org
   string display_name = 3;
   bytes account_key = 4;
@@ -39,6 +49,8 @@ message Register {
   bytes signature = 6;        // context AUTH, by the device key
   string device_name = 7;
   Platform platform = 8;
+  string client_version = 9;
+  bytes accepted_rules = 10;  // SHA-256 of OrgInfo.rules, when there are any
 }
 message DeviceCert { bytes device_id = 1; bytes cert = 2; }  // context DEVICE_CERT
 message Session {
@@ -66,13 +78,20 @@ message Member {
   int64 last_seen_at = 8;
   uint32 avatar_version = 9;  // 0: none; fetch with GetAvatar
   bool suspended = 10;
+  bytes custom_role_id = 11;  // adds to `role`; empty: none
+  int64 leaves_at = 12;       // guests; 0: stays
 }
-message ListMembers { string query = 1; uint32 limit = 2; bytes after_user_id = 3; }  // empty query: everyone visible
+message ListMembers {
+  string query = 1;            // empty: everyone visible
+  uint32 limit = 2;
+  bytes after_user_id = 3;
+  repeated bytes user_ids = 4;  // these instead, at most 500: whoever shares a conversation with the asker is answered
+}
 message Members { repeated Member members = 1; bool more = 2; }
 message GetAvatar { bytes user_id = 1; }
 message Avatar { bytes user_id = 1; uint32 version = 2; bytes image = 3; }
 message UpdateProfile { optional string display_name = 1; optional bytes avatar = 2; }  // reply: Member
-message SetRole { bytes user_id = 1; Role role = 2; }                                   // reply: Member
+message SetRole { bytes user_id = 1; Role role = 2; bytes custom_role_id = 3; }         // with a custom role, its base counts. Reply: Member
 enum ModerationAction {
   MODERATION_ACTION_UNSPECIFIED = 0;
   MODERATION_ACTION_SUSPEND = 1;
@@ -120,6 +139,7 @@ message Device {
   int64 created_at = 4;
   int64 last_seen_at = 5;
   bool current = 6;
+  bool pending = 7;           // an admin has yet to approve it
 }
 message ListDevices {}
 message Devices { repeated Device devices = 1; }
@@ -140,7 +160,14 @@ message LinkPayload {
   string device_name = 7;
 }
 message SealedBox { bytes enc = 1; bytes ciphertext = 2; }
-message LinkBundle { bytes account_secret = 1; bytes user_id = 2; string username = 3; bytes org_id = 4; }
+message LinkBundle {
+  bytes account_secret = 1;
+  bytes user_id = 2;
+  string username = 3;
+  bytes org_id = 4;
+  repeated KnownKey known = 5;  // so the server can't introduce the new device to other keys
+}
+message KnownKey { bytes user_id = 1; bytes account_key = 2; bool verified = 3; }
 message LinkOffer { bytes link_id = 1; DeviceCert device = 2; SealedBox bundle = 3; }  // reply: Device
 message LinkOffered { bytes link_id = 1; SealedBox bundle = 2; }                      // push to the new device
 
@@ -152,6 +179,43 @@ message ClaimedKeyPackages {
   message One { bytes device_id = 1; bytes key_package = 2; }
   repeated One packages = 1;  // a device with none left is missing
 }
+
+// Newcomers without an invite (join mode "approval"), and new devices where the org approves each. Admins only.
+message JoinPending {}
+message JoinDecided { bool accepted = 1; }  // push to the waiting device, which then signs in on the same socket
+message JoinRequest {
+  bytes request_id = 1;
+  bytes user_id = 2;           // empty: someone new; else a new device of this member
+  string username = 3;
+  string display_name = 4;
+  string device_name = 5;
+  int64 created_at = 6;
+}
+message ListJoinRequests {}
+message JoinRequests { repeated JoinRequest requests = 1; }
+message AnswerJoinRequest { bytes request_id = 1; bool accept = 2; }  // reply: JoinRequests
+
+// The org's pictures. Their ids are the policy's org.icon and org.banner.
+enum OrgPicture {
+  ORG_PICTURE_UNSPECIFIED = 0;
+  ORG_PICTURE_ICON = 1;        // at most 256 KiB
+  ORG_PICTURE_BANNER = 2;      // at most 512 KiB
+}
+message SetOrgPicture { OrgPicture picture = 1; bytes image = 2; }  // admins; empty removes it. Reply: Policy
+message GetOrgPicture { OrgPicture picture = 1; }
+message OrgPictureData { OrgPicture picture = 1; bytes image = 2; }
+
+// A role of the org's own: a base role, and "who may" settings it is let through besides.
+message CustomRole {
+  bytes role_id = 1;           // empty: make a new one
+  string name = 2;
+  Role base = 3;               // guest to admin
+  repeated string grants = 4;  // oniontato-policy GRANTS
+}
+message ListCustomRoles {}
+message CustomRoles { repeated CustomRole roles = 1; }  // reply and push
+message SaveCustomRole { CustomRole role = 1; }         // the owner. Reply: CustomRoles
+message DeleteCustomRole { bytes role_id = 1; }         // who has it keeps the base. Reply: CustomRoles
 
 // One's own account. Export answers with what the server holds about it, a frame's worth at a time: the pages,
 // encoded one after another, are one AccountData. Delete leaves the org for good and
@@ -176,5 +240,8 @@ message AccountData {
   repeated Message readable_messages = 11;  // only of server-readable channels: the server can read no others
   repeated Access access_log = 12;
   bool more = 13;  // ask again, skipping the records received so far
+  string custom_role = 14;              // the org's own role they have, by name
+  int64 leaves_at = 15;                 // guests: when their time is over
+  repeated Device waiting_devices = 16; // yet to be approved
 }
 message DeleteAccount {}                  // reply: Ack; the socket then closes

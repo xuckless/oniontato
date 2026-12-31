@@ -10,13 +10,13 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use crate::app::{App, hex, random, unhex};
 use crate::members::{given_role, role_from};
 use crate::session::{Session, hash_secret, new_secret};
-use crate::{Error, Reply, audit, policy, reach};
+use crate::{Error, Reply, audit, members, policy, reach};
 
 pub fn hash_code(code: &str) -> [u8; 32] {
     hash_secret(code.trim())
 }
 
-fn invalid() -> Error {
+pub(crate) fn invalid() -> Error {
     Error::new(
         ErrorCode::InviteInvalid,
         "This invite is not valid. It may be used up or expired.",
@@ -27,23 +27,30 @@ fn invalid() -> Error {
 pub(crate) fn redeem(
     c: &Connection,
     org: [u8; 16],
+    policy: &Policy,
     code_hash: [u8; 32],
     now: i64,
 ) -> Result<Role, Error> {
-    let found: Option<([u8; 16], i32)> = c
+    let found: Option<([u8; 16], i32, Option<[u8; 16]>)> = c
         .query_row(
-            "SELECT id, role FROM invites
+            "SELECT id, role, created_by FROM invites
              WHERE code_hash = ?1 AND org_id = ?2 AND revoked_at IS NULL AND expires_at > ?3 AND uses_left > 0",
             params![code_hash, org, now],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
-    let (id, role) = found.ok_or_else(invalid)?;
+    let (id, role, inviter) = found.ok_or_else(invalid)?;
+    let role = role_from(role);
+    if let Some(inviter) = inviter
+        && !members::may_invite(c, org, policy, inviter, role, now)?
+    {
+        return Err(invalid());
+    }
     c.execute(
         "UPDATE invites SET uses_left = uses_left - 1 WHERE id = ?1",
         [id],
     )?;
-    Ok(role_from(role))
+    Ok(role)
 }
 
 struct Stored {
@@ -104,7 +111,7 @@ fn usable(
          FROM invites i LEFT JOIN users u ON u.id = i.created_by
          WHERE i.org_id = ?1 AND (?2 IS NULL OR i.created_by = ?2)
            AND i.revoked_at IS NULL AND i.expires_at > ?3 AND i.uses_left > 0
-         ORDER BY i.created_at DESC, i.id LIMIT 500",
+         ORDER BY i.created_at DESC, i.id LIMIT 1000",
     )?;
     let rows = statement.query_map(params![org, by, now], Stored::read)?;
     Ok(rows.collect::<Result<_, _>>()?)
@@ -135,10 +142,8 @@ fn terms(policy: &Policy, ttl_hours: u32, uses: u32, role: Option<Role>) -> Resu
     if !(1..=1000).contains(&uses) {
         return Err(Error::bad_request("An invite has from 1 to 1000 uses."));
     }
-    let role = role.unwrap_or_else(|| match policy.text(keys::JOINING_DEFAULT_ROLE).as_str() {
-        "guest" => Role::Guest,
-        _ => Role::Member,
-    });
+    let role = role.unwrap_or_else(|| members::default_role(policy));
+    members::check_guest(policy, role)?;
     Ok(New {
         ttl_hours: ttl as u32,
         uses: uses as u32,
@@ -197,6 +202,14 @@ pub async fn create_invite(app: &Arc<App>, s: &Session, req: protocol::CreateInv
     let mut invite = app
         .db
         .write(move |c| {
+            if let Some(most) = policy.limit(keys::JOINING_OPEN_INVITES_PER_MEMBER)
+                && usable(c, org, Some(user), now)?.len() as u64 >= most
+            {
+                return Err(Error::policy(
+                    keys::JOINING_OPEN_INVITES_PER_MEMBER,
+                    "You have as many open invites as this org allows. Revoke one first.",
+                ));
+            }
             let (invite, _) = insert(c, org, Some(user), &username, new, now)?;
             audit::record(c, org, &username, "created an invite", now)?;
             Ok(invite)

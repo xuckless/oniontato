@@ -8,6 +8,7 @@ use oniontato_client_core::{
 use oniontato_policy::keys;
 use oniontato_ui_kit::{section_label, text::DELETE_ACCOUNT};
 use parallax::{
+    gpui::Entity,
     prelude::*,
     widgets::{
         Space, Text,
@@ -16,7 +17,7 @@ use parallax::{
 };
 
 use super::{confirmed_button, explained_button, follow, page};
-use crate::store;
+use crate::{shell::PinForm, store};
 
 /// An on-off setting: id, label, how it reads and how it is written. A new one is a row.
 type Toggle = (
@@ -96,6 +97,7 @@ fn export_account(account: AccountId, cx: &mut App) {
 pub struct AppSettingsPage {
     /// What is typed; `None` until it is edited, so the field never waits for the store.
     device_name: Option<SharedString>,
+    pin: Entity<PinForm>,
     _state: Subscription,
 }
 
@@ -103,6 +105,7 @@ impl AppSettingsPage {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self {
             device_name: None,
+            pin: cx.new(|cx| PinForm::new(window, cx)),
             _state: follow(window, cx),
         }
     }
@@ -131,6 +134,8 @@ impl Render for AppSettingsPage {
             |this: &mut Self, v| this.device_name = Some(v),
             cx,
         ));
+        body.push(section_label("App lock", window, cx).into_any_element());
+        body.push(self.pin.clone().into_any_element());
         body.push(section_label("Orgs on this device", window, cx).into_any_element());
         if state.accounts.is_empty() {
             body.push(Text::muted("None.").into_any_element());

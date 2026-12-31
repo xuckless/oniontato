@@ -4,13 +4,16 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use oniontato_policy::keys;
 use oniontato_protocol::{self as protocol, server_frame};
 use rusqlite::params;
 use tokio::sync::mpsc;
 
 use crate::app::{App, Outbound};
+use crate::limits::subject;
+use crate::members::Newcomer;
 use crate::session::{Session, cert_valid};
-use crate::{Error, Reply, audit, conversations, devices, members};
+use crate::{Error, Reply, approvals, audit, conversations, devices, members, policy};
 
 pub(crate) const TTL_MS: i64 = 10 * 60_000;
 
@@ -44,11 +47,7 @@ pub(crate) fn link_open(
     address: IpAddr,
     tx: mpsc::Sender<Outbound>,
 ) -> Result<([u8; 16], protocol::LinkOpened), Error> {
-    app.rate(
-        "link-open",
-        address.to_string().as_bytes(),
-        app.limits.rates.link_open,
-    )?;
+    app.rate("link-open", &subject(address), app.limits.rates.link_open)?;
     let id: [u8; 16] = req
         .link_id
         .as_ref()
@@ -108,25 +107,31 @@ pub async fn link_offer(app: &Arc<App>, s: &Session, req: protocol::LinkOffer) -
     let device = app
         .db
         .write(move |c| {
-            let account_key: Vec<u8> = c.query_row(
-                "SELECT account_key FROM users WHERE id = ?1",
+            let (account_key, display_name): (Vec<u8>, String) = c.query_row(
+                "SELECT account_key, display_name FROM users WHERE id = ?1",
                 params![user],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
             if !cert_valid(&account_key, org, &link.device, &cert.cert) {
                 return Err(Error::bad_signature("The signature does not match."));
             }
-            devices::insert(
-                c,
-                org,
-                user,
-                link.device,
-                &cert.cert,
-                &link.name,
-                link.platform,
-                now,
-            )?;
-            audit::record(c, org, &username, "linked a device", now)?;
+            let who = Newcomer {
+                username,
+                display_name,
+                account_key,
+                device: link.device,
+                cert: cert.cert.to_vec(),
+                device_name: link.name,
+                platform: link.platform,
+            };
+            let pending = policy::load(c, org)?.flag(keys::SECURITY_DEVICE_APPROVAL);
+            if pending {
+                devices::check_room(c, org, user, &who.device)?;
+                approvals::insert(c, org, Some(user), &who, now)?;
+            } else {
+                devices::insert(c, org, user, &who, now)?;
+            }
+            audit::record(c, org, &who.username, "linked a device", now)?;
             let offered = protocol::LinkOffered {
                 link_id: id.to_vec().into(),
                 bundle: Some(bundle),
@@ -139,11 +144,12 @@ pub async fn link_offer(app: &Arc<App>, s: &Session, req: protocol::LinkOffer) -
                 frame,
                 protocol::Device {
                     device_id: link.device.to_vec().into(),
-                    name: link.name,
+                    name: who.device_name,
                     platform: link.platform,
                     created_at: now,
                     last_seen_at: now,
                     current: false,
+                    pending,
                 },
             ))
         })
@@ -154,6 +160,10 @@ pub async fn link_offer(app: &Arc<App>, s: &Session, req: protocol::LinkOffer) -
         // A new device that left can still sign in: it is registered now.
         let _ = link.tx.try_send(Outbound::Frame(Box::new(offered)));
     }
-    conversations::devices_changed(app, org, user).await?;
+    if device.pending {
+        approvals::tell_admins(app, org).await?;
+    } else {
+        conversations::devices_changed(app, org, user).await?;
+    }
     Ok(server_frame::Body::Device(device))
 }

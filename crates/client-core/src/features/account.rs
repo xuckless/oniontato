@@ -20,7 +20,8 @@ pub(crate) async fn export(ctx: &Ctx, path: &Path) -> Result<(), Error> {
             + page.conversations.len()
             + page.files.len()
             + page.readable_messages.len()
-            + page.access_log.len();
+            + page.access_log.len()
+            + page.waiting_devices.len();
         let more = std::mem::take(&mut page.more);
         all.extend(page.encode_to_vec());
         if !more {

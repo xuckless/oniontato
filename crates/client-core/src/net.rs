@@ -126,6 +126,14 @@ pub(crate) async fn greet(
     Err(last)
 }
 
+/// Said only to an org that asks for a minimum: otherwise the app's version is nobody's business.
+pub(crate) fn client_version(challenge: &protocol::Challenge) -> String {
+    match challenge.min_client_version.is_empty() {
+        true => String::new(),
+        false => env!("CARGO_PKG_VERSION").into(),
+    }
+}
+
 impl Socket {
     pub(crate) async fn send(&mut self, body: client_frame::Body) -> Result<u64, Error> {
         self.last_id += 1;
@@ -149,6 +157,31 @@ impl Socket {
                 }
                 Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return Err(Error::Offline),
                 Some(Ok(_)) => {}
+            }
+        }
+    }
+
+    /// The first push `find` takes, keeping the socket alive while none comes.
+    pub(crate) async fn pushed<T>(
+        &mut self,
+        find: impl Fn(server_frame::Body) -> Option<T>,
+    ) -> Result<T, Error> {
+        let mut ping = tokio::time::interval(PING);
+        let mut heard = Instant::now();
+        loop {
+            tokio::select! {
+                frame = self.receive() => {
+                    heard = Instant::now();
+                    if let Some(found) = frame?.body.and_then(&find) {
+                        return Ok(found);
+                    }
+                }
+                _ = ping.tick() => {
+                    if heard.elapsed() > PING + SILENCE {
+                        return Err(Error::Offline);
+                    }
+                    self.send(client_frame::Body::Ping(protocol::Ping {})).await?;
+                }
             }
         }
     }
@@ -228,6 +261,26 @@ impl Conn {
         )
     }
 
+    /// Signed in to a server that `answer` plays.
+    #[cfg(test)]
+    pub(crate) fn answered_by(
+        mut answer: impl FnMut(client_frame::Body) -> server_frame::Body + Send + 'static,
+    ) -> Self {
+        let (conn, mut wire) = Self::new();
+        wire.live.send_replace(Some(Live {
+            address: String::new(),
+        }));
+        tokio::spawn(async move {
+            while let Some(request) = wire.requests.recv().await {
+                let reply = answer(request.body);
+                if let Some(to) = request.answer {
+                    let _ = to.send(Ok(reply));
+                }
+            }
+        });
+        conn
+    }
+
     /// Waits for a signed-in socket, then for the reply.
     pub(crate) async fn request(
         &self,
@@ -282,7 +335,8 @@ pub(crate) struct Link {
 
 impl Link {
     /// Connection lifecycle: Connecting -> Online -> Offline -> (after a backoff) Connecting, or
-    /// Connecting -> Refused -> (only when asked) Connecting.
+    /// Connecting -> Refused -> (only when asked) Connecting. A device no admin has let in yet goes
+    /// Connecting -> Waiting -> Online | Refused.
     pub(crate) async fn run(mut self, mut wire: Wire) {
         let mut backoff = 1;
         loop {
@@ -316,18 +370,20 @@ impl Link {
             .change(self.account, Change::Connection(connection));
     }
 
-    /// Resumes with the saved token, else signs the challenge.
-    async fn sign_in(&self, greeted: &mut Greeted) -> Result<protocol::Session, Error> {
+    /// Resumes with the saved token, else signs the challenge. None: an admin has yet to let this device in.
+    async fn sign_in(&self, greeted: &mut Greeted) -> Result<Option<protocol::Session>, Error> {
+        let client_version = client_version(&greeted.challenge);
         if !self.facts.token.is_empty() {
             let resume = protocol::ResumeSession {
                 token: self.facts.token.clone(),
+                client_version: client_version.clone(),
             };
             match greeted
                 .socket
                 .call(client_frame::Body::Resume(resume))
                 .await
             {
-                Ok(body) => return reply!(body, Session),
+                Ok(body) => return reply!(body, Session).map(Some),
                 Err(error)
                     if matches!(
                         error.code(),
@@ -344,14 +400,33 @@ impl Link {
         let authenticate = protocol::Authenticate {
             device_id: self.facts.device_id.clone().into(),
             signature: signature.into(),
+            client_version,
         };
-        reply!(
-            greeted
-                .socket
-                .call(client_frame::Body::Authenticate(authenticate))
-                .await?,
-            Session
-        )
+        match greeted
+            .socket
+            .call(client_frame::Body::Authenticate(authenticate))
+            .await?
+        {
+            server_frame::Body::JoinPending(_) => Ok(None),
+            body => reply!(body, Session).map(Some),
+        }
+    }
+
+    /// Waits on the socket until an admin has decided, or the person asks to try again.
+    async fn decided(&self, socket: &mut Socket, wire: &Wire) -> Result<(), Error> {
+        self.report(Connection::Waiting);
+        let decided = socket.pushed(|body| match body {
+            server_frame::Body::JoinDecided(decided) => Some(decided.accepted),
+            _ => None,
+        });
+        let accepted = tokio::select! {
+            accepted = decided => accepted?,
+            () = wire.retry.notified() => return Err(Error::Offline),
+        };
+        match accepted {
+            true => Ok(()),
+            false => Err(Error::Invalid("An admin turned the request away.")),
+        }
     }
 
     async fn session(&mut self, wire: &mut Wire) -> Result<std::convert::Infallible, Error> {
@@ -361,7 +436,12 @@ impl Link {
             &self.facts.server_key,
         )
         .await?;
-        let session = self.sign_in(&mut greeted).await?;
+        let session = loop {
+            match self.sign_in(&mut greeted).await? {
+                Some(session) => break session,
+                None => self.decided(&mut greeted.socket, wire).await?,
+            }
+        };
         self.facts.token.clone_from(&session.token);
         wire.live.send_replace(Some(Live {
             address: greeted.address.clone(),

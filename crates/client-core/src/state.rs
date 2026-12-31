@@ -3,6 +3,7 @@
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
 use oniontato_media::{Chosen, Devices};
+use oniontato_policy::keys;
 
 use crate::{AccountId, Id};
 
@@ -19,6 +20,78 @@ pub struct AppState {
     /// How many there ever were: a notice's id, so that no two are ever the same.
     pub notices_made: u64,
     pub settings: LocalSettings,
+    pub lock: Lock,
+}
+
+/// The app lock.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Lock {
+    /// There is no PIN.
+    #[default]
+    Off,
+    Open,
+    /// Nothing is connected or shown until the PIN is given.
+    Locked,
+}
+
+/// How much a notification says, strictest last.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum NotificationText {
+    Full,
+    /// Who it is from.
+    Sender,
+    /// Only that there is something.
+    Hidden,
+}
+
+impl AppState {
+    /// The org wants a PIN before it is shown, and there is none.
+    pub fn needs_pin(&self, account: &Account) -> bool {
+        self.lock == Lock::Off && account.policy.flag(keys::SECURITY_APP_LOCK)
+    }
+
+    /// The person's level, or the org's if that is stricter.
+    pub fn privacy(&self, account: &Account) -> Privacy {
+        let least = match account.policy.text(keys::SECURITY_MIN_PRIVACY).as_str() {
+            "private" => Privacy::Private,
+            _ => Privacy::Standard,
+        };
+        self.settings.privacy.max(least)
+    }
+
+    /// Whether messages are padded to fixed sizes: where the org says so, and always at the private level.
+    pub fn pads(&self, account: &Account) -> bool {
+        account.policy.flag(keys::SECURITY_PAD_MESSAGES)
+            || self.privacy(account) == Privacy::Private
+    }
+
+    /// The strictest of what the person, the org and the privacy level allow.
+    pub fn notification_text(&self, account: &Account) -> NotificationText {
+        use NotificationText::{Full, Hidden, Sender};
+        let person = match self.settings.notifications_show_text {
+            true => Full,
+            false => Sender,
+        };
+        let org = match account
+            .policy
+            .text(keys::SECURITY_NOTIFICATION_TEXT)
+            .as_str()
+        {
+            "full" => Full,
+            "hidden" => Hidden,
+            _ => Sender,
+        };
+        let level = match self.privacy(account) {
+            Privacy::Standard => Full,
+            Privacy::Private => Sender,
+        };
+        let pin = if self.needs_pin(account) {
+            Hidden
+        } else {
+            Full
+        };
+        person.max(org).max(level).max(pin)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -56,6 +129,14 @@ pub enum Join {
         link: String,
         org_name: String,
         address: String,
+        /// To show and have accepted; empty: none.
+        rules: String,
+        /// The org's greeting; empty: none.
+        welcome: String,
+        /// The link holds no invite and the org lets people in one by one: joining means waiting for an admin.
+        waits: bool,
+        /// Why the last try was refused.
+        problem: Option<String>,
     },
     Working,
     Failed {
@@ -91,8 +172,11 @@ pub struct Account {
     pub org_name: String,
     pub org_slug: String,
     pub org_icon: Option<Arc<[u8]>>,
+    pub org_banner: Option<Arc<[u8]>>,
     pub address: String,
     pub connection: Connection,
+    /// Leaves no trace: nothing is written to disk, and the device is signed out when the app closes.
+    pub session_only: bool,
     pub me: Id,
     pub members: BTreeMap<Id, Member>,
     pub conversations: Vec<Conversation>,
@@ -100,6 +184,10 @@ pub struct Account {
     pub timelines: BTreeMap<Id, Arc<Timeline>>,
     pub devices: Vec<Device>,
     pub invites: Vec<Invite>,
+    /// Admins only: who waits to be let in.
+    pub join_requests: Vec<JoinRequest>,
+    /// The org's own roles.
+    pub custom_roles: Vec<CustomRole>,
     /// The link made last, shown once.
     pub new_invite_link: Option<String>,
     /// Values by `oniontato-policy` key.
@@ -124,6 +212,8 @@ pub enum Connection {
     Offline,
     Connecting,
     Online,
+    /// An admin has yet to let this account or device in.
+    Waiting,
     /// Won't be tried again by itself: signed out elsewhere, suspended, too old, or the server's key changed.
     Refused {
         message: String,
@@ -150,6 +240,10 @@ pub struct Member {
     pub last_seen_at: i64,
     pub avatar: Option<Arc<[u8]>>,
     pub suspended: bool,
+    /// Adds to `role`.
+    pub custom_role: Option<Id>,
+    /// Guests: when their time is over.
+    pub leaves_at: Option<i64>,
     pub trust: Trust,
     /// 60 digits; filled when their profile is open.
     pub safety_number: Option<String>,
@@ -321,6 +415,8 @@ pub struct Device {
     pub created_at: i64,
     pub last_seen_at: i64,
     pub current: bool,
+    /// An admin has yet to approve it.
+    pub pending: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -330,6 +426,27 @@ pub struct Invite {
     pub expires_at: i64,
     pub uses_left: u32,
     pub role: Role,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct JoinRequest {
+    pub id: Id,
+    /// None: someone new; else a new device of this member.
+    pub member: Option<Id>,
+    pub username: String,
+    pub display_name: String,
+    pub device_name: String,
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CustomRole {
+    pub id: Id,
+    pub name: String,
+    /// Whom its holders outrank.
+    pub base: Role,
+    /// "Who may" settings it is let through besides, from `oniontato_policy::GRANTS`.
+    pub grants: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -394,7 +511,7 @@ pub struct Notice {
     pub problem: bool,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Privacy {
     #[default]
     Standard,

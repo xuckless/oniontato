@@ -112,6 +112,7 @@ ignore it. `E` the server can enforce it only in server-readable channels, becau
 |---|---|---|---|
 | Keep undelivered E2EE messages | 7 days | S | ✓ |
 | Keep server-readable history | 1 year | S | ✓ |
+| Keep unanswered join requests | 30 days | S | |
 | Last seen stored | on | S | |
 | Audit log; how long kept | on; 90 days | S | ✓ |
 | Access log with IPs; how long kept | off; 7 days | S | ✓ |

@@ -6,19 +6,19 @@ use crate::{
 };
 
 settings! {
-    ORG_NAME = "org.name", Joining, Server, false,
+    ORG_NAME = "org.name", Joining, Server, true,
         "Org name",
         "The name people see for this org.",
         Kind::Text { max_chars: 64 }, DefaultValue::Text("");
-    ORG_ICON = "org.icon", Joining, Server, false,
+    ORG_ICON = "org.icon", Joining, Server, true,
         "Icon",
         "The picture shown in the org band.",
-        Kind::Text { max_chars: 128 }, DefaultValue::Text("");
-    ORG_BANNER = "org.banner", Joining, Server, false,
+        Kind::Picture, DefaultValue::Text("");
+    ORG_BANNER = "org.banner", Joining, Server, true,
         "Banner",
         "The picture shown at the top of the org.",
-        Kind::Text { max_chars: 128 }, DefaultValue::Text("");
-    ORG_DESCRIPTION = "org.description", Joining, Server, false,
+        Kind::Picture, DefaultValue::Text("");
+    ORG_DESCRIPTION = "org.description", Joining, Server, true,
         "Description",
         "A short text about what this org is for.",
         Kind::Text { max_chars: 500 }, DefaultValue::Text("");
@@ -26,17 +26,17 @@ settings! {
         "Accent colour",
         "The colour apps use for this org, as #RRGGBB.",
         Kind::Text { max_chars: 7 }, DefaultValue::Text("#7A4E9C");
-    JOINING_WELCOME_MESSAGE = "joining.welcome_message", Joining, Server, false,
+    JOINING_WELCOME_MESSAGE = "joining.welcome_message", Joining, Server, true,
         "Welcome message",
         "Shown to people when they join.",
         Kind::Text { max_chars: 2000 }, DefaultValue::Text("");
-    JOINING_RULES = "joining.rules", Joining, Server, false,
+    JOINING_RULES = "joining.rules", Joining, Server, true,
         "Rules to accept",
         "People must accept these rules before they join.",
         Kind::Text { max_chars: 4000 }, DefaultValue::Text("");
-    JOINING_MODE = "joining.mode", Joining, Server, false,
+    JOINING_MODE = "joining.mode", Joining, Server, true,
         "Join mode",
-        "How new people get in.",
+        "Invite only; anyone may ask and an admin decides; or anyone may join. An invite always works. Where anyone may join, a banned person can come back with a new account.",
         Kind::Choice(JOIN_MODES), DefaultValue::Text("invite");
     JOINING_WHO_MAY_INVITE = "joining.who_may_invite", Joining, Server, true,
         "Who may invite",
@@ -50,7 +50,7 @@ settings! {
         "Uses per invite",
         "How many people can join with one invite link.",
         Kind::Number { min: 1, max: 1000, unit: Unit::Count }, DefaultValue::Number(1);
-    JOINING_OPEN_INVITES_PER_MEMBER = "joining.open_invites_per_member", Joining, Server, false,
+    JOINING_OPEN_INVITES_PER_MEMBER = "joining.open_invites_per_member", Joining, Server, true,
         "Open invites per member",
         "How many unused invites one member can have; 0 means no limit.",
         Kind::Number { min: 0, max: 1000, unit: Unit::Count }, DefaultValue::Number(10);
@@ -66,23 +66,23 @@ settings! {
         "Allowed email domains",
         "Only these email domains may join, separated by commas; empty turns this off.",
         Kind::Text { max_chars: 2000 }, DefaultValue::Text("");
-    JOINING_GUESTS_ALLOWED = "joining.guests_allowed", Joining, Server, false,
+    JOINING_GUESTS_ALLOWED = "joining.guests_allowed", Joining, Server, true,
         "Guests allowed",
         "Lets people join for a limited time with fewer rights.",
         Kind::Flag, DefaultValue::Flag(false);
-    JOINING_GUEST_TTL_DAYS = "joining.guest_ttl_days", Joining, Server, false,
+    JOINING_GUEST_TTL_DAYS = "joining.guest_ttl_days", Joining, Server, true,
         "Guest lifetime",
         "How long a guest account lasts.",
         Kind::Number { min: 1, max: 365, unit: Unit::Days }, DefaultValue::Number(7);
-    JOINING_RESERVED_USERNAMES = "joining.reserved_usernames", Joining, Server, false,
+    JOINING_RESERVED_USERNAMES = "joining.reserved_usernames", Joining, Server, true,
         "Reserved usernames",
         "Names nobody can register, separated by commas.",
         Kind::Text { max_chars: 4000 }, DefaultValue::Text("admin,administrator,owner,system,support,everyone,here");
-    JOINING_CHANGE_DISPLAY_NAME = "joining.change_display_name", Joining, Server, false,
+    JOINING_CHANGE_DISPLAY_NAME = "joining.change_display_name", Joining, Server, true,
         "Members may change display name",
         "Lets members change the name others see.",
         Kind::Flag, DefaultValue::Flag(true);
-    JOINING_CHANGE_AVATAR = "joining.change_avatar", Joining, Server, false,
+    JOINING_CHANGE_AVATAR = "joining.change_avatar", Joining, Server, true,
         "Members may change avatar",
         "Lets members change their picture.",
         Kind::Flag, DefaultValue::Flag(true);
@@ -90,7 +90,7 @@ settings! {
         "Member directory visible to",
         "Who can see the list of members.",
         Kind::Choice(DIRECTORY), DefaultValue::Text("all");
-    CHANNELS_CUSTOM_ROLES = "channels.custom_roles", Channels, Server, false,
+    CHANNELS_CUSTOM_ROLES = "channels.custom_roles", Channels, Server, true,
         "Custom roles",
         "Lets the org define its own roles and permissions.",
         Kind::Flag, DefaultValue::Flag(false);
@@ -356,13 +356,13 @@ settings! {
         Kind::Flag, DefaultValue::Flag(true);
     SECURITY_KEY_CHANGE = "security.key_change", Security, Client, true,
         "When a contact's key changes",
-        "Apps warn, or also stop sending until the person is checked again.",
+        "Their new devices always stay out until the safety number is compared; blocking also stops writing to them.",
         Kind::Choice(KEY_CHANGE), DefaultValue::Text("warn");
     SECURITY_DEVICES_PER_MEMBER = "security.devices_per_member", Security, Server, true,
         "Devices per member",
         "The most devices one account can use.",
         Kind::Number { min: 1, max: 20, unit: Unit::Count }, DefaultValue::Number(5);
-    SECURITY_DEVICE_APPROVAL = "security.device_approval", Security, Server, false,
+    SECURITY_DEVICE_APPROVAL = "security.device_approval", Security, Server, true,
         "New devices need approval",
         "An admin must approve every new device.",
         Kind::Flag, DefaultValue::Flag(false);
@@ -374,23 +374,23 @@ settings! {
         "Sign out when idle",
         "Ends a session after this long without use; 0 turns it off.",
         Kind::Number { min: 0, max: 720, unit: Unit::Hours }, DefaultValue::Number(0);
-    SECURITY_APP_LOCK = "security.app_lock", Security, Client, false,
+    SECURITY_APP_LOCK = "security.app_lock", Security, Client, true,
         "Require app lock",
-        "Apps ask for biometrics or a PIN before showing this org.",
+        "Apps ask for a PIN before showing this org.",
         Kind::Flag, DefaultValue::Flag(false);
     SECURITY_WEB_CLIENT = "security.web_client", Security, Server, true,
         "Web client allowed",
         "Lets members use Oniontato in a web browser.",
         Kind::Flag, DefaultValue::Flag(true);
-    SECURITY_MIN_CLIENT_VERSION = "security.min_client_version", Security, Server, false,
+    SECURITY_MIN_CLIENT_VERSION = "security.min_client_version", Security, Server, true,
         "Oldest app version allowed",
         "Apps older than this version are refused; empty allows all.",
         Kind::Text { max_chars: 32 }, DefaultValue::Text("");
-    SECURITY_ALLOWED_IPS = "security.allowed_ips", Security, Server, false,
+    SECURITY_ALLOWED_IPS = "security.allowed_ips", Security, Server, true,
         "Allowed IP ranges",
         "Only these address ranges can connect, separated by commas; empty allows all.",
         Kind::Text { max_chars: 4000 }, DefaultValue::Text("");
-    SECURITY_BLOCKED_IPS = "security.blocked_ips", Security, Server, false,
+    SECURITY_BLOCKED_IPS = "security.blocked_ips", Security, Server, true,
         "Blocked IP ranges",
         "These address ranges cannot connect, separated by commas.",
         Kind::Text { max_chars: 4000 }, DefaultValue::Text("");
@@ -398,7 +398,7 @@ settings! {
         "Failed sign-in limit",
         "Failed sign-ins allowed from one source in an hour.",
         Kind::Number { min: 1, max: 1000, unit: Unit::Count }, DefaultValue::Number(10);
-    SECURITY_NOTIFICATION_TEXT = "security.notification_text", Security, Client, false,
+    SECURITY_NOTIFICATION_TEXT = "security.notification_text", Security, Client, true,
         "Notification text",
         "How much of a message a notification shows.",
         Kind::Choice(NOTIFICATION), DefaultValue::Text("sender");
@@ -406,7 +406,7 @@ settings! {
         "Lowest privacy level",
         "Private makes every app relay calls and skip previews and automatic downloads.",
         Kind::Choice(PRIVACY), DefaultValue::Text("standard");
-    SECURITY_PAD_MESSAGES = "security.pad_messages", Security, Client, false,
+    SECURITY_PAD_MESSAGES = "security.pad_messages", Security, Client, true,
         "Pad message sizes",
         "Apps round message sizes up so length tells less.",
         Kind::Flag, DefaultValue::Flag(true);
@@ -418,6 +418,10 @@ settings! {
         "Keep server-readable history",
         "Days the server keeps messages in server-readable channels.",
         Kind::Number { min: 1, max: 3650, unit: Unit::Days }, DefaultValue::Number(365);
+    RETENTION_JOIN_REQUEST_DAYS = "retention.join_request_days", Retention, Server, true,
+        "Keep unanswered join requests",
+        "Days until a request to join, or to add a device, that no admin answered is deleted.",
+        Kind::Number { min: 1, max: 365, unit: Unit::Days }, DefaultValue::Number(30);
     RETENTION_LAST_SEEN = "retention.last_seen", Retention, Server, true,
         "Store last seen",
         "Remembers when each member was last online.",

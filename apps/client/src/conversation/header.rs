@@ -51,6 +51,7 @@ impl ConversationPane {
             Connection::Online => ("Online".into(), false),
             Connection::Connecting => ("Connecting…".into(), false),
             Connection::Offline => ("Offline".into(), true),
+            Connection::Waiting => ("Waiting for an admin".into(), false),
             Connection::Refused { message } => (message.clone().into(), true),
         };
         div()

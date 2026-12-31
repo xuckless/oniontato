@@ -9,7 +9,7 @@ use rusqlite::params;
 
 use crate::app::App;
 use crate::config::Config;
-use crate::{Error, account, audit, backup, files, policy};
+use crate::{Error, account, audit, backup, files, members, policy};
 
 const EVERY: Duration = Duration::from_secs(60);
 /// An upload not finished by then is given up.
@@ -27,7 +27,11 @@ pub(crate) fn keeps(config: &Config) -> protocol::ServerKeeps {
 }
 
 /// What each retention setting, in days, deletes from one org (`?1`) once older than the cutoff (`?2`).
-const RETENTION: [(&str, &str); 3] = [
+const RETENTION: [(&str, &str); 4] = [
+    (
+        keys::RETENTION_JOIN_REQUEST_DAYS,
+        "DELETE FROM approvals WHERE org_id = ?1 AND created_at < ?2",
+    ),
     (
         keys::RETENTION_UNDELIVERED_DAYS,
         "DELETE FROM mailbox WHERE created_at < ?2 AND device_id IN (SELECT id FROM devices WHERE org_id = ?1)",
@@ -43,7 +47,7 @@ const RETENTION: [(&str, &str); 3] = [
 ];
 
 /// One round of everything.
-pub async fn once(app: &App) -> Result<(), Error> {
+pub async fn once(app: &Arc<App>) -> Result<(), Error> {
     let now = app.now();
     app.db
         .write(move |c| {
@@ -84,6 +88,7 @@ pub async fn once(app: &App) -> Result<(), Error> {
             Ok(())
         })
         .await?;
+    members::remove_expired_guests(app).await?;
     files::sweep(app).await?;
     audit::prune(app).await?;
     backup::run_if_due(app).await

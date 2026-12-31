@@ -81,6 +81,13 @@ impl Screen {
         }
     }
 
+    /// Makes the window tall enough for the longest page, the org settings, to show whole.
+    pub fn tall(&mut self) {
+        self.cx.simulate_resize(size(px(WIDE), px(6000.)));
+        // Two frames, not `draw`: time passing would let a toast expire in the middle of a test.
+        self.frames(2);
+    }
+
     pub fn close(mut self) {
         self.cx.update(|window, _| window.remove_window());
         self.cx.run_until_parked();

@@ -23,6 +23,9 @@ impl RenderOnce for CallBanner {
             return div().into_any_element();
         };
         let account = state.accounts.iter().find(|a| a.id == call.account);
+        if account.is_some_and(|a| state.needs_pin(a)) {
+            return div().into_any_element();
+        }
         let from = account.and_then(|a| a.conversations.iter().find(|c| c.id == call.conversation));
         let mut words = format!(
             "Incoming {} call · {} · {}",

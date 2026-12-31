@@ -596,7 +596,8 @@ fn chunks(size: u64) -> Result<u32, Error> {
         .map_err(|_| Error::Invalid("This file is too large."))
 }
 
-/// Fetches the small files of a new message without being asked, unless the person or the org wants Private.
+/// Fetches the small files of a new message without being asked: not at the Private level, not for an account that
+/// leaves no trace, and not while the org is waiting for a PIN.
 pub(crate) fn auto_download(
     ctx: &Ctx,
     conversation: Id,
@@ -604,13 +605,15 @@ pub(crate) fn auto_download(
     attachments: &[protocol::Attachment],
 ) {
     let Some(account) = ctx.me() else { return };
-    let private = ctx.state().settings.privacy == Privacy::Private
-        || account.policy.text(keys::SECURITY_MIN_PRIVACY) == "private";
+    let state = ctx.state();
+    let held_back = state.privacy(&account) == Privacy::Private
+        || account.session_only
+        || state.needs_pin(&account);
     let most = account
         .policy
         .number(keys::FILES_AUTO_DOWNLOAD_MAX_BYTES)
         .cast_unsigned();
-    if private || most == 0 || !account.policy.flag(keys::FILES_ENABLED) {
+    if held_back || most == 0 || !account.policy.flag(keys::FILES_ENABLED) {
         return;
     }
     for file in attachments

@@ -149,6 +149,9 @@ fn retention(policy: &Policy) -> Vec<String> {
         .collect()
 }
 
+/// Said where a PIN is set.
+pub const PIN_KEEPS: &str = "A PIN keeps someone at this computer out of the app. It encrypts nothing more than is already encrypted on disk, and a forgotten PIN can't be recovered.";
+
 /// What deleting an account does, and what it leaves.
 pub const DELETE_ACCOUNT: &str = "The org's server erases your profile, your files, your messages in server-readable channels and what waits for your devices, and this device deletes what it holds of the org. Your username stays taken, the org's record of changes may still name you, what others received stays with them, and the server's backups may hold your data for a while. This can't be undone.";
 

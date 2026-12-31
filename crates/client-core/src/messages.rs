@@ -493,7 +493,10 @@ async fn deliver(
         let content = protocol::Content::decode(bytes).map_err(|_| Error::Protocol)?;
         send.epoch = epoch;
         send.ciphertext = ctx
-            .crypto(|core| core.encrypt(conversation.0, &content))?
+            .crypto(|core| {
+                core.set_padding(ctx.me().is_none_or(|me| ctx.state().pads(&me)));
+                core.encrypt(conversation.0, &content)
+            })?
             .into();
     }
     let body = client_frame::Body::SendMessage(send);
@@ -574,8 +577,11 @@ async fn incoming(ctx: &Ctx, event: protocol::Event, live: bool) -> Result<(), E
             .read(Table::Seqs, &numbered(conversation, event.seq))?
             .is_some();
     let said = |sender, content| Stored::new(sender, event.seq, event.sent_at, content);
+    let readable = || Chat::load(&ctx.db, conversation).map(|chat| chat.server_readable());
     match body {
         event::Body::MlsMessage(_) | event::Body::Readable(_) if known => {}
+        // In an encrypted conversation it could only come from the server itself.
+        event::Body::Readable(_) if !readable()? => return Err(Error::Protocol),
         event::Body::MlsMessage(bytes) => {
             let (sender, content) = match listed(ctx, conversation, |core| {
                 core.decrypt(conversation.0, &bytes)

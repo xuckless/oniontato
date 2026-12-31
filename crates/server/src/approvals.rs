@@ -67,7 +67,7 @@ struct Request {
     created_at: i64,
 }
 
-const COLUMNS: &str = "id, user_id, username, display_name, account_key, device_id, cert, device_name, platform, created_at";
+const COLUMNS: &str = "id, user_id, username, display_name, account_key, device_id, device_key, cert, device_name, platform, created_at";
 
 impl Request {
     fn read(row: &Row<'_>) -> rusqlite::Result<Self> {
@@ -79,11 +79,12 @@ impl Request {
                 display_name: row.get(3)?,
                 account_key: row.get(4)?,
                 device: row.get(5)?,
-                cert: row.get(6)?,
-                device_name: row.get(7)?,
-                platform: row.get(8)?,
+                device_key: row.get(6)?,
+                cert: row.get(7)?,
+                device_name: row.get(8)?,
+                platform: row.get(9)?,
             },
-            created_at: row.get(9)?,
+            created_at: row.get(10)?,
         })
     }
 
@@ -119,7 +120,7 @@ pub(crate) fn insert(
     }
     c.execute(
         &format!(
-            "INSERT INTO approvals ({COLUMNS}, org_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)"
+            "INSERT INTO approvals ({COLUMNS}, org_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)"
         ),
         params![
             random::<16>()?,
@@ -128,6 +129,7 @@ pub(crate) fn insert(
             who.display_name,
             who.account_key,
             who.device,
+            who.device_key,
             who.cert,
             who.device_name,
             who.platform,

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use oniontato_admin_api::{MemberChange, MemberRow, member_change};
 use oniontato_policy::{DAY_MS, Policy, keys};
-use oniontato_protocol::{self as protocol, ErrorCode, ModerationAction, Role, server_frame};
+use oniontato_protocol::{self as protocol, ErrorCode, ModerationAction, Role, server_frame, sign};
 use rusqlite::{Connection, OptionalExtension, Row, ToSql, params};
 
 use crate::app::{App, random};
@@ -29,6 +29,8 @@ const IMAGES: [(&[u8], usize, &[u8]); 3] = [
     (b"RIFF", 8, b"WEBP"),
 ];
 const AVATAR_MAX: usize = 512 * 1024;
+/// Members in one reply.
+const MOST: usize = 300;
 
 pub(crate) fn role_from(value: i32) -> Role {
     ROLES
@@ -179,7 +181,7 @@ impl UserRow {
             user_id: self.id.to_vec().into(),
             username: self.username.clone(),
             display_name: self.display_name.clone(),
-            account_key: self.account_key.clone().into(),
+            account_id: sign::id(&self.account_key).to_vec().into(),
             role: self.role as i32,
             joined_at: self.joined_at,
             online: presence && app.registry.online(&self.id),
@@ -213,6 +215,7 @@ pub(crate) struct Newcomer {
     pub display_name: String,
     pub account_key: Vec<u8>,
     pub device: [u8; 32],
+    pub device_key: Vec<u8>,
     pub cert: Vec<u8>,
     pub device_name: String,
     pub platform: i32,
@@ -428,12 +431,12 @@ pub async fn list_members(app: &Arc<App>, s: &Session, req: protocol::ListMember
     }
     let limit = match req.limit {
         0 => 100,
-        limit => limit.min(500),
+        limit => limit.min(MOST as u32),
     } as usize;
     // Asked for by id, all of them are answered.
     let limit = limit.max(req.user_ids.len());
-    if req.user_ids.len() > 500 {
-        return Err(Error::too_large("At most 500 members at once."));
+    if req.user_ids.len() > MOST {
+        return Err(Error::too_large("At most 300 members at once."));
     }
     let (org, viewer, role) = (s.org, s.user, s.role);
     let mut rows = app

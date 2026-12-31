@@ -22,7 +22,6 @@ base64.workspace = true
 bytes.workspace = true
 chacha20poly1305.workspace = true
 clap.workspace = true
-ed25519-dalek.workspace = true
 env_logger.workspace = true
 fs2.workspace = true
 futures.workspace = true

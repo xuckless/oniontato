@@ -12,7 +12,7 @@ message Hello {
 }
 message Challenge {
   bytes server_nonce = 1;
-  bytes server_key = 2;       // Ed25519; must equal the key pinned from the invite
+  bytes server_key = 2;       // public key (crate::sign, as every key here); its id must equal the one pinned from the invite
   bytes org_id = 3;
   bytes tls_cert_sha256 = 4;  // of the certificate this server serves; empty when TLS ends elsewhere or there is none
   bytes signature = 5;        // context SERVER_HELLO
@@ -52,7 +52,10 @@ message Register {
   string client_version = 9;
   bytes accepted_rules = 10;  // SHA-256 of OrgInfo.rules, when there are any
 }
-message DeviceCert { bytes device_id = 1; bytes cert = 2; }  // context DEVICE_CERT
+// An id is the hash of a public key (32 bytes). `cert`: the account's signature over the org and the id, context
+// DEVICE_CERT. `key`: the device's public key, whose hash `device_id` is; a signed-in device certifying another leaves it
+// out, and the server fills in the one LinkOpen gave.
+message DeviceCert { bytes device_id = 1; bytes cert = 2; bytes key = 3; }
 message Session {
   string token = 1;
   int64 expires_at = 2;
@@ -73,7 +76,7 @@ message Member {
   bytes user_id = 1;
   string username = 2;
   string display_name = 3;
-  bytes account_key = 4;
+  bytes account_id = 4;       // of the account key, which is what gets pinned
   Role role = 5;
   int64 joined_at = 6;
   bool online = 7;
@@ -124,7 +127,7 @@ message InviteLink {
   repeated string addresses = 1;  // origins, tried in order: "https://chat.example.com"
   string org = 2;
   string code = 3;
-  bytes server_key = 4;
+  bytes server_key = 4;       // the id of the server's key: the link stays short, and the key itself comes with the Challenge
 }
 
 message Setting {
@@ -150,12 +153,12 @@ message SignOut {}  // ends the session and removes this device
 
 // Linking. The new device opens a link and shows LinkPayload as a QR or paste code; a signed-in device certifies it
 // and seals LinkBundle to it with HPKE (X-Wing, HKDF-SHA256, ChaCha20Poly1305, info LINK, aad link_id).
-message LinkOpen { bytes link_id = 1; bytes device_id = 2; string device_name = 3; Platform platform = 4; }
+message LinkOpen { bytes link_id = 1; bytes device_id = 2; string device_name = 3; Platform platform = 4; bytes device_key = 5; }
 message LinkOpened { int64 expires_at = 1; }
 message LinkPayload {
   repeated string addresses = 1;
   string org = 2;
-  bytes server_key = 3;
+  bytes server_key = 3;       // its id
   bytes link_id = 4;
   bytes hpke_key = 5;
   bytes device_id = 6;
@@ -169,7 +172,7 @@ message LinkBundle {
   bytes org_id = 4;
   repeated KnownKey known = 5;  // so the server can't introduce the new device to other keys
 }
-message KnownKey { bytes user_id = 1; bytes account_key = 2; bool verified = 3; }
+message KnownKey { bytes user_id = 1; bytes account_id = 2; bool verified = 3; }
 message LinkOffer { bytes link_id = 1; DeviceCert device = 2; SealedBox bundle = 3; }  // reply: Device
 message LinkOffered { bytes link_id = 1; SealedBox bundle = 2; }                      // push to the new device
 

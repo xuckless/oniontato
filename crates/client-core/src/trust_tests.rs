@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use oniontato_crypto::{Core, MemberDevice};
 use oniontato_policy::{Policy, Value, keys};
-use oniontato_protocol::{self as protocol, client_frame, prost::Message as _, server_frame};
+use oniontato_protocol::{self as protocol, client_frame, prost::Message as _, server_frame, sign};
 use tokio::sync::{mpsc, watch};
 
 use crate::{
@@ -43,6 +43,7 @@ fn listed(core: &Core) -> MemberDevice {
         device: Some(protocol::DeviceCert {
             cert: core.device_cert_for(&me.device_id).unwrap().into(),
             device_id: me.device_id.into(),
+            key: me.device_key.into(),
         }),
     }
 }
@@ -50,7 +51,7 @@ fn listed(core: &Core) -> MemberDevice {
 fn member(of: &MemberDevice) -> protocol::Member {
     protocol::Member {
         user_id: of.user_id.clone(),
-        account_key: of.account_key.clone(),
+        account_id: sign::id(&of.account_key).to_vec().into(),
         username: "someone".into(),
         ..Default::default()
     }
@@ -76,6 +77,8 @@ struct Server {
     packages: Vec<(Vec<u8>, Vec<u8>)>,
     welcomed: Vec<Vec<u8>>,
     epoch: u64,
+    /// Devices in one reply; 0: all of them.
+    page: usize,
     /// How many members each lookup asked for.
     asked: Vec<usize>,
     /// The size of each message sent.
@@ -87,12 +90,24 @@ impl Server {
         use client_frame::Body as C;
         use server_frame::Body as S;
         match body {
-            C::GetConversationDevices(_) => S::ConversationDevices(protocol::ConversationDevices {
-                conversation_id: ROOM.0.to_vec().into(),
-                devices: self.devices.clone(),
-                epoch: self.epoch,
-                former: self.former.clone(),
-            }),
+            C::GetConversationDevices(get) => {
+                let id = |one: &MemberDevice| one.device.as_ref().unwrap().device_id.clone();
+                let mut devices = self.devices.clone();
+                let mut more = false;
+                if self.page > 0 {
+                    devices.sort_by_key(id);
+                    devices.retain(|one| id(one) > get.after);
+                    more = devices.len() > self.page;
+                    devices.truncate(self.page);
+                }
+                S::ConversationDevices(protocol::ConversationDevices {
+                    conversation_id: ROOM.0.to_vec().into(),
+                    devices,
+                    epoch: self.epoch,
+                    former: self.former.clone(),
+                    more,
+                })
+            }
             C::ListMembers(list) => {
                 self.asked.push(list.user_ids.len());
                 S::Members(protocol::Members {
@@ -530,6 +545,16 @@ async fn members_are_looked_up_a_page_at_a_time() {
 }
 
 #[tokio::test]
+async fn a_device_list_that_takes_several_replies_is_read_whole() {
+    let scene = Scene::new("warn");
+    scene.server.lock().unwrap().page = 1;
+    let listed = vec![scene.me.clone(), scene.ben.clone()];
+    scene.lets_in(listed).await.0.unwrap();
+    let list = conversations::devices(&scene.ctx, ROOM).await.unwrap();
+    assert_eq!(list.devices.len(), 2);
+}
+
+#[tokio::test]
 async fn a_device_stays_its_owners() {
     let scene = Scene::new("warn");
     let list = vec![scene.me.clone(), scene.ben.clone()];
@@ -544,6 +569,7 @@ async fn a_device_stays_its_owners() {
                 .unwrap()
                 .into(),
             device_id: id(&scene.ben).into(),
+            key: scene.ben.device.as_ref().unwrap().key.clone(),
         }),
         ..scene.me.clone()
     };

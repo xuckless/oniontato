@@ -13,7 +13,6 @@ workspace = true
 
 [dependencies]
 oniontato-protocol.workspace = true
-ed25519-dalek.workspace = true
 getrandom.workspace = true
 log.workspace = true
 rustls.workspace = true

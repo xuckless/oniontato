@@ -140,10 +140,11 @@ fn secrets(database: &Path) -> Vec<(&'static str, Vec<u8>)> {
     }
     for (key, sealed) in table(&db, "crypto") {
         let plain = unseal(&key, &sealed);
-        // The account's and the device's records start with their private seed, field 1.
+        // The account's and the device's records start with their private seeds, field 1: Ed25519's, then ML-DSA's.
         if key == b"core/account" || key == b"core/device" {
-            assert_eq!(plain[..2], [0x0a, 32]);
-            found.push(("a private key", plain[2..34].to_vec()));
+            assert_eq!(plain[..2], [0x0a, 64]);
+            let seeds = plain[2..66].chunks(32);
+            found.extend(seeds.map(|seed| ("a private key", seed.to_vec())));
         }
         if plain.len() >= 24 {
             found.push(("a crypto record", plain));

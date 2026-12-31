@@ -57,7 +57,7 @@ message LeaveConversation { bytes conversation_id = 1; }                        
 message DeleteConversation { bytes conversation_id = 1; }                                               // reply: Ack
 
 // Every active device of every member: what the MLS group's leaves must become.
-message GetConversationDevices { bytes conversation_id = 1; }
+message GetConversationDevices { bytes conversation_id = 1; bytes after = 2; }  // after: the last device id received
 message ConversationDevices {
   message One { bytes user_id = 1; bytes account_key = 2; DeviceCert device = 3; }
   bytes conversation_id = 1;
@@ -65,6 +65,7 @@ message ConversationDevices {
   uint64 epoch = 3;
   // Those that are no longer listed but were when a commit was accepted: a device catching up meets them.
   repeated One former = 4;
+  bool more = 5;              // too many for one message: ask again, after the highest device id
 }
 
 // MLS delivery. The server orders commits and never sees inside them. A device whose member list differs from the group

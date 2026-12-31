@@ -499,7 +499,7 @@ async fn tunnel(app: Arc<App>, relay: String, options: Options, slots: Arc<Semap
         set(&app, Way::Relay, Reach::Connecting(Ack {}));
         let config = TunnelConfig {
             relay: relay.clone(),
-            server_key: app.key.signing_key().clone(),
+            server_key: app.key.clone(),
             name: name.clone(),
         };
         let client = Client::connect_with(config, options.clone());

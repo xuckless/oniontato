@@ -1,10 +1,9 @@
 //! The account's lifecycle: creating it, or linking this device to one.
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use ed25519_dalek::{Signer as _, SigningKey};
 use oniontato_protocol::{
     Challenge, DeviceCert, KnownKey, LinkBundle, LinkOffer, LinkOffered, LinkPayload, SealedBox,
-    context,
+    context, sign,
 };
 use openmls::prelude::{
     HpkeAeadType, HpkeCiphertext, HpkeConfig, HpkeKdfType, HpkeKemType, OpenMlsCrypto as _,
@@ -16,8 +15,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 use crate::{
     Core, Error, Result,
     identity::{
-        challenge_parts, new_seed, safety_number, sign_device_cert, signed_input, signing_key,
-        verifying_key,
+        challenge_parts, keys, new_key_seed, new_seed, safety_number, sign_device_cert, signed,
     },
     random,
 };
@@ -105,8 +103,11 @@ pub struct Identity {
     /// Empty, with `username`, until [`Core::set_account_info`].
     pub user_id: Vec<u8>,
     pub username: String,
+    /// The public key, as the server has it.
     pub account_key: Vec<u8>,
     pub device_id: Vec<u8>,
+    /// The public key `device_id` is the hash of.
+    pub device_key: Vec<u8>,
 }
 
 /// For `Register`.
@@ -120,6 +121,8 @@ pub struct NewAccount {
 pub struct LinkStart {
     pub link_id: [u8; 16],
     pub device_id: Vec<u8>,
+    /// For `LinkOpen`: the public key `device_id` is the hash of.
+    pub device_key: Vec<u8>,
     /// Show as a QR code and as text.
     pub code: String,
 }
@@ -131,10 +134,6 @@ fn valid_username(name: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'.')
 }
 
-fn public(key: &SigningKey) -> Vec<u8> {
-    key.verifying_key().to_bytes().to_vec()
-}
-
 impl Core {
     fn step(&mut self, step: Step) -> Result<()> {
         if let Some(next) = self.stage.next(step)? {
@@ -144,11 +143,9 @@ impl Core {
     }
 
     /// Present while linking too, so the new device can open a link.
-    pub(crate) fn device_key(&self) -> Result<SigningKey> {
+    pub(crate) fn device_keys(&self) -> Result<sign::Keys> {
         match &self.stage {
-            Stage::Linking { device, .. } | Stage::Member { device, .. } => {
-                signing_key(&device.seed)
-            }
+            Stage::Linking { device, .. } | Stage::Member { device, .. } => keys(&device.seed),
             Stage::Empty => Err(Error::State("no device key")),
         }
     }
@@ -171,17 +168,18 @@ impl Core {
         Ok(Some(Identity {
             user_id: account.user_id.clone(),
             username: account.username.clone(),
-            account_key: public(&signing_key(&account.seed)?),
-            device_id: public(&self.device_key()?),
+            account_key: keys(&account.seed)?.public().to_vec(),
+            device_id: self.device_keys()?.id().to_vec(),
+            device_key: self.device_keys()?.public().to_vec(),
         }))
     }
 
     /// New account and device keys for the org.
     pub fn create_account(&mut self, org_id: [u8; 16]) -> Result<NewAccount> {
-        let (device_seed, seed) = (new_seed()?, new_seed()?);
-        let device_id = public(&signing_key(&device_seed[..])?);
-        let account = signing_key(&seed[..])?;
-        let cert = sign_device_cert(&account, &org_id, &device_id)?;
+        let (device_seed, seed) = (new_key_seed()?, new_key_seed()?);
+        let device = keys(&device_seed[..])?;
+        let account = keys(&seed[..])?;
+        let cert = sign_device_cert(&account, &org_id, &device.id())?;
         self.step(Step::Enroll(
             DeviceRecord {
                 seed: device_seed.to_vec(),
@@ -194,10 +192,11 @@ impl Core {
             },
         ))?;
         Ok(NewAccount {
-            account_key: public(&account),
+            account_key: account.public().to_vec(),
             device: DeviceCert {
-                device_id: device_id.into(),
+                device_id: device.id().to_vec().into(),
                 cert: cert.into(),
+                key: device.public().to_vec().into(),
             },
         })
     }
@@ -231,23 +230,21 @@ impl Core {
         if self.account().is_ok_and(|account| account.org_id != org_id) {
             return Err(Error::Crypto("the server names another org"));
         }
-        let input = signed_input(
+        let server = sign::id(server_key);
+        signed(
+            &self.device_keys()?,
             context::AUTH,
-            &[server_key, org_id, client_nonce, server_nonce],
-        );
-        Ok(self.device_key()?.sign(&input).to_bytes().to_vec())
+            &[&server, org_id, client_nonce, server_nonce],
+        )
     }
 
     pub fn device_cert_for(&self, device_id: &[u8]) -> Result<Vec<u8>> {
         let account = self.account()?;
-        sign_device_cert(&signing_key(&account.seed)?, &account.org_id, device_id)
+        sign_device_cert(&keys(&account.seed)?, &account.org_id, device_id)
     }
 
-    pub fn safety_number(&self, their_account_key: &[u8]) -> Result<String> {
-        safety_number(
-            &public(&signing_key(&self.account()?.seed)?),
-            their_account_key,
-        )
+    pub fn safety_number(&self, their_account_id: &[u8]) -> Result<String> {
+        safety_number(&keys(&self.account()?.seed)?.id(), their_account_id)
     }
 
     /// New device: makes its keys and the code to show. Replaces a pending link.
@@ -255,11 +252,12 @@ impl Core {
         &mut self,
         addresses: Vec<String>,
         org: String,
-        server_key: &[u8],
+        server_id: &[u8],
         device_name: String,
     ) -> Result<LinkStart> {
-        let seed = new_seed()?;
-        let device_id = public(&signing_key(&seed[..])?);
+        let seed = new_key_seed()?;
+        let device = keys(&seed[..])?;
+        let device_id = device.id().to_vec();
         let link_id = random::<16>()?;
         let keys = self
             .provider
@@ -269,7 +267,7 @@ impl Core {
         let payload = LinkPayload {
             addresses,
             org,
-            server_key: server_key.to_vec().into(),
+            server_key: server_id.to_vec().into(),
             link_id: link_id.to_vec().into(),
             hpke_key: keys.public.clone().into(),
             device_id: device_id.clone().into(),
@@ -291,6 +289,7 @@ impl Core {
         Ok(LinkStart {
             link_id,
             device_id,
+            device_key: device.public().to_vec(),
             code,
         })
     }
@@ -312,10 +311,10 @@ impl Core {
         if payload.link_id.len() != 16
             || payload.hpke_key.len() != LINK_KEY
             || payload.server_key.len() != 32
+            || payload.device_id.len() != 32
         {
             return Err(Error::InvalidInput("link code field lengths"));
         }
-        verifying_key(&payload.device_id)?;
         Ok(payload)
     }
 
@@ -326,7 +325,7 @@ impl Core {
         if account.user_id.is_empty() {
             return Err(Error::State("account info not set yet"));
         }
-        if payload.device_id[..] == public(&self.device_key()?) {
+        if payload.device_id[..] == self.device_keys()?.id() {
             return Err(Error::InvalidInput("cannot link this device to itself"));
         }
         let cert = self.device_cert_for(&payload.device_id)?;
@@ -354,6 +353,7 @@ impl Core {
             device: Some(DeviceCert {
                 device_id: payload.device_id,
                 cert: cert.into(),
+                key: Default::default(),
             }),
             bundle: Some(SealedBox {
                 enc: Vec::<u8>::from(sealed.kem_output).into(),
@@ -401,7 +401,7 @@ impl Core {
         {
             return Err(Error::InvalidInput("link bundle account info"));
         }
-        signing_key(&bundle.account_secret)?;
+        keys(&bundle.account_secret)?;
         let device = device.clone();
         self.step(Step::Enroll(
             device,

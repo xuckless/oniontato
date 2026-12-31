@@ -741,15 +741,15 @@ pub async fn run(app: &App) -> Result<BackupRow, Error> {
         let partial = folder.join(format!("{file}.partial"));
         let done = folder.join(&file);
         let packed = pack(&data_dir, &blobs, &database, &info, key, &partial);
-        std::fs::remove_file(&database)?;
+        persist(|| std::fs::remove_file(&database))?;
         if let Err(error) = packed {
             // It may not have been made.
             let _ = std::fs::remove_file(&partial);
             return Err(error);
         }
-        std::fs::rename(partial, &done)?;
+        persist(|| std::fs::rename(&partial, &done))?;
         for old in rows(&folder)?.into_iter().skip(keep) {
-            std::fs::remove_file(folder.join(old.file))?;
+            persist(|| std::fs::remove_file(folder.join(&old.file)))?;
         }
         Ok(BackupRow {
             at,

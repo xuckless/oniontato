@@ -175,6 +175,7 @@ impl ServerCertVerifier for Verifier {
 fn tls(accepts: Accepts) -> Result<ClientConfig, Error> {
     // The same provider as the installed one: its first key exchange is post-quantum.
     let provider = Arc::new(aws_lc_rs::default_provider());
+    #[allow(unused_mut)]
     let mut store = RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
     };

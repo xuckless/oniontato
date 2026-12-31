@@ -147,28 +147,29 @@ impl Server {
     }
 }
 
+/// A client's engine over this folder, as a restart finds it.
 pub struct Person {
     pub client: Client,
-    _dir: TempDir,
+    pub dir: TempDir,
     pub name: &'static str,
 }
 
 impl Person {
     /// Where the client keeps its databases and downloads.
     pub fn dir(&self) -> &Path {
-        self._dir.path()
+        self.dir.path()
     }
 
     pub fn new(name: &'static str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         Self {
             client: Self::client(dir.path()),
-            _dir: dir,
+            dir,
             name,
         }
     }
 
-    fn client(dir: &Path) -> Client {
+    pub fn client(dir: &Path) -> Client {
         Client::start(ClientConfig {
             data_dir: dir.to_owned(),
             storage_key: [7; 32],
@@ -179,7 +180,7 @@ impl Person {
     /// Ends this app and starts it again on the same data.
     pub async fn restart(&mut self) {
         let mut old = self.client.changes();
-        self.client = Self::client(self._dir.path());
+        self.client = Self::client(self.dir.path());
         // The old engine has let go of the data once its changes end.
         tokio::time::timeout(PATIENCE, async { while old.next().await.is_some() {} })
             .await
@@ -214,6 +215,8 @@ impl Person {
             link,
             username: self.name.into(),
             display_name: self.name.into(),
+            rules: String::new(),
+            session_only: false,
         });
         self.until("joining", |s| {
             s.accounts

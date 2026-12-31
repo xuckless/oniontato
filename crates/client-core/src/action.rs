@@ -10,6 +10,12 @@ use crate::{
     state::{ConversationKind, LocalSettings, OrgPage, Role, Route},
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Picture {
+    Icon,
+    Banner,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
     Go(Route),
@@ -24,11 +30,16 @@ pub enum Action {
         link: String,
         username: String,
         display_name: String,
+        /// The rules the person was shown and accepted; empty when there were none.
+        rules: String,
+        /// Nothing of this account is written to disk, and it ends when the app closes.
+        session_only: bool,
     },
     CancelJoin,
     /// This device wants into an existing account; `invite` is any link of the org or its address and slug.
     StartLink {
         invite: String,
+        session_only: bool,
     },
     ReadLinkCode {
         account: AccountId,
@@ -36,6 +47,18 @@ pub enum Action {
     },
     ApproveLink,
     CancelLink,
+
+    // The app lock
+    /// Sets or changes the PIN; an empty `new` removes it.
+    SetPin {
+        old: String,
+        new: String,
+    },
+    /// "Lock and clear": closes every connection and drops what was decrypted.
+    Lock,
+    Unlock {
+        pin: String,
+    },
 
     /// Everything inside one org.
     Org(AccountId, OrgAction),
@@ -157,6 +180,10 @@ pub enum OrgAction {
     },
     Kick(Id),
     Ban(Id),
+    SetCustomRole {
+        member: Id,
+        role: Id,
+    },
 
     // Org
     CreateInvite {
@@ -165,7 +192,26 @@ pub enum OrgAction {
         role: Option<Role>,
     },
     ForgetInviteLink,
+    /// A link without an invite, for orgs that take people without one. Shown as `new_invite_link`.
+    ShareLink,
     RevokeInvite(Id),
+    AnswerJoinRequest {
+        request: Id,
+        accept: bool,
+    },
+    /// The owner: `role` None makes a new one.
+    SaveCustomRole {
+        role: Option<Id>,
+        name: String,
+        base: Role,
+        grants: Vec<String>,
+    },
+    DeleteCustomRole(Id),
+    /// Admins; an empty image takes the picture away.
+    SetOrgPicture {
+        picture: Picture,
+        image: Vec<u8>,
+    },
     ChangePolicy(Vec<(String, Value)>),
     RevokeDevice(Vec<u8>),
 

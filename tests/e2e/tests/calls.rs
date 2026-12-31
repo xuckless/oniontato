@@ -487,6 +487,8 @@ impl Caller {
                 c.kind == ConversationKind::Direct && c.members.contains(&id)
             })
             .await;
+        // The other side can be welcomed before this one has heard that its own commit was taken.
+        self.knows(direct).await;
         other.knows(direct).await;
         self.open(direct);
         other.open(direct);
@@ -1065,6 +1067,7 @@ async fn second_device(host: &Host, first: &Caller) -> Caller {
     person.client.media(engines.factory());
     person.client.send(Action::StartLink {
         invite: host.server.invite("home").await,
+        session_only: false,
     });
     let code = person
         .until("the link code", |s| match &s.link {

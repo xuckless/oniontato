@@ -3,7 +3,8 @@
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::{Signer as _, SigningKey};
 use oniontato_protocol::{
-    Challenge, DeviceCert, LinkBundle, LinkOffer, LinkOffered, LinkPayload, SealedBox, context,
+    Challenge, DeviceCert, KnownKey, LinkBundle, LinkOffer, LinkOffered, LinkPayload, SealedBox,
+    context,
 };
 use openmls::prelude::{
     HpkeAeadType, HpkeCiphertext, HpkeConfig, HpkeKdfType, HpkeKemType, OpenMlsCrypto as _,
@@ -224,6 +225,9 @@ impl Core {
         client_nonce: &[u8; 32],
     ) -> Result<Vec<u8>> {
         let (server_key, org_id, server_nonce) = challenge_parts(challenge)?;
+        if self.account().is_ok_and(|account| account.org_id != org_id) {
+            return Err(Error::Crypto("the server names another org"));
+        }
         let input = signed_input(
             context::AUTH,
             &[server_key, org_id, client_nonce, server_nonce],
@@ -312,8 +316,8 @@ impl Core {
         Ok(payload)
     }
 
-    /// Existing device: certifies the new one and seals the account to it.
-    pub fn link_approve(&self, code: &str) -> Result<LinkOffer> {
+    /// Existing device: certifies the new one and seals the account to it, with the other members' keys as `known` here.
+    pub fn link_approve(&self, code: &str, known: Vec<KnownKey>) -> Result<LinkOffer> {
         let payload = Self::link_parse(code)?;
         let account = self.account()?;
         if account.user_id.is_empty() {
@@ -328,6 +332,7 @@ impl Core {
             user_id: account.user_id.clone().into(),
             username: account.username.clone(),
             org_id: account.org_id.clone().into(),
+            known,
         };
         let plain = Zeroizing::new(bundle.encode_to_vec());
         let sealed = self
@@ -354,8 +359,13 @@ impl Core {
         })
     }
 
-    /// New device: opens the bundle from `LinkOffered`.
-    pub fn link_finish(&mut self, offered: &LinkOffered) -> Result<Identity> {
+    /// New device: opens the bundle from `LinkOffered`, for the org whose server was greeted. Also returns the member
+    /// keys the other device knows.
+    pub fn link_finish(
+        &mut self,
+        offered: &LinkOffered,
+        org_id: [u8; 16],
+    ) -> Result<(Identity, Vec<KnownKey>)> {
         let Stage::Linking { device, link } = &self.stage else {
             return Err(Error::State("no pending link"));
         };
@@ -383,7 +393,7 @@ impl Core {
         let bundle =
             LinkBundle::decode(plain.as_slice()).map_err(|_| Error::InvalidInput("link bundle"))?;
         if bundle.user_id.len() != 16
-            || bundle.org_id.len() != 16
+            || bundle.org_id[..] != org_id
             || !valid_username(&bundle.username)
         {
             return Err(Error::InvalidInput("link bundle account info"));
@@ -399,6 +409,7 @@ impl Core {
                 org_id: bundle.org_id.to_vec(),
             },
         ))?;
-        self.identity()?.ok_or(Error::State("no account"))
+        let identity = self.identity()?.ok_or(Error::State("no account"))?;
+        Ok((identity, bundle.known))
     }
 }

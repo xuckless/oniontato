@@ -113,6 +113,10 @@ fn every_route_renders_in_every_state(cx: &mut TestAppContext) {
                 link: "l".into(),
                 org_name: "Farm".into(),
                 address: "a".into(),
+                rules: String::new(),
+                welcome: String::new(),
+                waits: false,
+                problem: None,
             },
             Join::Working,
             Join::Failed {

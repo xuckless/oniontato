@@ -1,7 +1,7 @@
 //! Rate limits: fixed windows counted in memory, keyed by a limit's name and an address or account id.
 
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::Error;
@@ -62,8 +62,21 @@ impl Default for Rates {
     }
 }
 
-/// Above this many counters the finished windows are dropped.
+/// Above this many counters the finished windows are dropped; then again at twice what was left.
 const SWEEP_AT: usize = 4096;
+
+/// Whom an address stands for: an IPv6 user has a whole /64 to pick from.
+fn source(address: IpAddr) -> IpAddr {
+    match address.to_canonical() {
+        IpAddr::V6(v6) => Ipv6Addr::from_bits(v6.to_bits() & !u128::from(u64::MAX)).into(),
+        v4 => v4,
+    }
+}
+
+/// The key of a limit on addresses.
+pub fn subject(address: IpAddr) -> Vec<u8> {
+    source(address).to_string().into_bytes()
+}
 
 struct Window {
     ends: i64,
@@ -73,6 +86,7 @@ struct Window {
 #[derive(Default)]
 struct State {
     windows: HashMap<(&'static str, Vec<u8>), Window>,
+    sweep_at: usize,
     connections: HashMap<IpAddr, u32>,
 }
 
@@ -114,8 +128,9 @@ impl Limits {
         cost: u32,
     ) -> Result<(), Error> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.windows.len() >= SWEEP_AT {
+        if state.windows.len() >= state.sweep_at.max(SWEEP_AT) {
             state.windows.retain(|_, window| window.ends > now);
+            state.sweep_at = 2 * state.windows.len();
         }
         let window = state.windows.entry((name, key.to_vec())).or_insert(Window {
             ends: now + rate.window_ms,
@@ -136,6 +151,7 @@ impl Limits {
 
     /// A slot for one socket from `address`, freed when dropped.
     pub fn connect(&self, address: IpAddr) -> Result<ConnectionSlot, Error> {
+        let address = source(address);
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let open = state.connections.entry(address).or_insert(0);
         if *open >= self.rates.connections_per_address {
@@ -203,5 +219,18 @@ mod tests {
         assert!(limits.connect(address).is_err());
         drop(first);
         assert!(limits.connect(address).is_ok());
+    }
+
+    #[test]
+    fn a_source_is_an_ipv4_address_or_an_ipv6_network() {
+        for (a, b, same) in [
+            ("10.0.0.1", "10.0.0.2", false),
+            ("10.0.0.1", "::ffff:10.0.0.1", true),
+            ("2001:db8::1", "2001:db8::ffff:1", true),
+            ("2001:db8::1", "2001:db8:0:1::1", false),
+        ] {
+            let [a, b] = [a, b].map(|address| subject(address.parse().unwrap()));
+            assert_eq!(a == b, same);
+        }
     }
 }

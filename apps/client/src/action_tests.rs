@@ -34,6 +34,10 @@ fn name(action: &Action) -> &'static str {
         A::ReadLinkCode { .. } => "ReadLinkCode",
         A::ApproveLink => "ApproveLink",
         A::CancelLink => "CancelLink",
+        // No screen draws these yet, so they have no row in `ALL`.
+        A::SetPin { .. } => "SetPin",
+        A::Lock => "Lock",
+        A::Unlock { .. } => "Unlock",
         A::Org(_, org) => match org {
             O::Open(_) => "Open",
             O::Reconnect => "Reconnect",
@@ -79,6 +83,13 @@ fn name(action: &Action) -> &'static str {
             // The core sends it itself after `ChangeSettings`: it has no control.
             O::UseCallDevices => "UseCallDevices",
             O::CaptureCall { .. } => "CaptureCall",
+            // No screen draws these yet either.
+            O::SetCustomRole { .. } => "SetCustomRole",
+            O::ShareLink => "ShareLink",
+            O::AnswerJoinRequest { .. } => "AnswerJoinRequest",
+            O::SaveCustomRole { .. } => "SaveCustomRole",
+            O::DeleteCustomRole(_) => "DeleteCustomRole",
+            O::SetOrgPicture { .. } => "SetOrgPicture",
             // The core sends it itself for small files: it has no control.
             O::AutoDownload { .. } => "AutoDownload",
             // TODO: these three have no control yet; each joins `ALL` with the one that sends it.
@@ -156,6 +167,10 @@ fn every_action_has_a_control(cx: &mut TestAppContext) {
             link: "oniontato://join/x".into(),
             org_name: "Farm".into(),
             address: "farm".into(),
+            rules: String::new(),
+            welcome: String::new(),
+            waits: false,
+            problem: None,
         },
         ..welcome()
     };
@@ -319,7 +334,17 @@ fn every_action_has_a_control(cx: &mut TestAppContext) {
     let mut sent = BTreeSet::new();
     for (row, (state, steps)) in rows.into_iter().enumerate() {
         // A window of its own, so no view keeps what the last row did.
+        let long = matches!(
+            &state.route,
+            Route::Org {
+                page: OrgPage::OrgSettings,
+                ..
+            }
+        );
         let mut screen = open(cx, state, WIDE);
+        if long {
+            screen.tall();
+        }
         let mut seen: Vec<Action> = screen.taken();
         steps.iter().for_each(|step| screen.act(step));
         seen.extend(screen.taken());

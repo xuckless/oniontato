@@ -4,27 +4,16 @@
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use oniontato_protocol::{self as protocol, client_frame, server_frame};
-use tokio::time::{interval, timeout};
+use tokio::time::timeout;
 
 use crate::{
-    AccountId,
-    ctx::{Ctx, Error, now, random, reply},
+    Id, conversations,
+    ctx::{Ctx, Error, now, reply},
     event::{Emit, Event},
-    join::{self, Facts},
+    join::{self, Begun, Facts, Joined},
     net,
     state::Link,
 };
-
-/// An account that isn't finished leaves nothing on disk, also when the attempt is cancelled.
-struct Unfinished(Option<(PathBuf, AccountId)>);
-
-impl Drop for Unfinished {
-    fn drop(&mut self) {
-        if let Some((dir, account)) = self.0.take() {
-            join::remove(&dir, account);
-        }
-    }
-}
 
 /// New device: shows the code, waits for another device's offer and writes the account to disk.
 pub(crate) async fn start(
@@ -32,17 +21,19 @@ pub(crate) async fn start(
     key: [u8; 32],
     invite: String,
     device_name: String,
+    session_only: bool,
     emit: Emit,
-) -> Result<AccountId, Error> {
-    let account = AccountId(random()?);
+) -> Result<Joined, Error> {
     let say = |link| emit.send(Event::Link(link));
     let result = async {
         let to = join::invite(&invite)?;
-        let mut unfinished = Unfinished(Some((dir.clone(), account)));
-        let (db, mut core) = join::open(&dir, &key, account)?;
+        let mut begun = Begun::new(&dir, &key, session_only)?;
         let greeted = net::greet(&to.addresses, &to.org, &to.server_key).await?;
+        let greeted_org = Id::from_slice(&greeted.challenge.org_id)
+            .ok_or(Error::Protocol)?
+            .0;
         let mut socket = greeted.socket;
-        let started = core.link_start(
+        let started = begun.core.link_start(
             to.addresses.clone(),
             to.org.clone(),
             &to.server_key,
@@ -64,27 +55,18 @@ pub(crate) async fn start(
         });
 
         let left = Duration::from_millis(u64::try_from(opened.expires_at - now()).unwrap_or(0));
-        let offered = timeout(left, async {
-            let mut ping = interval(net::PING);
-            loop {
-                tokio::select! {
-                    frame = socket.receive() => {
-                        if let Some(server_frame::Body::LinkOffered(offered)) = frame?.body {
-                            return Ok::<_, Error>(offered);
-                        }
-                    }
-                    _ = ping.tick() => {
-                        socket.send(client_frame::Body::Ping(protocol::Ping {})).await?;
-                    }
-                }
-            }
-        })
-        .await
-        .map_err(|_| Error::Invalid("The code has expired."))??;
+        let offered = socket.pushed(|body| match body {
+            server_frame::Body::LinkOffered(offered) => Some(offered),
+            _ => None,
+        });
+        let offered = timeout(left, offered)
+            .await
+            .map_err(|_| Error::Invalid("The code has expired."))??;
         say(Link::Working);
 
-        let identity = core.link_finish(&offered)?;
-        db.persist(&mut core)?;
+        let (identity, known) = begun.core.link_finish(&offered, greeted_org)?;
+        conversations::keep_known(&begun.db, known)?;
+        begun.db.persist(&mut begun.core)?;
         let org = greeted.challenge.org.unwrap_or_default();
         Facts {
             addresses: to.addresses,
@@ -96,9 +78,8 @@ pub(crate) async fn start(
             device_id: identity.device_id,
             ..Facts::default()
         }
-        .save(&db)?;
-        unfinished.0 = None;
-        Ok(account)
+        .save(&begun.db)?;
+        Ok(begun.done())
     }
     .await;
     if result.is_ok() {
@@ -132,7 +113,8 @@ pub(crate) async fn read_code(ctx: Arc<Ctx>, code: String) -> Result<(), Error> 
 
 pub(crate) async fn approve(ctx: Arc<Ctx>, code: String) -> Result<(), Error> {
     let sent = async {
-        let offer = ctx.crypto(|core| core.link_approve(&code))?;
+        let known = conversations::known_keys(&ctx.db)?;
+        let offer = ctx.crypto(|core| core.link_approve(&code, known))?;
         ctx.conn.request(client_frame::Body::LinkOffer(offer)).await
     };
     let next = match sent.await {

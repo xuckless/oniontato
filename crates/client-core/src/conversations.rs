@@ -1,7 +1,11 @@
 //! Conversations and members: what the server says, what only this device knows, and the MLS group behind each.
 
 use oniontato_crypto::MemberDevice;
-use oniontato_protocol::{self as protocol, client_frame, prost::Message as _};
+use oniontato_policy::keys;
+use oniontato_protocol::{
+    self as protocol, client_frame,
+    prost::{Message as _, bytes::Bytes},
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -15,6 +19,8 @@ use crate::{
 };
 
 const MEMBERS_PAGE: u32 = 200;
+/// As many as fit in one frame, with room to spare.
+const KNOWN_KEYS: usize = 10_000;
 /// By wire value, from `ROLE_GUEST` = 1.
 const ROLES: [Role; 5] = [
     Role::Guest,
@@ -47,9 +53,13 @@ fn kind(wire: i32) -> ConversationKind {
 #[derive(Serialize, Deserialize)]
 pub(crate) struct StoredMember {
     pub wire: Vec<u8>,
-    pub key_changed: bool,
-    #[serde(default)]
+    /// The account key this person is held to: the first one seen, until the person here checks another. The server
+    /// can't change it, so it can't pass off a device of its own as theirs.
+    pub key: Vec<u8>,
+    /// `key` was compared with them, out of band.
     pub verified: bool,
+    /// Not in the org any more. Kept, or the server could bring them back with another key.
+    pub removed: bool,
 }
 
 impl StoredMember {
@@ -58,16 +68,18 @@ impl StoredMember {
         Some(Member {
             id: Id::from_slice(&wire.user_id)?,
             role: role(wire.role),
+            trust: match (wire.account_key == self.key, self.verified) {
+                (false, _) => Trust::KeyChanged,
+                (true, true) => Trust::Verified,
+                (true, false) => Trust::Unverified,
+            },
             username: wire.username,
             display_name: wire.display_name,
             online: wire.online,
             last_seen_at: wire.last_seen_at,
             suspended: wire.suspended,
-            trust: match (self.key_changed, self.verified) {
-                (true, _) => Trust::KeyChanged,
-                (false, true) => Trust::Verified,
-                (false, false) => Trust::Unverified,
-            },
+            custom_role: Id::from_slice(&wire.custom_role_id),
+            leaves_at: (wire.leaves_at > 0).then_some(wire.leaves_at),
             ..Member::default()
         })
     }
@@ -86,27 +98,85 @@ pub(crate) fn stored_member(db: &Db, user: &[u8]) -> Result<Option<StoredMember>
     db.read(Table::Members, user)?.map(|b| json(&b)).transpose()
 }
 
-/// Stores a member, remembering if their account key ever changed; a change ends their verification.
+/// Stores a member as the server now describes them, held to the key they were first seen with.
 pub(crate) fn keep_member(db: &Db, member: &protocol::Member) -> Result<Option<Member>, Error> {
     let old = stored_member(db, &member.user_id)?;
-    let changed = old.as_ref().is_some_and(|old| {
-        protocol::Member::decode(old.wire.as_slice())
-            .is_ok_and(|w| w.account_key != member.account_key)
-    });
+    let (key, verified) = old.map_or_else(
+        || (member.account_key.to_vec(), false),
+        |old| (old.key, old.verified),
+    );
     let stored = StoredMember {
         wire: member.encode_to_vec(),
-        key_changed: changed || old.as_ref().is_some_and(|old| old.key_changed),
-        verified: !changed && old.is_some_and(|old| old.verified),
+        key,
+        verified,
+        removed: false,
     };
     stored.save(db, &member.user_id)?;
     Ok(stored.view())
+}
+
+/// The keys this device holds members to, for a device being linked.
+pub(crate) fn known_keys(db: &Db) -> Result<Vec<protocol::KnownKey>, Error> {
+    db.scan(Table::Members)?
+        .into_iter()
+        .take(KNOWN_KEYS)
+        .map(|row| {
+            let stored: StoredMember = json(&row.value)?;
+            Ok(protocol::KnownKey {
+                user_id: row.key.into(),
+                account_key: stored.key.into(),
+                verified: stored.verified,
+            })
+        })
+        .collect()
+}
+
+/// On a new device, what the linking one knew. The members show once the server lists them, held to these keys.
+pub(crate) fn keep_known(db: &Db, known: Vec<protocol::KnownKey>) -> Result<(), Error> {
+    for one in known {
+        let wire = protocol::Member {
+            user_id: one.user_id.clone(),
+            account_key: one.account_key.clone(),
+            ..Default::default()
+        };
+        let stored = StoredMember {
+            wire: wire.encode_to_vec(),
+            key: one.account_key.to_vec(),
+            verified: one.verified,
+            removed: true,
+        };
+        stored.save(db, &one.user_id)?;
+    }
+    Ok(())
+}
+
+/// With `security.key_change` on "block", nothing more is said where someone's key is in doubt.
+pub(crate) fn may_speak(ctx: &Ctx, conversation: Id) -> Result<(), Error> {
+    let Some(me) = ctx.me() else { return Ok(()) };
+    let doubted = || {
+        let members = me.conversations.iter().find(|c| c.id == conversation);
+        members.is_some_and(|c| {
+            c.members
+                .iter()
+                .filter_map(|m| me.members.get(m))
+                .any(|m| m.trust == Trust::KeyChanged)
+        })
+    };
+    if me.policy.text(keys::SECURITY_KEY_CHANGE) == "block" && doubted() {
+        return Err(Error::Invalid(
+            "Someone's key here has changed. Compare safety numbers with them before writing.",
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn members(db: &Db) -> Result<Vec<Member>, Error> {
     Ok(db
         .scan(Table::Members)?
         .iter()
-        .filter_map(|row| json::<StoredMember>(&row.value).ok()?.view())
+        .filter_map(|row| json::<StoredMember>(&row.value).ok())
+        .filter(|stored| !stored.removed)
+        .filter_map(|stored| stored.view())
         .collect())
 }
 
@@ -119,14 +189,38 @@ pub(crate) fn members_changed(ctx: &Ctx, members: &[protocol::Member]) -> Result
     Ok(())
 }
 
+/// Members by id: people one shares a conversation with are answered whatever the directory shows.
+async fn fetch_these(ctx: &Ctx, user_ids: &[Bytes]) -> Result<Vec<protocol::Member>, Error> {
+    let mut found = Vec::new();
+    // The server refuses more than 500 at once.
+    for ids in user_ids.chunks(MEMBERS_PAGE as usize) {
+        let list = protocol::ListMembers {
+            user_ids: ids.to_vec(),
+            ..Default::default()
+        };
+        let members = reply!(
+            ctx.conn
+                .request(client_frame::Body::ListMembers(list))
+                .await?,
+            Members
+        )?
+        .members;
+        members_changed(ctx, &members)?;
+        found.extend(members);
+    }
+    Ok(found)
+}
+
 /// Every member, page by page.
 pub(crate) async fn fetch_members(ctx: &Ctx) -> Result<(), Error> {
     let mut after = Vec::new();
+    let mut here = Vec::new();
     loop {
         let list = protocol::ListMembers {
             query: String::new(),
             limit: MEMBERS_PAGE,
             after_user_id: after.into(),
+            ..Default::default()
         };
         let page = reply!(
             ctx.conn
@@ -135,15 +229,33 @@ pub(crate) async fn fetch_members(ctx: &Ctx) -> Result<(), Error> {
             Members
         )?;
         members_changed(ctx, &page.members)?;
+        here.extend(page.members.iter().map(|m| Bytes::clone(&m.user_id)));
         match page.members.last() {
             Some(last) if page.more => after = last.user_id.to_vec(),
-            _ => return Ok(()),
+            _ => break,
         }
     }
+    // Who was here before and isn't listed has left, unless the directory only hides them.
+    let known: Vec<Bytes> = members(&ctx.db)?
+        .iter()
+        .map(|m| Bytes::from(m.id.0.to_vec()))
+        .filter(|id| !here.contains(id))
+        .collect();
+    let found = fetch_these(ctx, &known).await?;
+    for id in known
+        .iter()
+        .filter(|id| !found.iter().any(|m| m.user_id == **id))
+    {
+        member_removed(ctx, id)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn member_removed(ctx: &Ctx, user: &[u8]) -> Result<(), Error> {
-    ctx.db.remove(Table::Members, user)?;
+    if let Some(mut stored) = stored_member(&ctx.db, user)? {
+        stored.removed = true;
+        stored.save(&ctx.db, user)?;
+    }
     if let Some(id) = Id::from_slice(user) {
         ctx.emit.change(ctx.account, Change::MemberRemoved(id));
     }
@@ -242,10 +354,32 @@ pub(crate) fn all(ctx: &Ctx) -> Result<Vec<Conversation>, Error> {
         .collect()
 }
 
+/// What a conversation is never changes, whatever the server says: it could otherwise make an encrypted one readable,
+/// or put a third person into a direct one.
+fn consistent(old: Option<&protocol::Conversation>, new: &protocol::Conversation) -> bool {
+    use protocol::{ConversationKind::Channel, ConversationKind::Direct, Protection::E2ee};
+    let direct = new.kind() == Direct;
+    let same = old.is_none_or(|old| {
+        old.kind == new.kind
+            && old.protection == new.protection
+            && (!direct
+                || old.member_ids.len() < 2
+                || new.member_ids.iter().all(|m| old.member_ids.contains(m)))
+    });
+    same && (new.protection() == E2ee || new.kind() == Channel)
+        && (!direct || new.member_ids.len() <= 2)
+}
+
 /// Takes the server's description, then brings the MLS group in line with it.
 pub(crate) async fn upsert(ctx: &Ctx, wire: protocol::Conversation) -> Result<Id, Error> {
     let id = Id::from_slice(&wire.conversation_id).ok_or(Error::Protocol)?;
-    let mut chat = Chat::load(&ctx.db, id).unwrap_or_default();
+    let old = Chat::load(&ctx.db, id).ok();
+    if !consistent(old.as_ref().map(Chat::wire).as_ref(), &wire) {
+        return Err(Error::Invalid(
+            "The server tried to change what a conversation is. Nothing was sent.",
+        ));
+    }
+    let mut chat = old.unwrap_or_default();
     chat.wire = wire.encode_to_vec();
     chat.save(ctx, id)?;
     reconcile(ctx, id).await?;
@@ -292,8 +426,8 @@ pub(crate) async fn sync(ctx: &Ctx) -> Result<(), Error> {
     Ok(())
 }
 
-/// Whether the account key the server names for this device's owner is the one we hold for them. A key that changed may
-/// go on as the org's setting says. None: a member we don't know yet.
+/// Whether the account key the server names for this device's owner is the one we hold them to. None: a member we
+/// don't know yet.
 fn owner_known(
     ctx: &Ctx,
     own_key: &[u8],
@@ -306,13 +440,7 @@ fn owner_known(
     let Some(stored) = stored_member(&ctx.db, &device.user_id)? else {
         return Ok(None);
     };
-    let known = protocol::Member::decode(stored.wire.as_slice())
-        .is_ok_and(|m| m.account_key == device.account_key);
-    let blocked = stored.key_changed
-        && ctx
-            .me()
-            .is_some_and(|a| a.policy.text(oniontato_policy::keys::SECURITY_KEY_CHANGE) == "block");
-    Ok(Some(known && !blocked))
+    Ok((!stored.removed).then_some(stored.key[..] == device.account_key[..]))
 }
 
 /// The devices the server lists, each checked to belong to a member as we know them: otherwise the server could put a
@@ -333,20 +461,31 @@ pub(crate) async fn devices(ctx: &Ctx, id: Id) -> Result<protocol::ConversationD
         .ok_or(Error::Invalid("This device has no account."))?;
     let me = Id::from_slice(&identity.user_id).ok_or(Error::Protocol)?;
     let check = |device| owner_known(ctx, &identity.account_key, me, device);
+    // Everyone listed must be shown in the conversation, so nobody listens in unseen.
+    let shown = Chat::load(&ctx.db, id)?.wire().member_ids;
     // Someone who just joined may be listed before we hear of them.
-    if list
-        .devices
-        .iter()
-        .map(check)
-        .collect::<Result<Vec<_>, _>>()?
-        .contains(&None)
-    {
-        fetch_members(ctx).await?;
-    }
+    let mut unknown = Vec::new();
     for device in &list.devices {
-        if check(device)? != Some(true) {
+        if check(device)?.is_none() {
+            unknown.push(device.user_id.clone());
+        }
+    }
+    if !unknown.is_empty() {
+        unknown.dedup();
+        fetch_these(ctx, &unknown).await?;
+    }
+    let mut listed = std::collections::BTreeSet::new();
+    for device in &list.devices {
+        let device_id = &device.device.as_ref().ok_or(Error::Protocol)?.device_id;
+        let owner = ctx.db.read(Table::Devices, device_id)?;
+        if check(device)? != Some(true)
+            || !shown.contains(&device.user_id)
+            // A device is one person's, for good.
+            || !listed.insert(device_id)
+            || owner.is_some_and(|owner| owner[..] != device.user_id[..])
+        {
             return Err(Error::Invalid(
-                "A member's key is not the one this device knows. Compare safety numbers.",
+                "The server listed a device that does not belong to a member as this device knows them. It was kept out.",
             ));
         }
     }
@@ -439,7 +578,7 @@ pub(crate) async fn reconcile(ctx: &Ctx, id: Id) -> Result<(), Error> {
     Chat::load(&ctx.db, id)?.save(ctx, id)
 }
 
-fn ids(list: &[Id]) -> Vec<protocol::prost::bytes::Bytes> {
+fn ids(list: &[Id]) -> Vec<Bytes> {
     list.iter().map(|id| id.0.to_vec().into()).collect()
 }
 
@@ -454,7 +593,7 @@ pub(crate) async fn handle(ctx: &Ctx, action: OrgAction) -> Result<(), Error> {
     if !ctx.conn.online() && !matches!(action, OrgAction::Mute { .. }) {
         return Err(Error::Offline);
     }
-    let id = |id: Id| protocol::prost::bytes::Bytes::from(id.0.to_vec());
+    let id = |id: Id| Bytes::from(id.0.to_vec());
     let open = |conversation| {
         ctx.emit.change(ctx.account, Change::Open(conversation));
         messages::open(ctx, conversation)
@@ -476,7 +615,19 @@ pub(crate) async fn handle(ctx: &Ctx, action: OrgAction) -> Result<(), Error> {
                         member_ids: ids(&[user]),
                         ..Default::default()
                     };
-                    change(ctx, client_frame::Body::CreateConversation(create)).await?
+                    let conversation = reply!(
+                        ctx.conn
+                            .request(client_frame::Body::CreateConversation(create))
+                            .await?,
+                        Conversation
+                    )?;
+                    // It opens under this person's name: it must be theirs.
+                    if conversation.kind() != protocol::ConversationKind::Direct
+                        || !conversation.member_ids.iter().any(|m| m[..] == user.0)
+                    {
+                        return Err(Error::Protocol);
+                    }
+                    upsert(ctx, conversation).await?
                 }
             };
             open(found)?;

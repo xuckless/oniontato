@@ -13,7 +13,7 @@ use oniontato_policy::{Value, keys};
 use oniontato_ui_kit::text::READABLE_WARNING;
 use parallax::gpui::{self, TestAppContext};
 
-use crate::testing::{NARROW, WIDE, open};
+use crate::testing::{Core as _, NARROW, WIDE, open};
 
 type Condition = fn(&mut Account);
 

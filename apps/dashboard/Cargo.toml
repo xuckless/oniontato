@@ -29,5 +29,6 @@ serde_json.workspace = true
 rustix.workspace = true
 
 [dev-dependencies]
+oniontato-ui-kit = { workspace = true, features = ["test-support"] }
 parallax = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true

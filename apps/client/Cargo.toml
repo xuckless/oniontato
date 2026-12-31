@@ -32,5 +32,6 @@ log.workspace = true
 qrcode.workspace = true
 
 [dev-dependencies]
+oniontato-ui-kit = { workspace = true, features = ["test-support"] }
 parallax = { workspace = true, features = ["test-support"] }
 oniontato-client-core = { workspace = true, features = ["fixtures"] }

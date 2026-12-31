@@ -22,7 +22,7 @@ use parallax::gpui::{self, TestAppContext, VisualTestContext};
 use super::{Cue, Engine, captures, follow, window};
 use crate::{
     app_tests::{at, home},
-    testing::{Screen, WIDE, open, open_view},
+    testing::{Core as _, Screen, WIDE, open, open_view},
 };
 
 /// An engine that only remembers what is being watched.

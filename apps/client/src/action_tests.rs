@@ -14,6 +14,7 @@ use crate::{
     app_tests::{at, home},
     call::tests::{call_window, in_call},
     testing::{
+        Core as _,
         Step::{self, *},
         WIDE, open,
     },

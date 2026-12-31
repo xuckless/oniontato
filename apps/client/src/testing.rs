@@ -24,6 +24,18 @@ use crate::{app::Main, conversation, shell, store};
 pub const WIDE: f32 = 1100.;
 pub const NARROW: f32 = 500.;
 
+/// One thing a person does, for tables of them.
+pub enum Step {
+    Click(&'static str),
+    RightClick(&'static str),
+    Type(&'static str),
+    Press(&'static str),
+    /// Turns the wheel over the thing so named: positive goes to older.
+    Wheel(&'static str, f32),
+    /// The topmost so named: in a dialog.
+    Over(&'static str),
+}
+
 pub struct Screen {
     pub cx: VisualTestContext,
 }
@@ -99,8 +111,16 @@ impl Screen {
         let mut words: Vec<String> = self
             .nodes()
             .iter()
-            .filter_map(|node| node.label().or(node.value()).map(str::to_owned))
+            .flat_map(|node| [node.label().or(node.value()), node.description()])
+            .flatten()
+            .map(str::to_owned)
             .collect();
+        // What a field holds, beside its name.
+        words.extend(
+            self.nodes()
+                .iter()
+                .filter_map(|node| node.value().map(str::to_owned)),
+        );
         let drawn = self.cx.update(|window, _| texts(window));
         words.extend(drawn.iter().map(|text| text.text().to_owned()));
         words
@@ -191,6 +211,17 @@ impl Screen {
             panic!("nothing named {name:?} on top: {:#?}", self.words());
         };
         self.click_bounds(bounds.x0, bounds.y0, bounds.x1, bounds.y1);
+    }
+
+    pub fn act(&mut self, step: &Step) {
+        match *step {
+            Step::Click(on) => self.click(on),
+            Step::RightClick(on) => self.right_click(on),
+            Step::Type(text) => self.type_text(text),
+            Step::Press(keys) => self.press(keys),
+            Step::Over(on) => self.click_over(on),
+            Step::Wheel(on, by) => self.wheel(on, by),
+        }
     }
 
     pub fn taken(&mut self) -> Vec<Action> {

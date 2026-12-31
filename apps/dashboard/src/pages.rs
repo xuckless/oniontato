@@ -777,19 +777,28 @@ impl Dashboard {
             Data::Channels(channels) => return self.channels(slug, channels, window, cx),
             Data::Config(config) => self.server_settings(config, cx),
             Data::Policy(_) => {
-                let changed = self.changes.clone();
                 let path = format!("orgs/{slug}/policy");
                 let mut body: Vec<AnyElement> = self
                     .form
                     .iter()
                     .map(|form| form.clone().into_any_element())
                     .collect();
+                // Not a `cx.listener`: the form reports into the dashboard, which mustn't be borrowed meanwhile.
+                let (dashboard, form) = (cx.entity(), self.form.clone());
                 body.push(
                     Button::new("save-policy", "Save changes")
-                        .disabled(changed.is_empty())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.act(change(Method::PUT, path.clone(), changed.clone()), cx);
-                        }))
+                        .on_click(move |_, window, cx| {
+                            // What is still being typed belongs to the save: a click need not leave its field.
+                            if let Some(form) = &form {
+                                form.update(cx, |form, cx| form.commit_all(window, cx));
+                            }
+                            dashboard.update(cx, |this, cx| {
+                                if !this.changes.is_empty() {
+                                    let changed = this.changes.clone();
+                                    this.act(change(Method::PUT, path.clone(), changed), cx);
+                                }
+                            });
+                        })
                         .into_any_element(),
                 );
                 body

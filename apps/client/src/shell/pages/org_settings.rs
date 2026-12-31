@@ -12,13 +12,20 @@ use crate::store;
 
 pub struct OrgSettingsPage {
     account: AccountId,
-    /// The form and the values it was made from: new values make a new form.
+    /// The form, and the last values the org sent it.
     form: Option<(Arc<Policy>, Entity<PolicyForm>)>,
     _state: Subscription,
 }
 
 impl OrgSettingsPage {
     pub fn new(account: AccountId, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        // Going to another page drops this one with its fields, so no field hears that it was left.
+        cx.on_release_in(window, |page, window, cx| {
+            if let Some((_, form)) = &page.form {
+                form.update(cx, |form, cx| form.commit_all(window, cx));
+            }
+        })
+        .detach();
         Self {
             account,
             form: None,
@@ -38,22 +45,24 @@ impl Render for OrgSettingsPage {
             )
             .into_any_element();
         };
-        if self
-            .form
-            .as_ref()
-            .is_none_or(|(values, _)| *values != account.policy)
-        {
-            let id = account.id;
-            let values = (*account.policy).clone();
-            let form = cx.new(|_| {
-                PolicyForm::new(values, move |key, value, _, cx| {
-                    store::send(
-                        Action::Org(id, OrgAction::ChangePolicy(vec![(key.to_owned(), value)])),
-                        cx,
-                    )
-                })
-            });
-            self.form = Some((account.policy.clone(), form));
+        match &mut self.form {
+            Some((values, form)) if *values != account.policy => {
+                *values = account.policy.clone();
+                let new = (*account.policy).clone();
+                form.update(cx, |form, cx| form.update(new, window, cx));
+            }
+            Some(_) => {}
+            None => {
+                let id = account.id;
+                let values = (*account.policy).clone();
+                let form = cx.new(|_| {
+                    PolicyForm::new(values, move |key, value, _, cx| {
+                        let changes = vec![(key.to_owned(), value)];
+                        store::send(Action::Org(id, OrgAction::ChangePolicy(changes)), cx)
+                    })
+                });
+                self.form = Some((account.policy.clone(), form));
+            }
         }
         let body = self
             .form

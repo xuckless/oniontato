@@ -12,20 +12,11 @@ use parallax::gpui::{self, TestAppContext};
 
 use crate::{
     app_tests::{at, home},
-    testing::{WIDE, open},
+    testing::{
+        Step::{self, *},
+        WIDE, open,
+    },
 };
-
-enum Step {
-    Click(&'static str),
-    RightClick(&'static str),
-    Type(&'static str),
-    Press(&'static str),
-    /// Turns the wheel over the thing so named: positive goes to older.
-    Wheel(&'static str, f32),
-    /// The topmost so named: in a dialog.
-    Over(&'static str),
-}
-use Step::*;
 
 /// The variant's name. A new variant doesn't compile until it has one, and the test fails until it has a row.
 fn name(action: &Action) -> &'static str {
@@ -309,16 +300,7 @@ fn every_action_has_a_control(cx: &mut TestAppContext) {
         // A window of its own, so no view keeps what the last row did.
         let mut screen = open(cx, state, WIDE);
         let mut seen: Vec<Action> = screen.taken();
-        for step in steps {
-            match step {
-                Click(on) => screen.click(on),
-                RightClick(on) => screen.right_click(on),
-                Type(text) => screen.type_text(text),
-                Press(keys) => screen.press(keys),
-                Over(on) => screen.click_over(on),
-                Wheel(on, by) => screen.wheel(on, by),
-            }
-        }
+        steps.iter().for_each(|step| screen.act(step));
         seen.extend(screen.taken());
         assert!(!seen.is_empty(), "row {row} sent nothing");
         sent.extend(seen.iter().map(name));

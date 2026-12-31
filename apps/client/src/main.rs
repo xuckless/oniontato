@@ -5,6 +5,8 @@ mod app;
 mod app_tests;
 mod call;
 mod conversation;
+#[cfg(test)]
+mod form_tests;
 mod shell;
 mod store;
 #[cfg(test)]

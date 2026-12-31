@@ -36,3 +36,10 @@ qrcode.workspace = true
 oniontato-ui-kit = { workspace = true, features = ["test-support"] }
 parallax = { workspace = true, features = ["test-support"] }
 oniontato-client-core = { workspace = true, features = ["fixtures"] }
+
+# macOS ends an app that asks for the microphone or the camera without saying why.
+[package.metadata.parallax.apple.info_plist]
+NSMicrophoneUsageDescription = "Oniontato uses the microphone in calls."
+NSCameraUsageDescription = "Oniontato uses the camera in video calls."
+NSLocalNetworkUsageDescription = "Oniontato connects calls straight to people on the same network."
+CFBundleURLTypes = [{ CFBundleURLName = "com.oniontato.oniontato", CFBundleURLSchemes = ["oniontato"] }]

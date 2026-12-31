@@ -350,11 +350,6 @@ fn own(app: &App) -> Vec<String> {
 
 /// Says the owner's own addresses work only once one of them has led back here.
 async fn test_own(app: Arc<App>) {
-    let programs = app.tunnels.programs();
-    let http = match asker(programs) {
-        Ok(http) => http,
-        Err(error) => return log::error!("{error}"),
-    };
     let mut failures = 0;
     loop {
         let origins = own(&app);
@@ -363,6 +358,11 @@ async fn test_own(app: Arc<App>) {
             app.tunnels.retest.notified().await;
             continue;
         }
+        let programs = app.tunnels.programs();
+        let http = match asker(programs) {
+            Ok(http) => http,
+            Err(error) => return log::error!("{error}"),
+        };
         let mut problem = None;
         for origin in &origins {
             match answers_at(&http, origin, &app.key.public()).await {

@@ -29,7 +29,7 @@ use crate::{
     features, join, lock, messages,
     net::{Conn, Farewell, Link},
     reducer,
-    state::{self, AppState, Join, LocalSettings, Lock, OrgPage, Privacy, Route},
+    state::{self, AppState, Connection, Join, LocalSettings, Lock, OrgPage, Privacy, Route},
 };
 
 const TYPING_SHOWS: Duration = Duration::from_secs(6);
@@ -398,6 +398,42 @@ impl Engine {
         }
     }
 
+    /// Whether the link is to an org an account here is in: then it only says where the server is now. An account the
+    /// server turned away joins as anyone does.
+    fn readdress(&self, link: &str) -> Result<bool, Error> {
+        // A link that can't be read is the preview's to report.
+        let Ok(to) = join::invite(link) else {
+            return Ok(false);
+        };
+        let mut known = false;
+        for (id, running) in &self.accounts {
+            let connection = {
+                let state = self.publish.borrow();
+                let account = state.accounts.iter().find(|a| a.id == *id);
+                account.map(|a| a.connection.clone())
+            };
+            if matches!(connection, Some(Connection::Refused { .. })) {
+                continue;
+            }
+            let connected = connection == Some(Connection::Online);
+            let Some((org, addresses)) = join::newer(&running.ctx.db, &to, connected)? else {
+                continue;
+            };
+            known = true;
+            let text = if connected {
+                format!("You are already in {org}, and it is connected.")
+            } else {
+                running.ctx.conn.move_to(addresses);
+                format!("You are already in {org}. Trying the address in this link.")
+            };
+            self.emit.send(Event::Notice {
+                text,
+                problem: false,
+            });
+        }
+        Ok(known)
+    }
+
     /// `link`: the linking dialog as it was when the person acted.
     async fn effect(&mut self, action: Action, link: state::Link) -> Result<(), Error> {
         let emit = self.emit.clone();
@@ -428,10 +464,16 @@ impl Engine {
                     self.job(account, OrgAction::UseCallDevices);
                 }
             }
-            Action::OpenInvite { link } => self.attempt(async move {
-                let preview = join::preview(link, None).await;
-                emit.send(preview.map_or_else(failed, Event::Join));
-            }),
+            Action::OpenInvite { link } => {
+                if self.readdress(&link)? {
+                    emit.send(Event::Join(Join::Idle));
+                } else {
+                    self.attempt(async move {
+                        let preview = join::preview(link, None).await;
+                        emit.send(preview.map_or_else(failed, Event::Join));
+                    });
+                }
+            }
             Action::Join {
                 link,
                 username,

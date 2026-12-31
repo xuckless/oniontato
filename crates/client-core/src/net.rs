@@ -258,6 +258,7 @@ pub(crate) struct Conn {
     requests: mpsc::UnboundedSender<Request>,
     live: watch::Receiver<Option<Live>>,
     retry: Arc<Notify>,
+    moved: watch::Sender<Vec<String>>,
 }
 
 /// The socket task's side.
@@ -265,6 +266,8 @@ pub(crate) struct Wire {
     requests: mpsc::UnboundedReceiver<Request>,
     live: watch::Sender<Option<Live>>,
     retry: Arc<Notify>,
+    /// Addresses to go by, told from outside the connection.
+    moved: watch::Receiver<Vec<String>>,
 }
 
 impl Conn {
@@ -272,16 +275,19 @@ impl Conn {
         let (requests, receiver) = mpsc::unbounded_channel();
         let (sender, live) = watch::channel(None);
         let retry = Arc::new(Notify::new());
+        let (moved, told) = watch::channel(Vec::new());
         (
             Self {
                 requests,
                 live,
                 retry: retry.clone(),
+                moved,
             },
             Wire {
                 requests: receiver,
                 live: sender,
                 retry,
+                moved: told,
             },
         )
     }
@@ -348,6 +354,12 @@ impl Conn {
             .as_ref()
             .map(|l| l.address.clone())
             .unwrap_or_default()
+    }
+
+    /// The server is to be looked for at these addresses, now.
+    pub(crate) fn move_to(&self, addresses: Vec<String>) {
+        self.moved.send_replace(addresses);
+        self.reconnect();
     }
 
     pub(crate) fn reconnect(&self) {
@@ -567,6 +579,11 @@ impl Link {
     }
 
     async fn session(&mut self, wire: &mut Wire) -> Result<std::convert::Infallible, Error> {
+        if wire.moved.has_changed().unwrap_or(false) {
+            self.facts
+                .addresses
+                .clone_from(&wire.moved.borrow_and_update());
+        }
         let mut greeted = greet(
             &self.facts.addresses,
             &self.facts.org,

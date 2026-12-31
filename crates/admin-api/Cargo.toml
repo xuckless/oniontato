@@ -12,5 +12,14 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+oniontato-protocol.workspace = true
+prost.workspace = true
 serde.workspace = true
+
+[build-dependencies]
+prost-build = "0.14"
+protox = "0.9"
+
+[dev-dependencies]
+protox = "0.9"
 serde_json.workspace = true

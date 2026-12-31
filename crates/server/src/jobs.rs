@@ -3,13 +3,28 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use oniontato_policy::{DAY_MS, keys};
+use oniontato_policy::{DAY_MS, HOUR_MS, keys};
+use oniontato_protocol as protocol;
 use rusqlite::params;
 
 use crate::app::App;
-use crate::{Error, audit, backup, files, policy};
+use crate::config::Config;
+use crate::{Error, account, audit, backup, files, policy};
 
 const EVERY: Duration = Duration::from_secs(60);
+/// An upload not finished by then is given up.
+const UNFINISHED_UPLOAD_MS: i64 = DAY_MS;
+
+/// What members are told about the retention that is not their org's to set.
+pub(crate) fn keeps(config: &Config) -> protocol::ServerKeeps {
+    protocol::ServerKeeps {
+        // Without a schedule, backups made by hand stay until newer ones push them out.
+        backup_hours: config
+            .backup_every_hours
+            .saturating_mul(config.backup_keep.max(1)),
+        unfinished_upload_hours: u32::try_from(UNFINISHED_UPLOAD_MS / HOUR_MS).unwrap_or(u32::MAX),
+    }
+}
 
 /// What each retention setting, in days, deletes from one org (`?1`) once older than the cutoff (`?2`).
 const RETENTION: [(&str, &str); 3] = [
@@ -38,14 +53,32 @@ pub async fn once(app: &App) -> Result<(), Error> {
                 .collect::<Result<_, _>>()?;
             for org in orgs {
                 let policy = policy::load(c, org)?;
+                // The setting may have said to keep their data when they left.
+                if policy.text(keys::RETENTION_ON_LEAVE) == "erase" {
+                    let left: Vec<[u8; 16]> = c
+                        .prepare(
+                            "SELECT id FROM users WHERE org_id = ?1 AND removed_at IS NOT NULL",
+                        )?
+                        .query_map([org], |row| row.get(0))?
+                        .collect::<Result<_, _>>()?;
+                    for user in left {
+                        account::erase(c, user)?;
+                    }
+                }
                 for (key, delete) in RETENTION {
                     c.execute(delete, params![org, now - policy.number(key) * DAY_MS])?;
                 }
+                if !policy.flag(keys::RETENTION_LAST_SEEN) {
+                    for table in ["users", "devices"] {
+                        let forget =
+                            format!("UPDATE {table} SET last_seen_at = 0 WHERE org_id = ?1");
+                        c.execute(&forget, [org])?;
+                    }
+                }
             }
-            // An upload that was never finished is given up after a day.
             c.execute(
                 "DELETE FROM files WHERE expires_at <= ?1 OR (ready = 0 AND created_at <= ?2)",
-                [now, now - DAY_MS],
+                [now, now - UNFINISHED_UPLOAD_MS],
             )?;
             c.execute("DELETE FROM file_usage WHERE day < ?1", [now / DAY_MS])?;
             Ok(())
@@ -58,6 +91,10 @@ pub async fn once(app: &App) -> Result<(), Error> {
 
 /// Runs [`once`] now and then every minute, for as long as the server runs.
 pub async fn run(app: Arc<App>) {
+    // Before the first backup of this run, so that none under way is taken for a leftover.
+    if let Err(error) = backup::clean_up(&app) {
+        log::error!("{error}");
+    }
     let mut tick = tokio::time::interval(EVERY);
     loop {
         tick.tick().await;

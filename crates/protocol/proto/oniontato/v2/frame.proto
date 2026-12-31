@@ -53,6 +53,11 @@ message ClientFrame {
     JoinCall join_call = 71;
     LeaveCall leave_call = 72;
     CallSignal call_signal = 73;
+    // Files and accounts
+    AbandonFile abandon_file = 100;
+    ExportAccount export_account = 101;
+    DeleteAccount delete_account = 102;
+    TransferTicket transfer_ticket = 103;
   }
 }
 message ServerFrame {
@@ -88,5 +93,7 @@ message ServerFrame {
     FileCreated file_created = 60;
     Call call = 70;                  // reply; also a push when it starts, changes or ends
     CallSignal call_signal = 71;     // push
+    AccountData account_data = 101;
+    Ticket ticket = 102;
   }
 }

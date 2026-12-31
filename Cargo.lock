@@ -5942,6 +5942,10 @@ dependencies = [
 name = "oniontato-admin-api"
 version = "0.2.0"
 dependencies = [
+ "oniontato-protocol",
+ "prost",
+ "prost-build",
+ "protox",
  "serde",
  "serde_json",
 ]
@@ -5954,6 +5958,7 @@ dependencies = [
  "chacha20poly1305 0.10.1",
  "futures",
  "getrandom 0.2.17",
+ "image",
  "log",
  "oniontato-crypto",
  "oniontato-media",
@@ -6006,7 +6011,6 @@ dependencies = [
  "parallax-tray-icon",
  "reqwest",
  "rustix 1.1.7",
- "serde",
  "serde_json",
  "tempfile",
 ]
@@ -6018,6 +6022,7 @@ dependencies = [
  "base64 0.22.1",
  "env_logger",
  "futures",
+ "image",
  "oniontato-admin-api",
  "oniontato-client-core",
  "oniontato-media",
@@ -6028,8 +6033,8 @@ dependencies = [
  "oniontato-tunnel",
  "rcgen",
  "reqwest",
+ "rusqlite",
  "rustls",
- "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "tokio",
@@ -6102,6 +6107,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "bytes",
+ "chacha20poly1305 0.10.1",
  "clap",
  "ed25519-dalek 2.2.0",
  "env_logger",
@@ -6125,6 +6131,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite 0.28.0",
+ "tower",
  "turn",
  "webrtc-util",
 ]

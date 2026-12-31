@@ -47,6 +47,12 @@ message Session {
   bytes device_id = 3;
   Member me = 4;
   repeated Setting policy = 5;
+  ServerKeeps keeps = 6;
+}
+// How long the server keeps what no org setting governs, so that members can see it. Hours.
+message ServerKeeps {
+  uint32 backup_hours = 1;             // backups may hold deleted data this long; 0: until the owner removes them
+  uint32 unfinished_upload_hours = 2;
 }
 
 message Member {
@@ -146,3 +152,29 @@ message ClaimedKeyPackages {
   message One { bytes device_id = 1; bytes key_package = 2; }
   repeated One packages = 1;  // a device with none left is missing
 }
+
+// One's own account. Export answers with what the server holds about it, a frame's worth at a time: the pages,
+// encoded one after another, are one AccountData. Delete leaves the org for good and
+// erases that data; the username stays taken.
+message ExportAccount { uint64 skip = 1; }  // the records already received. Reply: AccountData
+message AccountData {
+  message Device { string name = 1; int64 created_at = 2; int64 last_seen_at = 3; int64 revoked_at = 4; }
+  message Conversation { bytes id = 1; string name = 2; }
+  message File { bytes conversation_id = 1; uint64 stored_bytes = 2; int64 created_at = 3; int64 expires_at = 4; }
+  message Message { bytes conversation_id = 1; int64 sent_at = 2; bytes content = 3; }  // content: a Content
+  message Access { int64 at = 1; string address = 2; }
+  string org = 1;
+  string username = 2;
+  string display_name = 3;
+  Role role = 4;
+  int64 joined_at = 5;
+  int64 last_seen_at = 6;
+  bytes avatar = 7;
+  repeated Device devices = 8;
+  repeated Conversation conversations = 9;
+  repeated File files = 10;
+  repeated Message readable_messages = 11;  // only of server-readable channels: the server can read no others
+  repeated Access access_log = 12;
+  bool more = 13;  // ask again, skipping the records received so far
+}
+message DeleteAccount {}                  // reply: Ack; the socket then closes

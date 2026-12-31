@@ -3,8 +3,10 @@
 use std::sync::Arc;
 
 use oniontato_admin_api::{
-    Certificate, ChannelRow, CreatedInvite, CreatedOrg, MemberChange, MemberRow, NewChannel,
-    NewInvite, NewOrg, OrgPatch, OrgSummary, Reach, ServerConfig,
+    Ack, AutomaticCertificate, CertificateFiles, ChannelRow, CreatedInvite, CreatedOrg,
+    MemberChange, MemberRow, ModerationAction, NewChannel, NewInvite, NewOrg, OrgPatch, OrgSummary,
+    PolicyValues, Role, ServerConfig, member_change, prost::Message, server_config::Certificate,
+    status::Reach,
 };
 use oniontato_policy::{GIB, choices::LOG_LEVELS};
 use oniontato_ui_kit::{
@@ -22,7 +24,6 @@ use parallax::{
 };
 use parallax_system::{Alert, AlertButton, alert};
 use reqwest::Method;
-use serde::Serialize;
 
 use crate::{
     api::{Answer, Api},
@@ -33,27 +34,29 @@ use crate::{
 /// Width of the sidebar.
 const SIDEBAR: f32 = 200.;
 
-/// The roles as the API writes them, lowest first.
-const ROLES: [(&str, &str); 5] = [
-    ("guest", "Guest"),
-    ("member", "Member"),
-    ("moderator", "Moderator"),
-    ("admin", "Admin"),
-    ("owner", "Owner"),
+/// Lowest first.
+const ROLES: [(Role, &str); 5] = [
+    (Role::Guest, "Guest"),
+    (Role::Member, "Member"),
+    (Role::Moderator, "Moderator"),
+    (Role::Admin, "Admin"),
+    (Role::Owner, "Owner"),
 ];
 
-type Fresh = fn() -> Certificate;
+type Fresh = fn() -> Option<Certificate>;
 
 const CERTIFICATES: [(&str, Fresh); 3] = [
-    ("None: this computer, or behind a proxy", || {
-        Certificate::None
+    ("None: this computer, or behind a proxy", || None),
+    ("Automatic (Let's Encrypt)", || {
+        Some(Certificate::Automatic(AutomaticCertificate {
+            contact_email: None,
+        }))
     }),
-    ("Automatic (Let's Encrypt)", || Certificate::Automatic {
-        contact_email: None,
-    }),
-    ("Your own files", || Certificate::Files {
-        cert: String::new(),
-        key: String::new(),
+    ("Your own files", || {
+        Some(Certificate::Files(CertificateFiles {
+            cert: String::new(),
+            key: String::new(),
+        }))
     }),
 ];
 
@@ -96,16 +99,16 @@ const FIELDS: [Field; 12] = [
         id: "contact-email",
         label: "Contact email for the certificate",
         get: |c| match &c.certificate {
-            Certificate::Automatic { contact_email } => {
-                Some(contact_email.clone().unwrap_or_default())
+            Some(Certificate::Automatic(automatic)) => {
+                Some(automatic.contact_email.clone().unwrap_or_default())
             }
             _ => None,
         },
         set: |c, t| {
-            let Certificate::Automatic { contact_email } = &mut c.certificate else {
+            let Some(Certificate::Automatic(automatic)) = &mut c.certificate else {
                 return false;
             };
-            *contact_email = optional(t);
+            automatic.contact_email = optional(t);
             true
         },
     },
@@ -113,14 +116,14 @@ const FIELDS: [Field; 12] = [
         id: "cert",
         label: "Certificate file",
         get: |c| match &c.certificate {
-            Certificate::Files { cert, .. } => Some(cert.clone()),
+            Some(Certificate::Files(files)) => Some(files.cert.clone()),
             _ => None,
         },
         set: |c, t| {
-            let Certificate::Files { cert, .. } = &mut c.certificate else {
+            let Some(Certificate::Files(files)) = &mut c.certificate else {
                 return false;
             };
-            *cert = t.to_owned();
+            files.cert = t.to_owned();
             true
         },
     },
@@ -128,14 +131,14 @@ const FIELDS: [Field; 12] = [
         id: "key",
         label: "Private key file",
         get: |c| match &c.certificate {
-            Certificate::Files { key, .. } => Some(key.clone()),
+            Some(Certificate::Files(files)) => Some(files.key.clone()),
             _ => None,
         },
         set: |c, t| {
-            let Certificate::Files { key, .. } = &mut c.certificate else {
+            let Some(Certificate::Files(files)) = &mut c.certificate else {
                 return false;
             };
-            *key = t.to_owned();
+            files.key = t.to_owned();
             true
         },
     },
@@ -176,23 +179,23 @@ const FIELDS: [Field; 12] = [
     Field {
         id: "backup-folder",
         label: "Backup folder",
-        get: |c| Some(c.backups.folder.clone().unwrap_or_default()),
+        get: |c| Some(c.backup_folder.clone().unwrap_or_default()),
         set: |c, t| {
-            c.backups.folder = optional(t);
+            c.backup_folder = optional(t);
             true
         },
     },
     Field {
         id: "backup-hours",
         label: "Back up every (hours, 0 is never)",
-        get: |c| Some(c.backups.every_hours.to_string()),
-        set: |c, t| number(t, &mut c.backups.every_hours),
+        get: |c| Some(c.backup_every_hours.to_string()),
+        set: |c, t| number(t, &mut c.backup_every_hours),
     },
     Field {
         id: "backup-keep",
-        label: "Backups to keep",
-        get: |c| Some(c.backups.keep.to_string()),
-        set: |c, t| number(t, &mut c.backups.keep),
+        label: "Backups to keep (deleted data stays in them until they are gone)",
+        get: |c| Some(c.backup_keep.to_string()),
+        set: |c, t| number(t, &mut c.backup_keep),
     },
 ];
 
@@ -201,9 +204,10 @@ fn job(run: impl Fn(&Api) -> Answer<Option<String>> + Send + Sync + 'static) -> 
 }
 
 /// A change whose answer is only that it happened.
-fn change(method: Method, path: String, body: impl Serialize + Send + Sync + 'static) -> Job {
+fn change(method: Method, path: String, body: impl Message + 'static) -> Job {
     job(move |api| {
-        api.call::<serde_json::Value>(method.clone(), &path, Some(&body))?;
+        // Whatever the server answers, only that it did it matters.
+        api.call::<Ack>(method.clone(), &path, Some(&body))?;
         Ok(None)
     })
 }
@@ -340,10 +344,10 @@ impl Dashboard {
         };
         let status = &seen.status;
         let reach = match &status.reach {
-            Reach::LocalOnly => "Only this computer and its network".to_owned(),
-            Reach::Connecting => "Connecting".to_owned(),
-            Reach::Online => "Online".to_owned(),
-            Reach::Problem { message } => message.clone(),
+            Some(Reach::LocalOnly(_)) | None => "Only this computer and its network".to_owned(),
+            Some(Reach::Connecting(_)) => "Connecting".to_owned(),
+            Some(Reach::Online(_)) => "Online".to_owned(),
+            Some(Reach::Problem(message)) => message.clone(),
         };
         let facts = [
             ("Reachable", reach),
@@ -413,7 +417,7 @@ impl Dashboard {
                     SharedString::from(format!("delete-{slug}")),
                     "Delete",
                     format!("Delete the org {name} and everything in it?"),
-                    change(Method::DELETE, format!("orgs/{slug}"), ()),
+                    change(Method::DELETE, format!("orgs/{slug}"), Ack {}),
                     cx,
                 ),
             ];
@@ -451,7 +455,7 @@ impl Dashboard {
                     };
                     let run = job(move |api| {
                         let made: CreatedOrg = api.call(Method::POST, "orgs", Some(&new))?;
-                        Ok(Some(made.owner_invite.link))
+                        Ok(made.owner_invite.map(|invite| invite.link))
                     });
                     this.act(run, cx);
                 },
@@ -487,14 +491,14 @@ impl Dashboard {
             let role = choice(
                 Select::new(
                     SharedString::from(format!("role-{name}")),
-                    ROLES.iter().position(|role| role.0 == member.role),
+                    ROLES.iter().position(|role| role.0 as i32 == member.role),
                     ROLES.iter().map(|role| role.1),
                 )
                 .on_change(cx.listener(
                     move |this, chosen: &Option<usize>, _, cx| {
                         if let Some((role, _)) = chosen.and_then(|at| ROLES.get(at)) {
-                            let set = MemberChange::SetRole {
-                                role: (*role).to_owned(),
+                            let set = MemberChange {
+                                change: Some(member_change::Change::SetRole(*role as i32)),
                             };
                             this.act(change(Method::POST, role_path.clone(), set), cx);
                         }
@@ -502,9 +506,12 @@ impl Dashboard {
                 )),
             )
             .into_any_element();
+            let moderate = |action: ModerationAction| MemberChange {
+                change: Some(member_change::Change::Moderate(action as i32)),
+            };
             let (label, toggle) = match member.suspended {
-                true => ("Restore", MemberChange::Restore),
-                false => ("Suspend", MemberChange::Suspend),
+                true => ("Restore", moderate(ModerationAction::Restore)),
+                false => ("Suspend", moderate(ModerationAction::Suspend)),
             };
             let toggle = change(Method::POST, path.clone(), toggle);
             let actions = vec![
@@ -521,14 +528,14 @@ impl Dashboard {
                     SharedString::from(format!("kick-{name}")),
                     "Remove",
                     format!("Remove {name}?"),
-                    change(Method::POST, path.clone(), MemberChange::Kick),
+                    change(Method::POST, path.clone(), moderate(ModerationAction::Kick)),
                     cx,
                 ),
                 confirmed(
                     SharedString::from(format!("ban-{name}")),
                     "Ban",
                     format!("Ban {name}?"),
-                    change(Method::POST, path, MemberChange::Ban),
+                    change(Method::POST, path, moderate(ModerationAction::Ban)),
                     cx,
                 ),
             ];
@@ -579,7 +586,7 @@ impl Dashboard {
                 let role = this
                     .picked("invite-role")
                     .checked_sub(1)
-                    .map(|at| ROLES[at].0.to_owned());
+                    .map(|at| ROLES[at].0 as i32);
                 let new = NewInvite {
                     ttl_hours,
                     uses,
@@ -596,7 +603,10 @@ impl Dashboard {
         if let Load::Ready(Data::Invites(invites)) = &self.load {
             body.push(section_label("Open invites", window, cx).into_any_element());
             for invite in invites {
-                let role = &invite.role;
+                let role = ROLES
+                    .iter()
+                    .find(|role| role.0 as i32 == invite.role)
+                    .map_or("nothing", |role| role.1);
                 let detail = format!(
                     "{} uses left · expires {}",
                     invite.uses_left,
@@ -606,7 +616,7 @@ impl Dashboard {
                     SharedString::from(format!("revoke-{}", invite.id)),
                     "Revoke",
                     "Revoke this invite?".to_owned(),
-                    change(Method::DELETE, format!("{path}/{}", invite.id), ()),
+                    change(Method::DELETE, format!("{path}/{}", invite.id), Ack {}),
                     cx,
                 );
                 let title = format!("Joins as {role}, made by {}", invite.created_by);
@@ -672,9 +682,11 @@ impl Dashboard {
 
     fn server_settings(&self, config: &ServerConfig, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut body = vec![muted(format!("Data folder: {}", config.data_dir))];
-        let kind = CERTIFICATES.iter().position(|(_, make)| {
-            std::mem::discriminant(&make()) == std::mem::discriminant(&config.certificate)
-        });
+        let variant =
+            |certificate: &Option<Certificate>| certificate.as_ref().map(std::mem::discriminant);
+        let kind = CERTIFICATES
+            .iter()
+            .position(|(_, make)| variant(&make()) == variant(&config.certificate));
         body.push(
             choice(
                 Select::new("certificate", kind, CERTIFICATES.iter().map(|row| row.0))
@@ -801,8 +813,10 @@ impl Dashboard {
                                 form.update(cx, |form, cx| form.commit_all(window, cx));
                             }
                             dashboard.update(cx, |this, cx| {
-                                if !this.changes.is_empty() {
-                                    let changed = this.changes.clone();
+                                if !this.changes.values.is_empty() {
+                                    let changed = PolicyValues {
+                                        settings: this.changes.to_wire(),
+                                    };
                                     this.act(change(Method::PUT, path.clone(), changed), cx);
                                 }
                             });
@@ -834,9 +848,11 @@ impl Dashboard {
             }
             Data::Backups(backups) => {
                 let mut body = vec![
-                    muted("A backup is not encrypted: keep it where only you can read it."),
+                    muted(
+                        "Backups are encrypted unless that is turned off. Keep the key, which `oniontato-server backup-key` prints, away from this computer.",
+                    ),
                     button("back-up", "Back up now", cx, |this, cx| {
-                        this.act(change(Method::POST, "backups".to_owned(), ()), cx);
+                        this.act(change(Method::POST, "backups".to_owned(), Ack {}), cx);
                     }),
                 ];
                 body.extend(backups.iter().map(|backup| {

@@ -12,7 +12,11 @@ use std::time::Duration;
 
 use common::{PATIENCE, Person, Server, in_account};
 use futures::{SinkExt as _, StreamExt as _};
-use oniontato_admin_api::Certificate;
+use oniontato_admin_api::server_config::Certificate;
+use oniontato_admin_api::status::Reach;
+use oniontato_admin_api::{
+    Ack, CertificateFiles, CreatedInvite, CreatedOrg, DashboardAccess, NewInvite, NewOrg, Status,
+};
 use oniontato_client_core::{
     AccountId, Id,
     action::OrgAction,
@@ -26,7 +30,6 @@ use oniontato_tunnel::certs::CertFiles;
 use reqwest::Method;
 use rustls::ClientConfig;
 use rustls::pki_types::CertificateDer;
-use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -151,12 +154,14 @@ impl PublicRelay {
         };
         Server::start_with(
             |config, dir| {
+                // Open to the network, the admin API still answers nobody who comes through the relay.
+                config.0.dashboard_access = DashboardAccess::Network as i32;
                 let files = ca.issue(dir, "server", hosts);
                 let path = |path: PathBuf| path.to_string_lossy().into_owned();
-                config.0.certificate = Certificate::Files {
+                config.0.certificate = Some(Certificate::Files(CertificateFiles {
                     cert: path(files.cert),
                     key: path(files.key),
-                };
+                }));
                 config.0.relay = Some(relay);
             },
             options,
@@ -173,11 +178,15 @@ fn trusting(ca: &pki::Authority) -> ClientConfig {
         .with_no_client_auth()
 }
 
+async fn seen(server: &Server) -> Status {
+    server.admin(Method::GET, "status", Ack {}).await
+}
+
 /// The dashboard's view, once `is` holds for it.
-async fn status(server: &Server, what: &str, is: impl Fn(&Value) -> bool) -> Value {
+async fn status(server: &Server, what: &str, is: impl Fn(&Status) -> bool) -> Status {
     let found = tokio::time::timeout(PATIENCE, async {
         loop {
-            let status = server.admin(Method::GET, "status", json!(null)).await;
+            let status = seen(server).await;
             if is(&status) {
                 return status;
             }
@@ -187,16 +196,21 @@ async fn status(server: &Server, what: &str, is: impl Fn(&Value) -> bool) -> Val
     .await;
     match found {
         Ok(status) => status,
-        Err(_) => panic!(
-            "waited for {what}: {}",
-            server.admin(Method::GET, "status", json!(null)).await
-        ),
+        Err(_) => panic!("waited for {what}: {:?}", seen(server).await),
+    }
+}
+
+/// What is wrong with reaching the server, or nothing.
+fn problem(status: &Status) -> &str {
+    match &status.reach {
+        Some(Reach::Problem(message)) => message,
+        _ => "",
     }
 }
 
 async fn online_at(server: &Server, address: &str) {
     status(server, address, |s| {
-        s["reach"]["state"] == "online" && s["addresses"] == json!([address])
+        matches!(s.reach, Some(Reach::Online(_))) && s.addresses == [address]
     })
     .await;
 }
@@ -249,31 +263,27 @@ async fn a_server_with_no_open_port_works_through_a_relay_that_reads_nothing() {
     let public = relay.origin(&host);
 
     // Before there is an org there is no name to ask for.
-    let waiting = status(&server, "the wait for an org", |s| {
-        s["reach"]["state"] == "problem"
-    })
-    .await;
-    let message = waiting["reach"]["message"].as_str().unwrap();
+    let waiting = status(&server, "the wait for an org", |s| !problem(s).is_empty()).await;
+    let message = problem(&waiting);
     assert!(message.contains("Make an org"), "{message}");
 
     // Made before the relay answers, the owner's invite works on this computer only, and says so.
-    let made = server
-        .admin(
-            Method::POST,
-            "orgs",
-            json!({"slug": "home", "name": "home", "description": ""}),
-        )
-        .await;
-    let warning = made["owner_invite"]["warning"].as_str().unwrap();
+    let new = NewOrg {
+        slug: "home".into(),
+        name: "home".into(),
+        description: String::new(),
+    };
+    let made: CreatedOrg = server.admin(Method::POST, "orgs", new).await;
+    let owner_invite = made.owner_invite.unwrap();
+    let warning = owner_invite.warning.unwrap();
     assert!(warning.contains("only works on the server's own computer"));
-    let owner_link = made["owner_invite"]["link"].as_str().unwrap().to_owned();
+    let owner_link = owner_invite.link;
 
     online_at(&server, &public).await;
-    let new = json!({"ttl_hours": null, "uses": null, "role": null});
-    let made = server
-        .admin(Method::POST, "orgs/home/invites", new.clone())
+    let made: CreatedInvite = server
+        .admin(Method::POST, "orgs/home/invites", NewInvite::default())
         .await;
-    assert!(made["warning"].is_null(), "{made}");
+    assert_eq!(made.warning, None);
 
     let (oda, ann, ben) = (Person::new("oda"), Person::new("ann"), Person::new("ben"));
     let o = oda.join(owner_link).await;
@@ -461,13 +471,8 @@ async fn a_taken_name_is_explained_and_another_org_name_is_followed() {
 
     let second = relay.home(&ca, &[&second_hosts[0], &second_hosts[1]]).await;
     second.org("home").await;
-    let status = status(&second, "the refusal", |s| {
-        s["reach"]["message"]
-            .as_str()
-            .is_some_and(|m| m.contains("refused"))
-    })
-    .await;
-    let message = status["reach"]["message"].as_str().unwrap();
+    let status = status(&second, "the refusal", |s| problem(s).contains("refused")).await;
+    let message = problem(&status);
     for part in ["“home”", "belongs to another server", "another short name"] {
         assert!(message.contains(part), "{message}");
     }
@@ -475,10 +480,10 @@ async fn a_taken_name_is_explained_and_another_org_name_is_followed() {
         "http://localhost:{}",
         second.app.cfg.listen.rsplit(':').next().unwrap()
     );
-    assert_eq!(status["addresses"], json!([local]));
+    assert_eq!(status.addresses, [local]);
 
     second.org("spud").await;
-    second.admin(Method::DELETE, "orgs/home", json!(null)).await;
+    let _: Ack = second.admin(Method::DELETE, "orgs/home", Ack {}).await;
     online_at(&second, &relay.origin(&second_hosts[1])).await;
     let link = second.invite("spud").await;
     assert_eq!(addresses_in(&link), [relay.origin(&second_hosts[1])]);
@@ -488,9 +493,10 @@ async fn a_taken_name_is_explained_and_another_org_name_is_followed() {
 async fn an_invite_from_a_server_without_a_public_address_says_so() {
     let server = Server::start().await;
     server.org("home").await;
-    let new = json!({"ttl_hours": null, "uses": null, "role": null});
-    let made = server.admin(Method::POST, "orgs/home/invites", new).await;
-    let warning = made["warning"].as_str().unwrap();
+    let made: CreatedInvite = server
+        .admin(Method::POST, "orgs/home/invites", NewInvite::default())
+        .await;
+    let warning = made.warning.unwrap();
     assert!(warning.contains("domain or a relay"), "{warning}");
 
     // An invite made in the app says it too.

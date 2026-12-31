@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use oniontato_admin_api::{Reach, Status};
+use oniontato_admin_api::{Ack, DashboardAccess, ServerConfig, Status, status::Reach};
 use parallax::{
     gpui::{self, Entity, TestAppContext},
     prelude::*,
@@ -59,7 +59,7 @@ fn seen() -> Seen {
             started_at: 0,
             server_key: String::new(),
             addresses: Vec::new(),
-            reach: Reach::LocalOnly,
+            reach: Some(Reach::LocalOnly(Ack {})),
             online_devices: 0,
             active_calls: 0,
             storage_used: 0,
@@ -326,20 +326,19 @@ fn own_folder(program: &Path) -> (TempDir, Here, u16) {
         .port();
     let data = folder.path().join("data");
     std::fs::create_dir(&data).expect("made");
-    let config = serde_json::json!({
-        "listen": format!("127.0.0.1:{port}"),
-        "domain": null,
-        "certificate": { "kind": "none" },
-        "relay": null,
-        "call_port": call_port,
-        "max_orgs": 1,
-        "data_dir": "",
-        "keep_disk_free": 0,
-        "backups": { "folder": null, "every_hours": 24, "keep": 7 },
-        "start_at_login": false,
-        "log_level": "warn",
-    });
-    std::fs::write(data.join("server.json"), config.to_string()).expect("written");
+    let config = ServerConfig {
+        listen: format!("127.0.0.1:{port}"),
+        call_port: call_port.into(),
+        max_orgs: 1,
+        keep_disk_free: 0,
+        dashboard_access: DashboardAccess::ThisComputer as i32,
+        backup_every_hours: 24,
+        backup_keep: 7,
+        log_level: "warn".into(),
+        ..ServerConfig::default()
+    };
+    let config = serde_json::to_vec(&config).expect("serialised");
+    std::fs::write(data.join("server.json"), config).expect("written");
     let here = Here {
         program: program.to_owned(),
         data,
@@ -458,7 +457,10 @@ fn a_refused_policy_is_asked_for_again(cx: &mut TestAppContext) {
         };
         dashboard.page = Page::Settings;
         dashboard.load = Load::Ready(Data::Policy(Default::default()));
-        dashboard.changes.insert("a".into(), serde_json::json!(1));
+        dashboard
+            .changes
+            .values
+            .insert("a".into(), oniontato_policy::Value::Number(1));
         dashboard.act(
             Arc::new(|_| Err("Your role does not allow this.".into())),
             cx,
@@ -473,6 +475,6 @@ fn a_refused_policy_is_asked_for_again(cx: &mut TestAppContext) {
             dashboard.notice.as_deref(),
             Some("Your role does not allow this.")
         );
-        assert!(dashboard.changes.is_empty() && dashboard.form.is_none());
+        assert!(dashboard.changes.values.is_empty() && dashboard.form.is_none());
     });
 }

@@ -219,6 +219,7 @@ fn apply_change(account: &mut Account, change: Change) {
             (account.org_name, account.org_icon, account.me) = (name, icon, me)
         }
         Change::Policy(policy) => account.policy = policy,
+        Change::Keeps(keeps) => account.keeps = keeps,
         Change::Members(members) => {
             members.into_iter().for_each(|m| upsert_member(account, m));
             arrange(account);

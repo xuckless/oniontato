@@ -201,13 +201,17 @@ pub(crate) fn newer(
 }
 
 /// What the link leads to, asked of the server itself. `problem`: why joining by it was just refused.
-pub(crate) async fn preview(link: String, problem: Option<String>) -> Result<Join, Error> {
+pub(crate) async fn preview(
+    link: String,
+    may_look: bool,
+    problem: Option<String>,
+) -> Result<Join, Error> {
     let to = invite(&link)?;
     let greeted = net::find(
         &to.addresses,
         &to.org,
         &to.server_key,
-        to.directory.as_ref(),
+        to.directory.as_ref().filter(|_| may_look),
         &mut Looks::default(),
     )
     .await?;
@@ -231,6 +235,8 @@ pub(crate) struct Newcomer {
     /// What the person accepted.
     pub rules: String,
     pub session_only: bool,
+    /// Whether the public directory may be asked for the server.
+    pub may_look: bool,
 }
 
 /// A new account that is ready to run.
@@ -335,7 +341,7 @@ pub(crate) async fn register(dir: &Path, key: &[u8; 32], who: Newcomer) -> Resul
         &to.addresses,
         &to.org,
         &to.server_key,
-        to.directory.as_ref(),
+        to.directory.as_ref().filter(|_| who.may_look),
         &mut Looks::default(),
     )
     .await?;

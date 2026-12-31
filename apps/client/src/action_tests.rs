@@ -10,7 +10,7 @@ use oniontato_client_core::{
         JoinRequest, Link, Lock, OrgPage, Report, Role, Route, Transfer,
     },
 };
-use oniontato_policy::{Kind, SETTINGS, Value, keys};
+use oniontato_policy::{Kind, Policy, SETTINGS, Value, keys};
 use parallax::gpui::{self, TestAppContext};
 
 use crate::{
@@ -44,6 +44,7 @@ fn name(action: &Action) -> &'static str {
         A::Org(_, org) => match org {
             O::Open(_) => "Open",
             O::Reconnect => "Reconnect",
+            O::LookForServer => "LookForServer",
             O::SignOut => "SignOut",
             O::Search(_) => "Search",
             O::OpenDirect(_) => "OpenDirect",
@@ -114,7 +115,7 @@ fn name(action: &Action) -> &'static str {
 
 /// What each test's rows must send: together, every name `name` can give that a control sends. One table is split so
 /// that the tests run side by side.
-const JOINING: [&str; 15] = [
+const JOINING: [&str; 16] = [
     "Go",
     "DismissNotice",
     "ChangeSettings",
@@ -127,6 +128,7 @@ const JOINING: [&str; 15] = [
     "CancelLink",
     "RevokeDevice",
     "Reconnect",
+    "LookForServer",
     "SignOut",
     "ExportAccount",
     "DeleteAccount",
@@ -203,7 +205,7 @@ const PIN: [&str; 3] = ["SetPin", "Lock", "Unlock"];
 fn no_action_is_left_out_of_every_area() {
     let areas: [&[&str]; 6] = [&JOINING, &CONVERSATIONS, &MESSAGES, &ORG, &CALLS, &PIN];
     let names: BTreeSet<_> = areas.into_iter().flatten().collect();
-    assert_eq!(names.len(), 75);
+    assert_eq!(names.len(), 76);
 }
 
 /// Acts out every row, each in a window of its own so that no view keeps what the last row did, and gives what they
@@ -345,6 +347,16 @@ fn joining_and_devices_have_controls(cx: &mut TestAppContext) {
                 a.connection = oniontato_client_core::state::Connection::Offline;
             }),
             vec![Click("Reconnect")],
+        ),
+        (
+            at(OrgPage::Home, |a| {
+                a.connection = oniontato_client_core::state::Connection::Offline;
+                let private = Value::Text("private".into());
+                let mut policy = Policy::default();
+                policy.set(keys::SECURITY_MIN_PRIVACY, private).unwrap();
+                a.policy = Arc::new(policy);
+            }),
+            vec![Click("Look for the server in the public directory")],
         ),
         (settings(), vec![Click("Sign out"), Over("Sign out")]),
         (

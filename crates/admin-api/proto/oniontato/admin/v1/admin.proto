@@ -126,6 +126,9 @@ message ServerConfig {
   // Who on other computers may connect straight to a server that made its own certificate. A domain, certificate files
   // and a proxy don't go by this.
   Direct direct = 23;
+  // Don't post where the server is in the public directory, so its computers don't see this one's address. Invites then
+  // stop working when the address changes. The dashboard shows this the other way round: "Keep invites working".
+  bool keep_address_private = 24;
 }
 
 enum Direct {

@@ -12,7 +12,7 @@ use futures::{SinkExt as _, StreamExt as _};
 use mainline::{Dht, MutableItem, SigningKey, Testnet};
 use oniontato_admin_api::Direct;
 use oniontato_client_core::action::OrgAction;
-use oniontato_client_core::state::{Body, Connection, Join, Message, Transfer};
+use oniontato_client_core::state::{Body, Connection, Join, Message, Privacy, Transfer};
 use oniontato_client_core::{Action, Id, use_test_directory};
 use oniontato_protocol::directory::{ENTRY, open, seal};
 use oniontato_protocol::{
@@ -486,6 +486,58 @@ async fn a_server_that_moved_is_found_again() {
     })
     .await;
     a_file_arrives(&ben, &ann, ["ben", "ann"], "found you").await;
+}
+
+/// At the private level the app asks nobody where the server went until the person says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_private_app_looks_only_when_asked() {
+    let network = Network::new();
+    let mut server = Server::start().await;
+    server.org("home").await;
+    network.opened(&mut server).await;
+    let link = server.invite("home").await;
+    let directory = read_invite(&link).directory.expect("where to look");
+    let mut ann = Seat::new("ann", link).await;
+    let mut settings = ann.person.client.state().settings.clone();
+    settings.privacy = Privacy::Private;
+    ann.person
+        .client
+        .send(Action::ChangeSettings(settings.clone()));
+    ann.person
+        .until("the private level", |s| {
+            (s.settings == settings).then_some(())
+        })
+        .await;
+    ann.person.stop();
+    let moved = network.opened(&mut server).await;
+    network.has(&directory, &moved).await;
+    ann.person.start();
+    // A round that looked would have ended online.
+    ann.sees("being offline", |a| {
+        (a.connection == Connection::Offline).then_some(())
+    })
+    .await;
+    ann.act(OrgAction::LookForServer);
+    ann.sees("being online again", |a| {
+        (a.connection == Connection::Online).then_some(())
+    })
+    .await;
+}
+
+/// A host who keeps the home address private is posted nowhere, and no invite says where to look.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_who_keeps_the_address_private_is_not_posted() {
+    let network = Network::new();
+    let mut server = Server::start().await;
+    server.org("home").await;
+    server
+        .restart_as(|config| config.0.keep_address_private = true)
+        .await;
+    network.opened(&mut server).await;
+    let link = server.invite("home").await;
+    assert_eq!(read_invite(&link).directory, None);
+    let ann = Seat::new("ann", link).await;
+    ann.id("ann").await;
 }
 
 /// The entry is a hint only: one that points at somebody else leads to nobody, also when whoever wrote it holds the

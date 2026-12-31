@@ -41,6 +41,14 @@ impl Looks {
     }
 }
 
+/// Whether this device has any network but itself. Nothing is sent: the address is one reserved for documentation,
+/// and connecting a datagram socket only picks a route.
+pub(crate) fn online() -> bool {
+    std::net::UdpSocket::bind("0.0.0.0:0")
+        .and_then(|socket| socket.connect("192.0.2.1:9"))
+        .is_ok()
+}
+
 #[cfg(any(test, feature = "test-roots"))]
 static TEST_NODES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 

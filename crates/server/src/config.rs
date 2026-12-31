@@ -48,6 +48,7 @@ impl Default for Config {
             public_origins: Vec::new(),
             tunnel: Tunnel::None as i32,
             direct: Direct::Off as i32,
+            keep_address_private: false,
         })
     }
 }

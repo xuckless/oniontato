@@ -23,6 +23,7 @@ pub(crate) async fn start(
     invite: String,
     device_name: String,
     session_only: bool,
+    may_look: bool,
     emit: Emit,
 ) -> Result<Joined, Error> {
     let say = |link| emit.send(Event::Link(link));
@@ -33,7 +34,7 @@ pub(crate) async fn start(
             &to.addresses,
             &to.org,
             &to.server_key,
-            to.directory.as_ref(),
+            to.directory.as_ref().filter(|_| may_look),
             &mut Looks::default(),
         )
         .await?;

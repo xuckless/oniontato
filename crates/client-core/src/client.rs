@@ -27,7 +27,7 @@ use crate::{
     db::{Db, Table},
     event::{Change, Emit, Event, Input},
     features, join, lock, messages,
-    net::{Conn, Farewell, Link},
+    net::{Ask, Conn, Farewell, Link},
     reducer,
     state::{self, AppState, Connection, Join, LocalSettings, Lock, OrgPage, Privacy, Route},
 };
@@ -289,7 +289,13 @@ impl Engine {
         }
         // Devices signed out here that their servers haven't heard of yet.
         for (row, farewell) in Farewell::all(&self.local)? {
-            tokio::spawn(farewell.say(self.local.clone(), row, self.config.storage_key));
+            let say = farewell.say(
+                self.local.clone(),
+                row,
+                self.config.storage_key,
+                self.may_look(),
+            );
+            tokio::spawn(say);
         }
         Ok(())
     }
@@ -381,6 +387,7 @@ impl Engine {
             emit: self.emit.clone(),
             jobs: jobs.clone(),
             http: self.http.clone(),
+            states: self.publish.subscribe(),
         };
         let tasks = [
             tokio::spawn(link.run(wire)).abort_handle(),
@@ -467,8 +474,9 @@ impl Engine {
                 if self.readdress(&link)? {
                     emit.send(Event::Join(Join::Idle));
                 } else {
+                    let may_look = self.may_look();
                     self.attempt(async move {
-                        let preview = join::preview(link, None).await;
+                        let preview = join::preview(link, may_look, None).await;
                         emit.send(preview.map_or_else(failed, Event::Join));
                     });
                 }
@@ -479,26 +487,30 @@ impl Engine {
                 display_name,
                 rules,
                 session_only,
-            } => self.attempt(async move {
-                let who = join::Newcomer {
-                    link: link.clone(),
-                    username,
-                    display_name,
-                    device_name,
-                    rules,
-                    session_only,
-                };
-                match join::register(&dir, &key, who).await {
-                    Ok(joined) => {
-                        let _ = emit.0.send(Input::Start(Box::new(joined)));
+            } => {
+                let may_look = self.may_look();
+                self.attempt(async move {
+                    let who = join::Newcomer {
+                        link: link.clone(),
+                        username,
+                        display_name,
+                        device_name,
+                        rules,
+                        session_only,
+                        may_look,
+                    };
+                    match join::register(&dir, &key, who).await {
+                        Ok(joined) => {
+                            let _ = emit.0.send(Input::Start(Box::new(joined)));
+                        }
+                        // Back to the form as the org now stands, so that the person can try again.
+                        Err(error) => {
+                            let form = join::preview(link, may_look, Some(error.to_string())).await;
+                            emit.send(form.map_or_else(|_| failed(error), Event::Join));
+                        }
                     }
-                    // Back to the form as the org now stands, so that the person can try again.
-                    Err(error) => {
-                        let form = join::preview(link, Some(error.to_string())).await;
-                        emit.send(form.map_or_else(|_| failed(error), Event::Join));
-                    }
-                }
-            }),
+                });
+            }
             Action::CancelJoin | Action::CancelLink => {
                 if let Some(attempt) = self.attempt.take() {
                     attempt.abort();
@@ -507,24 +519,28 @@ impl Engine {
             Action::StartLink {
                 invite,
                 session_only,
-            } => self.attempt(async move {
-                let started = features::linking::start(
-                    dir,
-                    key,
-                    invite,
-                    device_name,
-                    session_only,
-                    emit.clone(),
-                );
-                match started.await {
-                    Ok(joined) => {
-                        let _ = emit.0.send(Input::Start(Box::new(joined)));
+            } => {
+                let may_look = self.may_look();
+                self.attempt(async move {
+                    let started = features::linking::start(
+                        dir,
+                        key,
+                        invite,
+                        device_name,
+                        session_only,
+                        may_look,
+                        emit.clone(),
+                    );
+                    match started.await {
+                        Ok(joined) => {
+                            let _ = emit.0.send(Input::Start(Box::new(joined)));
+                        }
+                        Err(error) => emit.send(Event::Link(state::Link::Failed {
+                            message: error.to_string(),
+                        })),
                     }
-                    Err(error) => emit.send(Event::Link(state::Link::Failed {
-                        message: error.to_string(),
-                    })),
-                }
-            }),
+                });
+            }
             Action::ReadLinkCode { account, code } => {
                 if let Some(running) = self.accounts.get(&account) {
                     let ctx = running.ctx.clone();
@@ -577,14 +593,23 @@ impl Engine {
                 let body = protocol::WithdrawJoinRequest {};
                 self.sign_out_after(account, client_frame::Body::WithdrawJoinRequest(body));
             }
-            Action::Org(account, OrgAction::Reconnect) => {
-                if let Some(running) = self.accounts.get(&account) {
-                    running.ctx.conn.reconnect();
-                }
-            }
+            Action::Org(account, OrgAction::Reconnect) => self.retry(account, Ask::Reconnect),
+            Action::Org(account, OrgAction::LookForServer) => self.retry(account, Ask::Look),
             Action::Org(account, action) => self.job(account, action),
         }
         Ok(())
+    }
+
+    /// The person asks for the connection to be tried again now.
+    fn retry(&self, account: AccountId, ask: Ask) {
+        if let Some(running) = self.accounts.get(&account) {
+            running.ctx.conn.ask(ask);
+        }
+    }
+
+    /// Whether the public directory may be asked without the person saying so: it shows this device's address.
+    fn may_look(&self) -> bool {
+        self.publish.borrow().settings.privacy != Privacy::Private
     }
 
     fn job(&self, account: AccountId, action: OrgAction) {
@@ -652,6 +677,7 @@ impl Engine {
                     self.local.clone(),
                     row,
                     self.config.storage_key,
+                    self.may_look(),
                 ))),
                 // The wipe goes on.
                 Err(error) => self.emit.problem(error),

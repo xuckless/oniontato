@@ -68,10 +68,16 @@ impl Directory {
     }
 }
 
-/// What invites and signed-in apps are given while the host lets people in: where to look, and how to read it. Never
+/// Whether the server is posted: the host lets people in, and hasn't chosen to keep the home address to themselves.
+/// Posting shows that address to the network's computers, and to whoever reads the invite and asks near them.
+fn posted(keep_private: bool, lets_people_in: bool) -> bool {
+    lets_people_in && !keep_private
+}
+
+/// What invites and signed-in apps are given while the server is posted: where to look, and how to read it. Never
 /// logged.
 pub(crate) fn share(app: &App) -> Option<protocol::Directory> {
-    reach::lets_people_in(app).then(|| protocol::Directory {
+    posted(app.cfg.keep_address_private, reach::lets_people_in(app)).then(|| protocol::Directory {
         key: app.directory.public_key().to_vec().into(),
         reading_key: app.directory.reading.to_vec().into(),
     })
@@ -106,7 +112,7 @@ pub(crate) async fn run(app: Arc<App>) {
     let mut retry = RETRY;
     loop {
         let addresses = reach::shareable(&app);
-        let wanted = reach::lets_people_in(&app) && !addresses.is_empty();
+        let wanted = share(&app).is_some() && !addresses.is_empty();
         let wait = match app.directory.nodes.get().filter(|_| wanted) {
             None => AGAIN,
             Some(nodes) => match post(&app, nodes, addresses).await {
@@ -125,6 +131,24 @@ pub(crate) async fn run(app: Arc<App>) {
         tokio::select! {
             () = sleep(wait) => {}
             () = app.directory.changed.notified() => retry = RETRY,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_server_is_posted_only_while_people_are_let_in_and_the_host_agrees() {
+        for (keep_private, lets_people_in, expected) in [
+            (false, true, true),
+            (true, true, false),
+            (false, false, false),
+            (true, false, false),
+        ] {
+            let got = posted(keep_private, lets_people_in);
+            assert_eq!(got, expected, "{keep_private} {lets_people_in}");
         }
     }
 }

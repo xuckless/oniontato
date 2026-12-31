@@ -34,7 +34,7 @@ use crate::{
     directory::{self, Looks},
     event::{Change, Emit},
     join::Facts,
-    state::Connection,
+    state::{AppState, Connection, Privacy},
     trust,
 };
 
@@ -158,6 +158,11 @@ pub(crate) async fn find(
         Ok(greeted) => return Ok(greeted),
         Err(failed) => failed,
     };
+    // With no network nothing was learned: when it is back, the next look is at once.
+    if !directory::online() {
+        *looks = Looks::default();
+        return Err(failed);
+    }
     let Some(directory) = directory.filter(|_| looks.due()) else {
         return Err(failed);
     };
@@ -254,6 +259,14 @@ fn answer(body: Option<server_frame::Body>) -> Result<server_frame::Body, Error>
     }
 }
 
+/// What the person asked of the connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Ask {
+    Reconnect,
+    /// Also look in the public directory, whatever the privacy level.
+    Look,
+}
+
 type Answer = oneshot::Sender<Result<server_frame::Body, Error>>;
 
 pub(crate) struct Request {
@@ -277,6 +290,7 @@ pub(crate) struct Conn {
     live: watch::Receiver<Option<Live>>,
     retry: Arc<Notify>,
     moved: watch::Sender<Vec<String>>,
+    asked: watch::Sender<Ask>,
 }
 
 /// The socket task's side.
@@ -286,6 +300,7 @@ pub(crate) struct Wire {
     retry: Arc<Notify>,
     /// Addresses to go by, told from outside the connection.
     moved: watch::Receiver<Vec<String>>,
+    asked: watch::Receiver<Ask>,
 }
 
 impl Conn {
@@ -294,18 +309,21 @@ impl Conn {
         let (sender, live) = watch::channel(None);
         let retry = Arc::new(Notify::new());
         let (moved, told) = watch::channel(Vec::new());
+        let (asked, asking) = watch::channel(Ask::Reconnect);
         (
             Self {
                 requests,
                 live,
                 retry: retry.clone(),
                 moved,
+                asked,
             },
             Wire {
                 requests: receiver,
                 live: sender,
                 retry,
                 moved: told,
+                asked: asking,
             },
         )
     }
@@ -388,6 +406,12 @@ impl Conn {
         self.reconnect();
     }
 
+    /// As [`Conn::reconnect`], because the person said so: pauses start over.
+    pub(crate) fn ask(&self, ask: Ask) {
+        self.asked.send_replace(ask);
+        self.reconnect();
+    }
+
     pub(crate) fn reconnect(&self) {
         self.retry.notify_one();
     }
@@ -402,6 +426,8 @@ pub(crate) struct Link {
     pub jobs: mpsc::UnboundedSender<Job>,
     /// For file transfers where the web's authorities vouch for the server.
     pub http: reqwest::Client,
+    /// Read for the privacy level in force.
+    pub states: watch::Receiver<Arc<AppState>>,
 }
 
 /// Resumes with the saved token, else signs the challenge. None: an admin has yet to let this device in.
@@ -498,7 +524,7 @@ impl Farewell {
     }
 
     /// Tries until the server heard it or no longer knows the device, then forgets the identity too.
-    pub(crate) async fn say(self, local: Db, row: Vec<u8>, storage_key: [u8; 32]) {
+    pub(crate) async fn say(self, local: Db, row: Vec<u8>, storage_key: [u8; 32], may_look: bool) {
         let records = self
             .records
             .into_iter()
@@ -520,7 +546,7 @@ impl Farewell {
                     &facts.addresses,
                     &facts.org,
                     &facts.server_key,
-                    facts.directory().as_ref(),
+                    facts.directory().filter(|_| may_look).as_ref(),
                     &mut looks,
                 )
                 .await?;
@@ -629,11 +655,25 @@ impl Link {
                 .addresses
                 .clone_from(&wire.moved.borrow_and_update());
         }
+        let asked = wire.asked.has_changed().unwrap_or(false);
+        let asked = asked.then(|| *wire.asked.borrow_and_update());
+        if asked.is_some() {
+            *looks = Looks::default();
+        }
+        let private = {
+            let state = self.states.borrow();
+            let account = state.accounts.iter().find(|a| a.id == self.account);
+            account.is_some_and(|account| state.privacy(account) == Privacy::Private)
+        };
+        let directory = self
+            .facts
+            .directory()
+            .filter(|_| !private || asked == Some(Ask::Look));
         let mut greeted = find(
             &self.facts.addresses,
             &self.facts.org,
             &self.facts.server_key,
-            self.facts.directory().as_ref(),
+            directory.as_ref(),
             looks,
         )
         .await?;

@@ -33,7 +33,8 @@ pub(crate) fn refusal(state: &AppState, action: &Action) -> Option<&'static str>
                 | OrgAction::SignOut
                 | OrgAction::DeleteAccount
                 | OrgAction::WithdrawRequest
-                | OrgAction::Reconnect,
+                | OrgAction::Reconnect
+                | OrgAction::LookForServer,
             ),
         ) => None,
         (_, Action::Org(id, _)) if account(id).is_some_and(|a| state.needs_pin(a)) => {

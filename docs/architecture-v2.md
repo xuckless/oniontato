@@ -74,6 +74,15 @@ apps. An app asks only when every address it knows has failed, at once and then 
 serves, and forgets the network afterwards. The server posts again every hour and when its addresses change. When the
 host stops letting people in, nothing more is posted and the entry fades within hours.
 
+**The host decides.** *Keep invites working when the address changes* is on by default
+(`keep_address_private` in the server's settings turns it off). It matters most with a tunnel: a host may pick Cloudflare's
+tunnel so that nobody learns the home address, and posting would undo that, since the directory's computers see the
+poster's address and anyone with an invite knows the directory key and can look for it there. Off, nothing is posted and
+no invite or session says where to look.
+
+**The app's privacy level.** At *Private* the app looks nothing up by itself, as it fetches no previews and downloads
+nothing by itself; the person can start a look, and is told what it shows.
+
 **The entry is only a hint.** Its signature (Ed25519) is not post-quantum. Nothing is believed because of it: an address
 from it is held to the same rules as one from a link, and the server's answer under the key pinned by the invite decides.
 

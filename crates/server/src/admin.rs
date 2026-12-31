@@ -5,22 +5,27 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 
-use axum::extract::{ConnectInfo, FromRequestParts, Path as UrlPath, Query, Request, State};
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::{
+    ConnectInfo, FromRequest, FromRequestParts, Path as UrlPath, Query, Request, State,
+};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
-use axum::{Json, Router};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use oniontato_admin_api::{
-    ApiError, AuditRow, BackupKey, BackupRow, Certificate, ChannelRow, CreatedInvite, CreatedOrg,
-    DashboardAccess, InviteRow, MemberChange, MemberRow, NewChannel, NewInvite, NewOrg, OrgPatch,
-    OrgSummary, PATH, PolicyValues, ServerConfig, Status,
+    ApiError, AuditLog, BackupKey, BackupRow, Backups, CONTENT_TYPE, ChannelRow, Channels,
+    CreatedInvite, CreatedOrg, DashboardAccess, Invites, MemberChange, MemberRow, Members,
+    NewChannel, NewInvite, NewOrg, OrgPatch, OrgSummary, Orgs, PATH, PolicyValues, ServerConfig,
+    Status,
 };
-use oniontato_protocol::prost::Message as _;
-use oniontato_protocol::{self as protocol, ErrorCode};
+use oniontato_policy::Policy;
+use oniontato_protocol::prost::Message;
+use oniontato_protocol::{self as protocol, Ack, ErrorCode};
 
 use crate::app::{App, hex, secret_file};
 use crate::config::Config;
@@ -63,11 +68,41 @@ impl From<Error> for Failure {
 
 impl IntoResponse for Failure {
     fn into_response(self) -> Response {
-        (self.0, Json(self.1)).into_response()
+        (self.0, Proto(self.1)).into_response()
     }
 }
 
-type Answer<T> = Result<Json<T>, Failure>;
+/// A protobuf body, either way.
+struct Proto<T>(T);
+
+impl<T: Message> IntoResponse for Proto<T> {
+    fn into_response(self) -> Response {
+        (
+            [(header::CONTENT_TYPE, CONTENT_TYPE)],
+            self.0.encode_to_vec(),
+        )
+            .into_response()
+    }
+}
+
+impl<T: Message + Default, S: Send + Sync> FromRequest<S> for Proto<T> {
+    type Rejection = Failure;
+
+    async fn from_request(request: Request, state: &S) -> Result<Self, Failure> {
+        let typed = request
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .is_some_and(|kind| kind == CONTENT_TYPE);
+        let body = Bytes::from_request(request, state).await;
+        body.ok()
+            .filter(|_| typed)
+            .and_then(|body| T::decode(body).ok())
+            .map(Self)
+            .ok_or_else(|| Error::bad_request(format!("Send the body as {CONTENT_TYPE}.")).into())
+    }
+}
+
+type Answer<T> = Result<Proto<T>, Failure>;
 
 /// The admin token, made on first use in a file only its owner may read.
 pub fn token(data_dir: &Path) -> Result<String, Error> {
@@ -111,8 +146,8 @@ fn admitted(app: &App, request: &Request) -> Result<(), Error> {
     if peer.is_some_and(|ip| ip.is_loopback()) {
         return Ok(());
     }
-    let open = app.cfg.dashboard_access == DashboardAccess::Network
-        && app.cfg.certificate != Certificate::None;
+    let open =
+        app.cfg.dashboard_access() == DashboardAccess::Network && app.cfg.certificate.is_some();
     let Some(peer) = peer.filter(|_| open) else {
         return Err(Error::forbidden(
             "The admin API answers this computer only.",
@@ -187,12 +222,12 @@ async fn status(State(app): State<Arc<App>>) -> Answer<Status> {
     })
     .await
     .map_err(Error::internal)??;
-    Ok(Json(Status {
+    Ok(Proto(Status {
         version: env!("CARGO_PKG_VERSION").to_owned(),
         started_at: app.started_at,
         server_key: hex(&app.key.public()),
         addresses: reach::addresses(&app),
-        reach: reach::state(&app),
+        reach: Some(reach::state(&app)),
         online_devices: app.registry.online_devices(),
         active_calls: app.calls.active(),
         storage_used,
@@ -202,13 +237,13 @@ async fn status(State(app): State<Arc<App>>) -> Answer<Status> {
 
 /// What the next start will use.
 async fn get_config(_: Owner, State(app): State<Arc<App>>) -> Answer<ServerConfig> {
-    Ok(Json(Config::load(Path::new(&app.cfg.data_dir))?.0))
+    Ok(Proto(Config::load(Path::new(&app.cfg.data_dir))?.0))
 }
 
 async fn put_config(
     _: Owner,
     State(app): State<Arc<App>>,
-    Json(mut config): Json<ServerConfig>,
+    Proto(mut config): Proto<ServerConfig>,
 ) -> Answer<ServerConfig> {
     if let Some((field, message)) = Config::problem(&config) {
         let error = ApiError {
@@ -221,25 +256,30 @@ async fn put_config(
     config.data_dir.clone_from(&app.cfg.data_dir);
     let config = Config(config);
     config.save()?;
-    Ok(Json(config.0))
+    Ok(Proto(config.0))
 }
 
-async fn list_orgs(_: Owner, State(app): State<Arc<App>>) -> Answer<Vec<OrgSummary>> {
-    Ok(Json(orgs::admin_list(&app).await?))
+async fn list_orgs(_: Owner, State(app): State<Arc<App>>) -> Answer<Orgs> {
+    Ok(Proto(Orgs {
+        orgs: orgs::admin_list(&app).await?,
+    }))
 }
 
 async fn create_org(
     _: Owner,
     State(app): State<Arc<App>>,
-    Json(new): Json<NewOrg>,
+    Proto(new): Proto<NewOrg>,
 ) -> Answer<CreatedOrg> {
     app.rate("admin-create", b"org", per_minute(30))?;
     let (org, invite, code) = orgs::admin_create(&app, new).await?;
     let owner_invite = CreatedInvite {
-        invite,
+        invite: Some(invite),
         link: invite_link(&app, &org.slug, code),
     };
-    Ok(Json(CreatedOrg { org, owner_invite }))
+    Ok(Proto(CreatedOrg {
+        org: Some(org),
+        owner_invite: Some(owner_invite),
+    }))
 }
 
 async fn get_org(
@@ -247,24 +287,33 @@ async fn get_org(
     State(app): State<Arc<App>>,
     UrlPath(slug): UrlPath<String>,
 ) -> Answer<OrgSummary> {
-    Ok(Json(orgs::admin_get(&app, &slug).await?))
+    Ok(Proto(orgs::admin_get(&app, &slug).await?))
 }
 
 async fn patch_org(
     _: Owner,
     State(app): State<Arc<App>>,
     UrlPath(slug): UrlPath<String>,
-    Json(patch): Json<OrgPatch>,
+    Proto(patch): Proto<OrgPatch>,
 ) -> Answer<OrgSummary> {
-    Ok(Json(orgs::admin_patch(&app, &slug, patch).await?))
+    Ok(Proto(orgs::admin_patch(&app, &slug, patch).await?))
 }
 
 async fn delete_org(
     _: Owner,
     State(app): State<Arc<App>>,
     UrlPath(slug): UrlPath<String>,
-) -> Answer<()> {
-    Ok(Json(orgs::admin_delete(&app, &slug).await?))
+) -> Answer<Ack> {
+    orgs::admin_delete(&app, &slug).await?;
+    Ok(Proto(Ack {}))
+}
+
+/// Every value in effect, as the dashboard shows them.
+fn in_effect(policy: &Policy) -> PolicyValues {
+    let values = policy.effective();
+    PolicyValues {
+        settings: Policy { values }.to_wire(),
+    }
 }
 
 async fn get_policy(
@@ -272,45 +321,45 @@ async fn get_policy(
     State(app): State<Arc<App>>,
     UrlPath(slug): UrlPath<String>,
 ) -> Answer<PolicyValues> {
-    Ok(Json(
-        policy::of(&app, org_id(&app, &slug).await?)
-            .await?
-            .to_json(),
-    ))
+    let policy = policy::of(&app, org_id(&app, &slug).await?).await?;
+    Ok(Proto(in_effect(&policy)))
 }
 
 async fn put_policy(
     _: Owner,
     State(app): State<Arc<App>>,
     UrlPath(slug): UrlPath<String>,
-    Json(changes): Json<PolicyValues>,
+    Proto(changes): Proto<PolicyValues>,
 ) -> Answer<PolicyValues> {
     let org = org_id(&app, &slug).await?;
     let policy = policy::update(&app, org, "", move |policy| {
-        policy.apply_json(&changes)?;
-        Ok(changes.into_keys().collect())
+        policy.apply_wire(&changes.settings)?;
+        Ok(changes
+            .settings
+            .into_iter()
+            .map(|setting| setting.key)
+            .collect())
     })
     .await?;
-    Ok(Json(policy.to_json()))
+    Ok(Proto(in_effect(&policy)))
 }
 
 async fn list_members(
     _: Owner,
     State(app): State<Arc<App>>,
     UrlPath(slug): UrlPath<String>,
-) -> Answer<Vec<MemberRow>> {
-    Ok(Json(
-        members::admin_list(&app, org_id(&app, &slug).await?).await?,
-    ))
+) -> Answer<Members> {
+    let members = members::admin_list(&app, org_id(&app, &slug).await?).await?;
+    Ok(Proto(Members { members }))
 }
 
 async fn change_member(
     _: Owner,
     State(app): State<Arc<App>>,
     UrlPath((slug, username)): UrlPath<(String, String)>,
-    Json(change): Json<MemberChange>,
+    Proto(change): Proto<MemberChange>,
 ) -> Answer<MemberRow> {
-    Ok(Json(
+    Ok(Proto(
         members::admin_change(&app, org_id(&app, &slug).await?, &username, change).await?,
     ))
 }
@@ -319,22 +368,21 @@ async fn list_invites(
     _: Owner,
     State(app): State<Arc<App>>,
     UrlPath(slug): UrlPath<String>,
-) -> Answer<Vec<InviteRow>> {
-    Ok(Json(
-        invites::admin_list(&app, org_id(&app, &slug).await?).await?,
-    ))
+) -> Answer<Invites> {
+    let invites = invites::admin_list(&app, org_id(&app, &slug).await?).await?;
+    Ok(Proto(Invites { invites }))
 }
 
 async fn create_invite(
     _: Owner,
     State(app): State<Arc<App>>,
     UrlPath(slug): UrlPath<String>,
-    Json(new): Json<NewInvite>,
+    Proto(new): Proto<NewInvite>,
 ) -> Answer<CreatedInvite> {
     app.rate("admin-create", b"invite", per_minute(60))?;
     let (invite, code) = invites::admin_create(&app, org_id(&app, &slug).await?, new).await?;
-    Ok(Json(CreatedInvite {
-        invite,
+    Ok(Proto(CreatedInvite {
+        invite: Some(invite),
         link: invite_link(&app, &slug, code),
     }))
 }
@@ -343,29 +391,27 @@ async fn revoke_invite(
     _: Owner,
     State(app): State<Arc<App>>,
     UrlPath((slug, id)): UrlPath<(String, String)>,
-) -> Answer<()> {
-    Ok(Json(
-        invites::admin_revoke(&app, org_id(&app, &slug).await?, &id).await?,
-    ))
+) -> Answer<Ack> {
+    invites::admin_revoke(&app, org_id(&app, &slug).await?, &id).await?;
+    Ok(Proto(Ack {}))
 }
 
 async fn list_channels(
     _: Owner,
     State(app): State<Arc<App>>,
     UrlPath(slug): UrlPath<String>,
-) -> Answer<Vec<ChannelRow>> {
-    Ok(Json(
-        conversations::admin_list(&app, org_id(&app, &slug).await?).await?,
-    ))
+) -> Answer<Channels> {
+    let channels = conversations::admin_list(&app, org_id(&app, &slug).await?).await?;
+    Ok(Proto(Channels { channels }))
 }
 
 async fn create_channel(
     _: Owner,
     State(app): State<Arc<App>>,
     UrlPath(slug): UrlPath<String>,
-    Json(new): Json<NewChannel>,
+    Proto(new): Proto<NewChannel>,
 ) -> Answer<ChannelRow> {
-    Ok(Json(
+    Ok(Proto(
         conversations::admin_create(&app, org_id(&app, &slug).await?, new).await?,
     ))
 }
@@ -380,21 +426,21 @@ async fn list_audit(
     State(app): State<Arc<App>>,
     UrlPath(slug): UrlPath<String>,
     Query(page): Query<Page>,
-) -> Answer<Vec<AuditRow>> {
-    Ok(Json(
-        audit::list(&app, org_id(&app, &slug).await?, page.before, 100).await?,
-    ))
+) -> Answer<AuditLog> {
+    let entries = audit::list(&app, org_id(&app, &slug).await?, page.before, 100).await?;
+    Ok(Proto(AuditLog { entries }))
 }
 
-async fn list_backups(_: Owner, State(app): State<Arc<App>>) -> Answer<Vec<BackupRow>> {
-    Ok(Json(backup::list(&app).await?))
+async fn list_backups(_: Owner, State(app): State<Arc<App>>) -> Answer<Backups> {
+    let backups = backup::list(&app).await?;
+    Ok(Proto(Backups { backups }))
 }
 
 async fn backup_key(_: Owner, State(app): State<Arc<App>>) -> Answer<BackupKey> {
     let key = backup::key(Path::new(&app.cfg.data_dir))?;
-    Ok(Json(BackupKey { key: hex(&key) }))
+    Ok(Proto(BackupKey { key: hex(&key) }))
 }
 
 async fn create_backup(_: Owner, State(app): State<Arc<App>>) -> Answer<BackupRow> {
-    Ok(Json(backup::run(&app).await?))
+    Ok(Proto(backup::run(&app).await?))
 }

@@ -41,7 +41,7 @@ pub fn read_key(text: &str) -> Result<[u8; 32], Error> {
 }
 
 fn folder(app: &App) -> PathBuf {
-    match &app.cfg.backups.folder {
+    match &app.cfg.backup_folder {
         Some(folder) => PathBuf::from(folder),
         None => Path::new(&app.cfg.data_dir).join("backups"),
     }
@@ -393,8 +393,7 @@ pub async fn run(app: &App) -> Result<BackupRow, Error> {
     std::fs::create_dir_all(&folder)?;
     let key = app
         .cfg
-        .backups
-        .encrypted
+        .backup_encrypted
         .then(|| key(&data_dir))
         .transpose()?;
     // The plain copy of the database stays in the data folder, never where backups go.
@@ -407,7 +406,7 @@ pub async fn run(app: &App) -> Result<BackupRow, Error> {
         })
         .await?;
     let blobs = app.blobs.clone();
-    let keep = app.cfg.backups.keep.max(1) as usize;
+    let keep = app.cfg.backup_keep.max(1) as usize;
     tokio::task::spawn_blocking(move || {
         let partial = folder.join(format!("{file}.partial"));
         let done = folder.join(&file);
@@ -434,7 +433,7 @@ pub async fn run(app: &App) -> Result<BackupRow, Error> {
 
 /// Makes the backup the schedule asks for, if one is due. 0 hours turns the schedule off.
 pub async fn run_if_due(app: &App) -> Result<(), Error> {
-    let every = i64::from(app.cfg.backups.every_hours) * oniontato_policy::HOUR_MS;
+    let every = i64::from(app.cfg.backup_every_hours) * oniontato_policy::HOUR_MS;
     if every > 0
         && list(app)
             .await?

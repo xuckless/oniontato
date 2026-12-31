@@ -5941,6 +5941,10 @@ dependencies = [
 name = "oniontato-admin-api"
 version = "0.2.0"
 dependencies = [
+ "oniontato-protocol",
+ "prost",
+ "prost-build",
+ "protox",
  "serde",
  "serde_json",
 ]
@@ -6004,7 +6008,6 @@ dependencies = [
  "parallax-system",
  "parallax-tray-icon",
  "reqwest",
- "serde",
  "serde_json",
 ]
 
@@ -6014,10 +6017,10 @@ version = "0.2.0"
 dependencies = [
  "env_logger",
  "futures",
+ "oniontato-admin-api",
  "oniontato-client-core",
  "oniontato-server",
  "reqwest",
- "serde_json",
  "tempfile",
  "tokio",
 ]

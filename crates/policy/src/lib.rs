@@ -399,27 +399,6 @@ impl Policy {
             .collect()
     }
 
-    /// [`Policy::effective`] as the admin API's `PolicyValues`.
-    pub fn to_json(&self) -> BTreeMap<String, serde_json::Value> {
-        self.effective()
-            .into_iter()
-            .map(|(key, value)| (key, value.into()))
-            .collect()
-    }
-
-    /// The admin API's `PUT`: like [`Policy::apply`].
-    pub fn apply_json(
-        &mut self,
-        changes: &BTreeMap<String, serde_json::Value>,
-    ) -> Result<(), PolicyError> {
-        let mut typed = Vec::with_capacity(changes.len());
-        for (key, json) in changes {
-            let value = Value::try_from(json).map_err(|()| wrong_kind(key))?;
-            typed.push((key.clone(), value));
-        }
-        self.apply(typed)
-    }
-
     /// The values that were set, as the protocol's `Session.policy` and `Policy.settings`.
     pub fn to_wire(&self) -> Vec<protocol::Setting> {
         self.values
@@ -444,21 +423,6 @@ impl Policy {
             });
         }
         self.apply(wire_values(settings))
-    }
-}
-
-fn wrong_kind(key: &str) -> PolicyError {
-    match find(key) {
-        Some(setting) => {
-            let problem = format!("{} has the wrong kind of value.", setting.label);
-            PolicyError::Invalid {
-                key: setting.key,
-                problem,
-            }
-        }
-        _ => PolicyError::Unknown {
-            key: key.to_owned(),
-        },
     }
 }
 

@@ -3,13 +3,15 @@
 use std::{path::Path, sync::Arc, time::Duration};
 
 use futures::StreamExt as _;
+use oniontato_admin_api::{
+    CONTENT_TYPE, CreatedInvite, CreatedOrg, NewInvite, NewOrg, prost::Message as Proto,
+};
 use oniontato_client_core::{
     AccountId, Action, AppState, Client, ClientConfig, Id,
     action::OrgAction,
     state::{Account, Body, Connection, Conversation, Message},
 };
 use oniontato_server::{App, admin, config::Config, reach, router};
-use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::task::JoinHandle;
 
@@ -70,40 +72,45 @@ impl Server {
     }
 
     /// One admin request, as the dashboard makes it.
-    pub async fn admin(&self, method: reqwest::Method, path: &str, body: Value) -> Value {
+    pub async fn admin<T: Proto + Default>(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: impl Proto,
+    ) -> T {
         let token = admin::token(self.dir.path()).unwrap();
         let answer = self
             .http
             .request(method, self.url(path))
             .bearer_auth(token)
-            .json(&body)
+            .header(reqwest::header::CONTENT_TYPE, CONTENT_TYPE)
+            .body(body.encode_to_vec())
             .send()
             .await
             .unwrap();
         let status = answer.status();
-        let text = answer.text().await.unwrap();
-        assert!(status.is_success(), "{path}: {status} {text}");
-        serde_json::from_str(&text).unwrap()
+        let bytes = answer.bytes().await.unwrap();
+        assert!(status.is_success(), "{path}: {status}");
+        T::decode(bytes).unwrap()
     }
 
     /// Makes an org and returns its owner's invite.
     pub async fn org(&self, slug: &str) -> String {
-        let made = self
-            .admin(
-                reqwest::Method::POST,
-                "orgs",
-                json!({"slug": slug, "name": slug, "description": ""}),
-            )
-            .await;
-        made["owner_invite"]["link"].as_str().unwrap().to_owned()
+        let new = NewOrg {
+            slug: slug.into(),
+            name: slug.into(),
+            description: String::new(),
+        };
+        let made: CreatedOrg = self.admin(reqwest::Method::POST, "orgs", new).await;
+        made.owner_invite.unwrap().link
     }
 
     pub async fn invite(&self, slug: &str) -> String {
-        let new = json!({"ttl_hours": null, "uses": null, "role": null});
-        let made = self
-            .admin(reqwest::Method::POST, &format!("orgs/{slug}/invites"), new)
+        let path = format!("orgs/{slug}/invites");
+        let made: CreatedInvite = self
+            .admin(reqwest::Method::POST, &path, NewInvite::default())
             .await;
-        made["link"].as_str().unwrap().to_owned()
+        made.link
     }
 }
 

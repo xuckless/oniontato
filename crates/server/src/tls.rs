@@ -4,7 +4,10 @@ use std::path::Path;
 use std::sync::{Arc, Weak};
 
 use futures::StreamExt;
-use oniontato_admin_api::{Certificate, Reach};
+use oniontato_admin_api::server_config::Certificate;
+use oniontato_admin_api::status::Reach;
+use oniontato_admin_api::{AutomaticCertificate, CertificateFiles};
+use oniontato_protocol::Ack;
 use rustls::ServerConfig;
 use rustls::crypto::aws_lc_rs;
 use rustls::pki_types::pem::PemObject;
@@ -55,8 +58,8 @@ pub(crate) fn acceptor(app: &Arc<App>, domain: Option<&str>) -> Result<Option<Tl
         .cfg
         .certificate
     {
-        Certificate::None => return Ok(None),
-        Certificate::Files { cert, key } => {
+        None => return Ok(None),
+        Some(Certificate::Files(CertificateFiles { cert, key })) => {
             let chain = CertificateDer::pem_file_iter(cert)
                 .and_then(|certificates| certificates.collect::<Result<Vec<_>, _>>())
                 .map_err(Error::internal)?;
@@ -65,7 +68,7 @@ pub(crate) fn acceptor(app: &Arc<App>, domain: Option<&str>) -> Result<Option<Tl
                 CertifiedKey::from_der(chain, key, &provider).map_err(Error::internal)?;
             (Arc::new(SingleCertAndKey::from(certified)), vec![HTTP])
         }
-        Certificate::Automatic { contact_email } => {
+        Some(Certificate::Automatic(AutomaticCertificate { contact_email })) => {
             let Some(domain) = domain else {
                 return Ok(None);
             };
@@ -81,7 +84,7 @@ pub(crate) fn acceptor(app: &Arc<App>, domain: Option<&str>) -> Result<Option<Tl
                 while let Some(event) = state.next().await {
                     let Some(app) = weak.upgrade() else { return };
                     match event {
-                        Ok(EventOk::Cert(..)) => reach::set(&app, Reach::Online),
+                        Ok(EventOk::Cert(..)) => reach::set(&app, Reach::Online(Ack {})),
                         Ok(EventOk::AccountCacheStore) => {}
                         Err(error) => {
                             log::warn!("certificate: {error}");
@@ -89,7 +92,7 @@ pub(crate) fn acceptor(app: &Arc<App>, domain: Option<&str>) -> Result<Option<Tl
                                 "Could not get a certificate: {error}. Check that the domain points here and that port 443 \
                                  reaches this server."
                             );
-                            reach::set(&app, Reach::Problem { message });
+                            reach::set(&app, Reach::Problem(message));
                         }
                     }
                 }

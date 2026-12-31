@@ -8,7 +8,7 @@ use oniontato_protocol::{self as protocol, ErrorCode, Role, server_frame};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::app::{App, hex, random, unhex};
-use crate::members::{parse_role, role_from, role_name};
+use crate::members::{given_role, role_from};
 use crate::session::{Session, hash_secret, new_secret};
 use crate::{Error, Reply, audit, policy};
 
@@ -86,7 +86,7 @@ impl Stored {
             created_at: self.created_at,
             expires_at: self.expires_at,
             uses_left: self.uses_left,
-            role: role_name(self.role).to_owned(),
+            role: self.role as i32,
         }
     }
 }
@@ -260,7 +260,7 @@ pub async fn admin_create(
     org: [u8; 16],
     new: NewInvite,
 ) -> Result<(InviteRow, String), Error> {
-    let role = new.role.as_deref().map(parse_role).transpose()?;
+    let role = new.role.map(given_role).transpose()?;
     let terms = terms(
         &*policy::of(app, org).await?,
         new.ttl_hours.unwrap_or(0),

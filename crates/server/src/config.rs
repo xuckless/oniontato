@@ -4,7 +4,8 @@ use std::net::SocketAddr;
 use std::ops::Deref;
 use std::path::Path;
 
-use oniontato_admin_api::{BackupConfig, Certificate, DashboardAccess, ServerConfig};
+use oniontato_admin_api::server_config::Certificate;
+use oniontato_admin_api::{DashboardAccess, ServerConfig};
 
 use crate::Error;
 
@@ -26,7 +27,7 @@ impl Default for Config {
         Self(ServerConfig {
             listen: "0.0.0.0:8443".into(),
             domain: None,
-            certificate: Certificate::None,
+            certificate: None,
             relay: None,
             call_port: 3478,
             max_orgs: 1,
@@ -34,14 +35,12 @@ impl Default for Config {
             keep_disk_free: 5 * 1024 * 1024 * 1024,
             bandwidth_bps: 0,
             keep_awake: false,
-            dashboard_access: DashboardAccess::ThisComputer,
+            dashboard_access: DashboardAccess::ThisComputer as i32,
             plain_http_for_others: false,
-            backups: BackupConfig {
-                folder: None,
-                every_hours: 24,
-                keep: 7,
-                encrypted: true,
-            },
+            backup_folder: None,
+            backup_every_hours: 24,
+            backup_keep: 7,
+            backup_encrypted: true,
             start_at_login: false,
             log_level: "info".into(),
         })
@@ -69,7 +68,7 @@ const RULES: &[Rule] = &[
     (
         "certificate",
         |c| {
-            !matches!(c.certificate, Certificate::Automatic { .. })
+            !matches!(c.certificate, Some(Certificate::Automatic(_)))
                 || c.domain.is_some()
                 || c.relay.is_some()
         },
@@ -77,12 +76,12 @@ const RULES: &[Rule] = &[
     ),
     (
         "certificate",
-        |c| c.relay.is_none() || c.certificate != Certificate::None,
+        |c| c.relay.is_none() || c.certificate.is_some(),
         "A relay needs a certificate on this server.",
     ),
     (
         "call_port",
-        |c| c.call_port > 0,
+        |c| (1..=u32::from(u16::MAX)).contains(&c.call_port),
         "Choose a call port from 1 to 65535.",
     ),
     (

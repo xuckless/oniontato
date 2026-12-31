@@ -12,11 +12,11 @@ publish.workspace = true
 unsafe_code = "deny"
 
 [dev-dependencies]
+oniontato-admin-api.workspace = true
 oniontato-client-core.workspace = true
 oniontato-server.workspace = true
 env_logger.workspace = true
 futures.workspace = true
 reqwest.workspace = true
-serde_json.workspace = true
 tempfile.workspace = true
 tokio.workspace = true

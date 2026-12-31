@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::serve::{Listener, ListenerExt};
-use oniontato_admin_api::{Certificate, Reach};
+use oniontato_admin_api::server_config::Certificate;
+use oniontato_admin_api::status::Reach;
+use oniontato_protocol::Ack;
 use oniontato_tunnel::{Client, Status, TunnelConfig};
 use rusqlite::OptionalExtension;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -36,7 +38,7 @@ pub struct Reachability {
 impl Default for Reachability {
     fn default() -> Self {
         Self {
-            state: Reach::LocalOnly,
+            state: Reach::LocalOnly(Ack {}),
             relay_host: None,
         }
     }
@@ -70,7 +72,7 @@ pub fn addresses(app: &App) -> Vec<String> {
         .as_ref()
         .map(|domain| match app.cfg.certificate {
             // Only a certificate of the owner's own says the public port is the one listened on.
-            Certificate::Files { .. } if port != 443 => format!("https://{domain}:{port}"),
+            Some(Certificate::Files(_)) if port != 443 => format!("https://{domain}:{port}"),
             _ => format!("https://{domain}"),
         });
     let relay = app
@@ -215,17 +217,17 @@ async fn tunnel(app: Arc<App>, relay: String, slots: Arc<Semaphore>, to: Sender)
                 }
                 let status = changes.borrow_and_update().clone();
                 match status {
-                    Status::Connecting => set(&app, Reach::Connecting),
-                    Status::Problem { message } => set(&app, Reach::Problem { message }),
+                    Status::Connecting => set(&app, Reach::Connecting(Ack {})),
+                    Status::Problem { message } => set(&app, Reach::Problem(message)),
                     Status::Online { host } => {
                         if tls.is_none() {
                             match tls::acceptor(&app, Some(&host)) {
                                 Ok(acceptor) => tls = acceptor,
-                                Err(error) => return set(&app, Reach::Problem { message: error.to_string() }),
+                                Err(error) => return set(&app, Reach::Problem(error.to_string())),
                             }
                         }
                         let mut reach = app.reach.write().unwrap_or_else(PoisonError::into_inner);
-                        *reach = Reachability { state: Reach::Online, relay_host: Some(host) };
+                        *reach = Reachability { state: Reach::Online(Ack {}), relay_host: Some(host) };
                     }
                 }
             }
@@ -251,13 +253,13 @@ pub async fn serve(app: Arc<App>, router: Router<()>) -> Result<(), Error> {
     let local = listener.local_addr()?;
     let tls = tls::acceptor(&app, app.cfg.domain.as_deref())?;
     match (&app.cfg.domain, &app.cfg.certificate) {
-        (Some(_), Certificate::Automatic { .. }) => set(&app, Reach::Connecting),
-        (Some(_), _) => set(&app, Reach::Online),
+        (Some(_), Some(Certificate::Automatic(_))) => set(&app, Reach::Connecting(Ack {})),
+        (Some(_), _) => set(&app, Reach::Online(Ack {})),
         (None, _) => {}
     }
     let (to, accepted) = mpsc::channel(64);
     let slots = Arc::new(Semaphore::new(HANDSHAKES));
-    let plain_for_all = app.cfg.certificate == Certificate::None && app.cfg.plain_http_for_others;
+    let plain_for_all = app.cfg.certificate.is_none() && app.cfg.plain_http_for_others;
     tokio::spawn(listen(
         listener,
         tls,

@@ -184,7 +184,7 @@ async fn public_ip(domain: Option<&str>) -> IpAddr {
 
 /// Runs until the returned server is dropped.
 pub async fn start(app: &Arc<App>) -> std::result::Result<Server, Error> {
-    let port = app.cfg.call_port;
+    let port = u16::try_from(app.cfg.call_port).map_err(Error::internal)?;
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).await?;
     let relay_address = public_ip(app.cfg.domain.as_deref()).await;
     let sources = Arc::default();

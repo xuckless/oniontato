@@ -7,7 +7,7 @@ use std::{
     sync::Arc,
 };
 
-use oniontato_admin_api::{OrgSummary, ServerConfig, Status};
+use oniontato_admin_api::{OrgSummary, Orgs, ServerConfig, Status};
 
 use crate::api::{Answer, Api};
 
@@ -137,7 +137,7 @@ impl Link {
             };
             Ok(Seen {
                 status: api.get("status")?,
-                orgs: api.get("orgs")?,
+                orgs: api.get::<Orgs>("orgs")?.orgs,
                 api,
             })
         })

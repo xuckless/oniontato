@@ -147,7 +147,7 @@ message RevokeDevice { bytes device_id = 1; }
 message SignOut {}  // ends the session and removes this device
 
 // Linking. The new device opens a link and shows LinkPayload as a QR or paste code; a signed-in device certifies it
-// and seals LinkBundle to it with HPKE (X25519, HKDF-SHA256, ChaCha20Poly1305, info LINK, aad link_id).
+// and seals LinkBundle to it with HPKE (X-Wing, HKDF-SHA256, ChaCha20Poly1305, info LINK, aad link_id).
 message LinkOpen { bytes link_id = 1; bytes device_id = 2; string device_name = 3; Platform platform = 4; }
 message LinkOpened { int64 expires_at = 1; }
 message LinkPayload {

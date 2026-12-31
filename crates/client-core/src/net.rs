@@ -576,7 +576,15 @@ impl Link {
                     let frame = frame?;
                     heard = Instant::now();
                     if let Some(to) = waiting.remove(&frame.request_id) {
-                        let _ = to.send(answer(frame.body));
+                        match answer(frame.body) {
+                            // The session ran out or was ended: nothing was done. What was asked waits, as for a lost
+                            // connection, and is asked again once signed in anew.
+                            Err(error) if matches!(
+                                error.code(),
+                                Some(ErrorCode::Unauthenticated | ErrorCode::Expired)
+                            ) => return Err(Error::Offline),
+                            reply => drop(to.send(reply)),
+                        }
                     } else if let Some(body) = frame.body.filter(|_| frame.request_id == 0) {
                         if matches!(body, server_frame::Body::DeviceRevoked(_)) {
                             return Err(Error::Invalid("This device was signed out of the org."));

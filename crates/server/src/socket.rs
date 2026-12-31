@@ -130,14 +130,6 @@ async fn serve(
                 // Typing is never answered.
                 let silent = matches!(body, client_frame::Body::Typing(_));
                 let reply = handle(&app, &mut conn, body, address, web).await;
-                // A session that ran out or was ended takes its connection along, unanswered: what was asked waits and
-                // is asked again once the client has signed in anew.
-                if reply.is_err()
-                    && let Conn::SignedIn(signed, ..) = &conn
-                    && session::over(&app, signed.token_hash, address).await
-                {
-                    break;
-                }
                 deadline = Instant::now() + conn.patience();
                 if silent {
                     continue;
@@ -291,8 +283,17 @@ async fn handle(
             B::Hello(_) | B::Authenticate(_) | B::Resume(_) | B::Register(_) | B::LinkOpen(_),
         ) => Err(Error::bad_request("This connection is already signed in.")),
         (Conn::SignedIn(signed, id, _), body) => {
-            // Sent by the app on its own.
-            let active = !matches!(body, B::AckEvents(_));
+            // Sent by the app on its own: none of these keeps an idle session alive.
+            let active = !matches!(
+                body,
+                B::AckEvents(_)
+                    | B::GetConversationDevices(_)
+                    | B::ClaimKeyPackages(_)
+                    | B::SendCommit(_)
+                    | B::RejoinGroup(_)
+                    | B::UploadKeyPackages(_)
+                    | B::ListMembers(_)
+            );
             let s = still_valid(app, signed, *id, address, active).await?;
             app.rate("requests", &s.user, app.limits.rates.requests)?;
             match body {

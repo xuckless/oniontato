@@ -71,6 +71,7 @@ fn direct() -> protocol::Conversation {
 #[derive(Default)]
 struct Server {
     devices: Vec<MemberDevice>,
+    former: Vec<MemberDevice>,
     members: Vec<protocol::Member>,
     packages: Vec<(Vec<u8>, Vec<u8>)>,
     welcomed: Vec<Vec<u8>>,
@@ -90,7 +91,7 @@ impl Server {
                 conversation_id: ROOM.0.to_vec().into(),
                 devices: self.devices.clone(),
                 epoch: self.epoch,
-                former: Vec::new(),
+                former: self.former.clone(),
             }),
             C::ListMembers(list) => {
                 self.asked.push(list.user_ids.len());
@@ -228,7 +229,11 @@ impl Scene {
     /// Lists `devices` in a conversation with Ben and returns whom the client let in.
     async fn lets_in(&self, devices: Vec<MemberDevice>) -> (Result<Id, Error>, Vec<Vec<u8>>) {
         self.server.lock().unwrap().devices = devices;
-        let result = conversations::upsert(&self.ctx, direct()).await;
+        let mut result = conversations::upsert(&self.ctx, direct()).await;
+        // The group follows a moment later; here at once.
+        if let Ok(id) = result {
+            result = conversations::reconcile(&self.ctx, id).await.map(|()| id);
+        }
         (result, self.server.lock().unwrap().welcomed.clone())
     }
 }
@@ -443,6 +448,64 @@ async fn block_stops_saying_anything_to_a_member_whose_key_is_in_doubt() {
         }
         let draft = &scene.shown().accounts[0].conversations[0].draft;
         assert_eq!(*draft, said);
+        let retry = OrgAction::Retry {
+            conversation,
+            message,
+        };
+        assert!(
+            client::do_job(&scene.ctx, Job::Action(retry))
+                .await
+                .is_err()
+        );
+    }
+}
+
+#[tokio::test]
+async fn what_was_queued_stays_once_a_key_is_in_doubt() {
+    for (key_change, sent) in [("warn", 1), ("block", 0)] {
+        let scene = Scene::new(key_change);
+        let (result, _) = scene
+            .lets_in(vec![scene.me.clone(), scene.ben.clone()])
+            .await;
+        result.unwrap();
+        scene.shown();
+        let text = messages::text(&scene.ctx, ROOM, "queued".into(), None, Vec::new()).unwrap();
+        messages::write_down(&scene.ctx, ROOM, Id([5; 16]), text).unwrap();
+        scene.pushes(&member(&posing(&listed(&core(EVE)), BEN)));
+        scene.shown();
+        messages::flush(&scene.ctx).await.unwrap();
+        assert_eq!(
+            scene.server.lock().unwrap().sent.len(),
+            sent,
+            "{key_change}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_device_that_has_gone_is_held_to_what_was_pinned() {
+    let scene = Scene::new("warn");
+    let list = vec![scene.me.clone(), scene.ben.clone()];
+    scene.lets_in(list).await.0.unwrap();
+    scene.pushes(&member(&scene.ben));
+    let old = listed(&core(BEN));
+    let ben_again = MemberDevice {
+        account_key: scene.ben.account_key.clone(),
+        ..scene.ben.clone()
+    };
+    let rows = [
+        ("one of Ben's that was taken out", ben_again, true),
+        ("another key under Ben's name", old, false),
+        ("someone never seen", listed(&core(EVE)), false),
+    ];
+    for (name, gone, admitted) in rows {
+        {
+            let mut server = scene.server.lock().unwrap();
+            server.devices = vec![scene.me.clone()];
+            server.former = vec![gone];
+        }
+        let list = conversations::devices(&scene.ctx, ROOM).await.unwrap();
+        assert_eq!(list.former.len(), usize::from(admitted), "{name}");
     }
 }
 
@@ -607,7 +670,8 @@ async fn messages_are_padded_where_the_org_or_the_person_asks() {
                 reply_to: None,
                 files: Vec::new(),
             };
-            client::do_job(&scene.ctx, Job::Action(action))
+            let key = messages::accept(&scene.ctx, &action).unwrap();
+            client::do_job(&scene.ctx, Job::Accepted(key, action))
                 .await
                 .unwrap();
         }

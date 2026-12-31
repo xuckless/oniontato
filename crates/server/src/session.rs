@@ -488,18 +488,6 @@ pub(crate) async fn current(
     Ok(stored.signed.session)
 }
 
-/// Whether only signing in anew helps: the session ran out, or no longer exists.
-pub(crate) async fn over(app: &App, token_hash: [u8; 32], address: IpAddr) -> bool {
-    current(app, token_hash, address, false)
-        .await
-        .is_err_and(|error| {
-            matches!(
-                error.to_wire().code(),
-                protocol::ErrorCode::Unauthenticated | protocol::ErrorCode::Expired
-            )
-        })
-}
-
 pub(crate) fn valid_username(name: &str) -> bool {
     (3..=32).contains(&name.len())
         && name

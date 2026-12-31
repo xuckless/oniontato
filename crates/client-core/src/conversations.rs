@@ -521,7 +521,7 @@ pub(crate) async fn devices(ctx: &Ctx, id: Id) -> Result<protocol::ConversationD
     let shown = Chat::load(&ctx.db, id)?.wire().member_ids;
     // Someone who just joined may be listed before we hear of them.
     let mut unknown = Vec::new();
-    for device in &list.devices {
+    for device in list.devices.iter().chain(&list.former) {
         if check(device)?.is_none() {
             unknown.push(device.user_id.clone());
         }
@@ -545,21 +545,31 @@ pub(crate) async fn devices(ctx: &Ctx, id: Id) -> Result<protocol::ConversationD
             ));
         }
     }
-    // Those gone from the list are admitted only with a cert that verifies, which the core checks as it takes it, and
-    // under the same keys. The current list replaces what it takes here.
+    // Those gone from the list are held to the same: the key this device first saw their owner with, one owner for
+    // good, and not listed twice. The core checks the cert as it takes it; the current list replaces what it takes here.
     let mut former = Vec::with_capacity(list.former.len());
     for device in std::mem::take(&mut list.former) {
+        let pinned = match device.user_id[..] == me.0 {
+            true => device.account_key == identity.account_key,
+            false => stored_member(&ctx.db, &device.user_id)?
+                .is_some_and(|stored| stored.key[..] == device.account_key[..]),
+        };
+        let device_id = &device.device.as_ref().ok_or(Error::Protocol)?.device_id;
+        let owner = ctx.db.read(Table::Devices, device_id)?;
         let one = std::slice::from_ref(&device);
-        let certified = ctx.core().set_devices(id.0, one).is_ok();
-        if certified && owner_known(ctx, &identity.account_key, me, &device)? != Some(false) {
+        if pinned
+            && owner.is_none_or(|owner| owner[..] == device.user_id[..])
+            && !listed.contains(device_id)
+            && ctx.core().set_devices(id.0, one).is_ok()
+        {
             former.push(device);
         }
     }
+    drop(listed);
     list.former = former;
     // Only now: the certs are checked against these account keys.
     ctx.crypto(|core| core.set_devices(id.0, &list.devices))?;
-    // The current owner of a device is written last, and wins.
-    for device in list.former.iter().chain(&list.devices) {
+    for device in list.devices.iter().chain(&list.former) {
         let cert = device.device.as_ref().ok_or(Error::Protocol)?;
         ctx.db
             .write(Table::Devices, &cert.device_id, 0, &device.user_id)?;

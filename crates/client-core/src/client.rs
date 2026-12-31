@@ -674,6 +674,7 @@ fn speaks_in(ctx: &Ctx, action: &OrgAction) -> Option<Id> {
         A::Send { conversation, .. }
         | A::SendInThread { conversation, .. }
         | A::Edit { conversation, .. }
+        | A::Retry { conversation, .. }
         | A::React { conversation, .. }
         | A::StartCall { conversation, .. }
         | A::Forward {

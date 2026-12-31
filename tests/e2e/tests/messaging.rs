@@ -2629,3 +2629,38 @@ async fn numbers_that_jump_ahead_change_nothing() {
         ann.reads(chat, "back").await;
     }
 }
+
+/// What the app does on its own, such as taking out somebody who left, is not the person at it: it doesn't keep a
+/// session from ending for want of use.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_apps_own_work_is_not_activity() {
+    let server = Server::start().await;
+    let [ann, ben] = Seat::org(&server, ["ann", "ben"]).await;
+    let group = ann.makes("pair", None, &["ben"]).await;
+    ben.enters(group).await;
+    settled(&[&ann, &ben]).await;
+    let ann_id = ann.id("ann").await.0;
+    let used = || {
+        let last = move |c: &rusqlite::Connection| {
+            let sql = "SELECT max(last_used_at) FROM sessions s JOIN devices d ON d.id = s.device_id WHERE d.user_id = ?1";
+            Ok(c.query_row(sql, [ann_id], |row| row.get::<_, i64>(0))?)
+        };
+        let db = server.app.db.clone();
+        async move { db.read(last).await.unwrap() }
+    };
+    let before = used().await;
+    server.app.advance_clock(DAY_MS / 24);
+    ben.act(OrgAction::Leave(group));
+    // Only Ann is left to make the commit that takes him out.
+    let epoch = || stored(&server, "SELECT epoch FROM conversations WHERE kind = 2");
+    tokio::time::timeout(PATIENCE, async {
+        while epoch().await < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("ann takes ben out");
+    assert_eq!(used().await, before);
+    ann.says(group, "still here").await;
+    assert!(used().await > before);
+}

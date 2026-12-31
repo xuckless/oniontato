@@ -642,7 +642,7 @@ pub(crate) fn mark(
 }
 
 /// Shows what is said and puts it in the outbox. Doing this again for the same `key` changes nothing.
-fn write_down(
+pub(crate) fn write_down(
     ctx: &Ctx,
     conversation: Id,
     key: Id,
@@ -761,7 +761,12 @@ pub(crate) async fn flush(ctx: &Ctx) -> Result<(), Error> {
         if waiting.contains(&conversation) {
             continue;
         }
-        let outcome = match deliver(ctx, conversation, key, &out.content).await {
+        // What was queued before a key came into doubt doesn't go out after it.
+        let sent = match conversations::may_speak(ctx, conversation) {
+            Ok(()) => deliver(ctx, conversation, key, &out.content).await,
+            Err(error) => Err(error),
+        };
+        let outcome = match sent {
             Ok(Some(accepted)) => Ok(accepted),
             // Until a commit or a welcome arrives; then this runs again.
             Ok(None) | Err(Error::Crypto(oniontato_crypto::Error::State(_))) => {
@@ -1229,7 +1234,11 @@ async fn mark_read(ctx: &Ctx, conversation: Id) -> Result<(), Error> {
     let counted = wire.kind() == protocol::ConversationKind::Channel
         && !chat.server_readable()
         && (wire.announcement || policy.number(keys::MESSAGES_SLOW_MODE_MS) > 0);
-    let tell = wanted && !counted && newest > chat.receipt_sent;
+    // A receipt says something too.
+    let tell = wanted
+        && !counted
+        && newest > chat.receipt_sent
+        && conversations::may_speak(ctx, conversation).is_ok();
     if tell {
         chat.receipt_sent = newest;
     }

@@ -278,12 +278,8 @@ impl Person {
 
     /// Ends this app and starts it again on the same data.
     pub async fn restart(&mut self) {
-        let mut old = self.client.changes();
-        self.client = Self::client(self.dir.path());
-        // The old engine has let go of the data once its changes end.
-        tokio::time::timeout(PATIENCE, async { while old.next().await.is_some() {} })
-            .await
-            .expect("the old client ends");
+        // The old engine lets go of the data before the new one reads it: two at once would lose what one of them takes.
+        self.start();
     }
 
     /// Waits until `find` finds something in the state.

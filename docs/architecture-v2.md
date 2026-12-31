@@ -66,9 +66,9 @@ the app behaves as before, and leaves file transfers on TCP for a minute after e
 under way waits up to 20 seconds. The certificate is held to the same rule as over TCP; nothing is
 resumed and no data goes before the handshake is done.
 
-The offer is made only to an app that came straight here: not through the relay, a tunnel or a proxy, and not yet at the
-router's address, where no UDP port is opened for it. Whoever forwards the HTTPS port by hand forwards UDP with it to get
-QUIC. The dashboard stays on TCP, and so does the certificate authority's check. A server whose call port has the HTTPS
+The offer is made only to an app that came straight here: not through the relay, a tunnel or a proxy. At the router's
+address it names the UDP port the router gave, and there is none while the router gives none (below). Whoever forwards
+the HTTPS port by hand forwards UDP with it to get QUIC. The dashboard stays on TCP, and so does the certificate authority's check. A server whose call port has the HTTPS
 port's number serves no QUIC.
 
 ### Without a domain
@@ -121,13 +121,15 @@ Cloudflare quick tunnel, started by itself. The host is told both, and what each
 tunnel goes again if the router opens later; *Ask the router again* tries.
 
 With `direct = "router"` the server asks the home router to open two ports: its HTTPS port (TCP) and the call port (UDP).
+Then, if the server serves QUIC, it asks once more, for UDP on the HTTPS port. That third one is optional: refused,
+unanswered, or lost at two renewals in a row, the way in stays as it is and apps come over TCP there.
 It asks over PCP, NAT-PMP or UPnP, and only the router that the computer's traffic leaves by. It only ever asks for a
 mapping with a lease of one hour, renews it, and gives it back when the server stops. It never reads or changes another
 setting, needs no password for the router's settings page, and replaces nobody's mapping. It asks a few times within
 seconds and then stops until the computer is on another network or the host asks again.
 
 The outcome is one of: opened; no answer; refused; the home shares its address (the router's own address is private, in
-100.64/10, or another than the public directory sees). Both ports open or neither does. IPv6 is left out: the server
+100.64/10, or another than the public directory sees). The first two ports open or neither does. IPv6 is left out: the server
 listens on IPv4 only.
 
 While the ports are open the server renews both and reads the address again every two minutes, so a home whose address

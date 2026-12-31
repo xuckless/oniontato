@@ -12,6 +12,7 @@ publish.workspace = true
 unsafe_code = "deny"
 
 [dev-dependencies]
+axum.workspace = true
 oniontato-client-core = { workspace = true, features = ["test-roots"] }
 oniontato-policy.workspace = true
 oniontato-schema.workspace = true

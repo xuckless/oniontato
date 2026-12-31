@@ -66,7 +66,15 @@ impl Route {
 
     /// One whose UDP ends somewhere else than its TCP.
     pub async fn between(far: SocketAddr, far_udp: SocketAddr) -> Self {
-        let (listener, front) = both_ports();
+        Self::on(both_ports(), far, far_udp)
+    }
+
+    /// One that listens on these.
+    pub fn on(
+        (listener, front): (std::net::TcpListener, UdpSocket),
+        far: SocketAddr,
+        far_udp: SocketAddr,
+    ) -> Self {
         let address = listener.local_addr().unwrap();
         let listener = TcpListener::from_std(listener).unwrap();
         let front = tokio::net::UdpSocket::from_std(front).unwrap();

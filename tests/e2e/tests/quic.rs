@@ -8,20 +8,25 @@ mod common;
 mod handshake;
 #[path = "common/route.rs"]
 mod route;
+#[path = "common/router.rs"]
+mod router;
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use common::{PATIENCE, Seat, Server, a_file_arrives, lan, readdressed};
+use common::{PATIENCE, Seat, Server, a_file_arrives, free_port, lan, readdressed};
+use oniontato_admin_api::Direct;
 use oniontato_client_core::action::OrgAction;
 use oniontato_client_core::state::{Connection, Delivery};
 use oniontato_policy::{Value, keys};
 use oniontato_protocol::QUIC_ALPN;
 use oniontato_server::limits::Rates;
+use oniontato_server::portmap::{self, Outcome};
 use rcgen::{CertificateParams, KeyPair};
 use route::{Route, Udp};
+use router::{Behaviour, PCP, Standin};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject as _};
 use tokio::task::JoinHandle;
 
@@ -327,4 +332,66 @@ async fn whoever_may_not_connect_is_not_answered_over_quic() {
         let heard = tokio::time::timeout(Duration::from_secs(2), connecting).await;
         assert_eq!(heard.is_ok(), answered, "from {from}: {heard:?}");
     }
+}
+
+/// A port for the server and, one above it, the two sockets of its router's outside.
+fn port_and_outside() -> (u16, (TcpListener, UdpSocket)) {
+    loop {
+        let port = free_port();
+        let above = (Ipv4Addr::LOCALHOST, port + 1);
+        if let (Ok(tcp), Ok(udp)) = (TcpListener::bind(above), UdpSocket::bind(above)) {
+            tcp.set_nonblocking(true).unwrap();
+            udp.set_nonblocking(true).unwrap();
+            return (port, (tcp, udp));
+        }
+    }
+}
+
+/// The router stands in on loopback and gives other outside numbers than the inside ones; the path forwards from the
+/// outside to the server, as a router does.
+#[tokio::test(flavor = "multi_thread")]
+async fn at_the_routers_address_files_go_over_quic_on_the_port_it_gave() {
+    let standin = Standin::start(
+        Ipv4Addr::new(127, 0, 0, 1),
+        Behaviour {
+            address: Ipv4Addr::LOCALHOST,
+            shift: 1,
+            ..PCP
+        },
+    )
+    .await;
+    let (port, outside) = port_and_outside();
+    let server = Server::start_in(
+        tempfile::tempdir().unwrap(),
+        port,
+        |config, _| config.0.direct = Direct::Router as i32,
+        Default::default(),
+    )
+    .await;
+    let forwarded = Route::on(outside, listening(&server), listening(&server));
+    server.app.portmap.ask(portmap::Router::At {
+        address: Ipv4Addr::new(127, 0, 0, 1),
+        search: standin.search,
+    });
+    let mut outcomes = server.app.portmap.outcomes();
+    let held = outcomes.wait_for(|o| matches!(o, Outcome::Opened { quic: Some(_), .. }));
+    tokio::time::timeout(PATIENCE, held).await.unwrap().unwrap();
+
+    let at_router = format!("https://{}", forwarded.address);
+    let ann = Seat::new("ann", readdressed(&server.org("home").await, &at_router)).await;
+    let ben = Seat::new("ben", server.invite("home").await).await;
+    let contents = vec![7; SIZE];
+    tokio::time::timeout(PATIENCE, async {
+        for attempt in 0.. {
+            let before = forwarded.carried.load(Ordering::SeqCst);
+            let text = format!("through the router {attempt}");
+            a_file_arrives(&ann, &ben, ["ann", "ben"], &text, &contents).await;
+            if forwarded.carried.load(Ordering::SeqCst) - before > SIZE {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("files go over QUIC");
+    standin.stop().await;
 }

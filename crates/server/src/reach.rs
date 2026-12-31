@@ -86,6 +86,8 @@ pub struct Reachability {
     quic: bool,
     /// The outside address, while the router keeps a port open for it.
     router: Option<String>,
+    /// The outside UDP port there that leads to QUIC, while the router keeps one open.
+    router_quic: Option<u16>,
     /// This computer's address on its own network, while the router is the way: what people at home use.
     home: Option<String>,
     /// The origin the relay gave, while the name is this server's.
@@ -106,6 +108,7 @@ impl Default for Reachability {
             ways: std::array::from_fn(|_| Reach::LocalOnly(Ack {})),
             quic: false,
             router: None,
+            router_quic: None,
             home: None,
             relay: None,
             added: Vec::new(),
@@ -329,12 +332,15 @@ pub fn addresses(app: &App) -> Vec<String> {
 }
 
 /// The UDP port that takes an app which dialled `origin`, if one does: the same number, where this server listens for
-/// it. Not at the router's address, where no port is open for it.
+/// it. At the router's address, whatever number the router gave, and none while it gave none.
 pub(crate) fn quic_port(app: &App, origin: &str) -> Option<u16> {
     let reach = reading(app);
     let router = reach.router.as_deref();
-    if !reach.quic || router.is_some_and(|router| router.eq_ignore_ascii_case(origin)) {
+    if !reach.quic {
         return None;
+    }
+    if router.is_some_and(|router| router.eq_ignore_ascii_case(origin)) {
+        return reach.router_quic;
     }
     let port = origin
         .rsplit_once(':')
@@ -408,9 +414,13 @@ fn moves(app: &App, change: impl FnOnce(&mut Reachability)) {
     }
 }
 
-/// Takes the outside address the router opened and the one on the home network, or none.
-pub(crate) fn router_is(app: &App, outside: Option<String>, home: Option<String>) {
-    moves(app, |reach| (reach.router, reach.home) = (outside, home));
+/// Takes the outside address the router opened, with its port for QUIC, and the one on the home network, or none.
+pub(crate) fn router_is(app: &App, outside: Option<(String, Option<u16>)>, home: Option<String>) {
+    let (outside, quic) =
+        outside.map_or_else(Default::default, |(origin, quic)| (Some(origin), quic));
+    moves(app, |reach| {
+        (reach.router, reach.router_quic, reach.home) = (outside, quic, home);
+    });
 }
 
 /// Takes the relay's origin, or none.
@@ -1008,7 +1018,8 @@ pub async fn serve_on(
     ways.spawn(stats::run(Arc::clone(&app)));
     ways.spawn(test_own(Arc::clone(&app)));
     ways.spawn(directory::run(Arc::clone(&app)));
-    ways.spawn(portmap::run(Arc::clone(&app), local.port()));
+    let quic = reading(&app).quic;
+    ways.spawn(portmap::run(Arc::clone(&app), local.port(), quic));
     // Apart from the other ways: it is closed, not dropped, when the server stops.
     let (close_relay, closing) = oneshot::channel();
     let mut relay_way = JoinSet::new();
@@ -1064,12 +1075,18 @@ mod tests {
             ("https://[2001:db8::7]:9000", Some(9000)),
             ("https://chat.example.com", Some(443)),
             ("https://[2001:db8::7]", Some(443)),
-            // No UDP port is opened in the router for it yet.
+            // The router keeps no UDP port open for it.
             (ROUTER, None),
         ];
         for (origin, port) in rows {
             assert_eq!(quic_port(&app, origin), port, "{origin}");
         }
+        writing(&app).router_quic = Some(50_000);
+        assert_eq!(
+            quic_port(&app, ROUTER),
+            Some(50_000),
+            "as the router gave it"
+        );
     }
 
     #[tokio::test]

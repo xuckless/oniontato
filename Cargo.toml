@@ -65,6 +65,8 @@ log = "0.4"
 nokhwa = { version = "0.10.11", features = ["input-native"] }
 prost = "0.14"
 # Never our own QUIC. aws-lc like every TLS connection here, so its first key exchange is the post-quantum one.
+hyper = { version = "1", default-features = false, features = ["client", "http1"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
 qrcode = { version = "0.14", default-features = false }
 # No provider of its own: its built-in one is ring, which has no ML-KEM. Whoever builds a client installs aws-lc first.

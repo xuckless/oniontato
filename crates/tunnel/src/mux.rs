@@ -4,11 +4,12 @@
 use std::future::{Future, poll_fn};
 use std::io;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio_util::compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
 use yamux::{Config, Connection, ConnectionError, Mode};
 
@@ -33,6 +34,71 @@ pub fn transport(idle: Duration, streams: u32) -> quinn::TransportConfig {
         .max_concurrent_uni_streams(0_u8.into())
         .datagram_receive_buffer_size(None);
     transport
+}
+
+/// [`transport`] as both ends of an app's connection to its server have it. A stream may bring a chunk of a file whole
+/// before it is read, and the connection several on the way at once.
+pub fn app_transport(idle: Duration, streams: u32) -> quinn::TransportConfig {
+    let mut transport = transport(idle, streams);
+    transport
+        .stream_receive_window((2 * 1024 * 1024_u32).into())
+        .receive_window((16 * 1024 * 1024_u32).into());
+    transport
+}
+
+/// What a QUIC endpoint that takes connections is told. `secret` is kept across restarts: with it, one that lost a
+/// connection to a restart can still say so, by a stateless reset.
+pub fn endpoint_config(secret: &[u8; 32]) -> quinn::EndpointConfig {
+    let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, secret);
+    let mut config = quinn::EndpointConfig::new(Arc::new(key));
+    config.cid_generator(|| Box::new(Ids));
+    config
+}
+
+/// Connection ids nothing is read into. The default ones are checked with a key of this run alone, so a restarted
+/// server would drop what is still sent to the one before, instead of answering that it doesn't know it.
+struct Ids;
+
+/// The length of those.
+const ID: usize = 8;
+
+impl quinn::ConnectionIdGenerator for Ids {
+    fn generate_cid(&mut self) -> quinn::ConnectionId {
+        let mut id = [0; ID];
+        // The system's randomness doesn't fail; were it to, the id would only be refused as taken.
+        let _ = aws_lc_rs::rand::fill(&mut id);
+        quinn::ConnectionId::new(&id)
+    }
+
+    fn cid_len(&self) -> usize {
+        ID
+    }
+
+    fn cid_lifetime(&self) -> Option<Duration> {
+        None
+    }
+}
+
+/// A slot among `handshakes`, of which there are `most`, for this attempt; or nothing for it. Once half are taken, a
+/// sender must first prove that the address it names is its own, so that made-up ones can't take the rest.
+pub fn admit(
+    incoming: quinn::Incoming,
+    handshakes: &Arc<Semaphore>,
+    most: usize,
+) -> Option<(quinn::Incoming, OwnedSemaphorePermit)> {
+    let crowded = handshakes.available_permits() <= most / 2;
+    if crowded && !incoming.remote_address_validated() {
+        // Fails only for one that has proven it already.
+        let _ = incoming.retry();
+        return None;
+    }
+    match Arc::clone(handshakes).try_acquire_owned() {
+        Ok(slot) => Some((incoming, slot)),
+        Err(_) => {
+            incoming.ignore();
+            None
+        }
+    }
 }
 
 /// One QUIC stream in both directions.

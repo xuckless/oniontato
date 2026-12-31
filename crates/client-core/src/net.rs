@@ -6,21 +6,22 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use futures::{SinkExt, StreamExt};
+use futures::{Sink, SinkExt, Stream, StreamExt};
 use oniontato_crypto::{Core, Record};
 use oniontato_protocol::{
     self as protocol, ErrorCode, address, client_frame, prost::Message as _, server_frame,
 };
+use oniontato_tunnel::mux;
 use serde::{Deserialize, Serialize};
 use tokio::{
-    net::TcpStream,
+    io::{AsyncRead, AsyncWrite},
     sync::{Notify, mpsc, oneshot, watch},
     time::{Instant, timeout},
 };
 use tokio_tungstenite::{
-    Connector, MaybeTlsStream, WebSocketStream,
+    Connector, MaybeTlsStream, WebSocketStream, client_async,
     tungstenite::{
-        Message,
+        Error as Failure, Message,
         client::IntoClientRequest as _,
         http::{HeaderValue, header::USER_AGENT},
     },
@@ -34,6 +35,7 @@ use crate::{
     directory::{self, Looks},
     event::{Change, Emit},
     join::Facts,
+    quic,
     state::{AppState, Connection, Privacy},
     trust,
 };
@@ -42,6 +44,8 @@ const CONNECT: Duration = Duration::from_secs(10);
 const REQUEST: Duration = Duration::from_secs(30);
 pub(crate) const PING: Duration = Duration::from_secs(20);
 const SILENCE: Duration = Duration::from_secs(30);
+/// How long QUIC that didn't work is left alone by file transfers.
+const AGAIN: Duration = Duration::from_secs(60);
 const MAX_BACKOFF: u64 = 30;
 const FAREWELL_BACKOFF: u64 = 3600;
 /// Trying again by itself can't help with these. Being rate limited is none of them.
@@ -62,9 +66,17 @@ const GONE: [ErrorCode; 4] = [
     ErrorCode::BadSignature,
 ];
 
+/// A WebSocket, over whichever carries it.
+trait Frames:
+    Stream<Item = Result<Message, Failure>> + Sink<Message, Error = Failure> + Send + Unpin
+{
+}
+
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Frames for WebSocketStream<T> {}
+
 /// One socket, before or after signing in.
 pub(crate) struct Socket {
-    ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    ws: Box<dyn Frames>,
     last_id: u64,
 }
 
@@ -76,73 +88,43 @@ pub(crate) struct Greeted {
     pub client_nonce: [u8; 32],
     /// Its certificate is good only because it signed it: what else goes to `address` must show the same.
     pub pin: Option<trust::Pin>,
+    /// The connection this socket is a stream of, if it is one.
+    pub quic: Option<quinn::Connection>,
 }
 
 fn offline<E>(_: E) -> Error {
     Error::Offline
 }
 
-/// The addresses in order, until one answers as the pinned server.
+/// The addresses in order, until one answers as the pinned server. `quic` is an address that offered QUIC before, and
+/// the port: there both are tried at once.
 pub(crate) async fn greet(
     addresses: &[String],
     org: &str,
     server_key: &[u8],
+    quic: Option<&(String, u16)>,
 ) -> Result<Greeted, Error> {
     // Why the first address failed: it is the newest, and an old one that answers wrongly says less.
     let mut failed = None;
     for address in addresses {
+        let over = |port| greet_one(address, org, server_key, port);
+        let port = quic.filter(|(at, _)| at == address).map(|(_, port)| *port);
         let attempt = async {
-            address::span(address).map_err(Error::Invalid)?;
-            // "https://" becomes "wss://" and "http://" becomes "ws://".
-            let url = format!("{}{}", address.replacen("http", "ws", 1), protocol::WS_PATH);
-            let mut request = url.into_client_request().map_err(offline)?;
-            // Some proxies turn away whoever does not name themselves. No version, no platform.
-            let agent = HeaderValue::from_static(trust::AGENT);
-            request.headers_mut().insert(USER_AGENT, agent);
-            let (config, unproven) = trust::socket()?;
-            let (ws, _) = tokio_tungstenite::connect_async_tls_with_config(
-                request,
-                None,
-                false,
-                Some(Connector::Rustls(Arc::new(config))),
-            )
-            .await
-            .map_err(offline)?;
-            let certificate = match ws.get_ref() {
-                MaybeTlsStream::Rustls(tls) => tls.get_ref().1.peer_certificates(),
-                _ => None,
+            let Some(port) = port else {
+                return over(None).await;
             };
-            let shown = trust::shown(certificate.and_then(|c| c.first()), &unproven);
-            let mut socket = Socket { ws, last_id: 0 };
-            let client_nonce = random::<32>()?;
-            let speaks = trust::speaks();
-            let hello = protocol::Hello {
-                protocol_version: speaks.max,
-                min_protocol_version: speaks.min,
-                org: org.to_owned(),
-                client_nonce: client_nonce.to_vec().into(),
-                address: address.clone(),
-            };
-            let challenge = reply!(
-                socket.call(client_frame::Body::Hello(hello)).await?,
-                Challenge
-            )?;
-            oniontato_crypto::verify_server_hello(
-                &challenge,
-                &client_nonce,
-                server_key,
-                address,
-                speaks,
-            )?;
-            // Until here nothing but `Hello` was said.
-            let pin = shown.proven_by(&challenge.tls_cert_sha256)?;
-            Ok(Greeted {
-                socket,
-                address: address.clone(),
-                challenge,
-                client_nonce,
-                pin,
-            })
+            let (tcp, udp) = (over(None), over(Some(port)));
+            tokio::pin!(tcp, udp);
+            tokio::select! {
+                first = &mut tcp => match first {
+                    Ok(greeted) => Ok(greeted),
+                    Err(error) => udp.await.map_err(|_| error),
+                },
+                first = &mut udp => match first {
+                    Ok(greeted) => Ok(greeted),
+                    Err(_) => tcp.await,
+                },
+            }
         };
         match timeout(CONNECT, attempt)
             .await
@@ -157,6 +139,77 @@ pub(crate) async fn greet(
     Err(failed.unwrap_or(Error::Offline))
 }
 
+/// One address, over TCP or over QUIC on the port given.
+async fn greet_one(
+    address: &str,
+    org: &str,
+    server_key: &[u8],
+    port: Option<u16>,
+) -> Result<Greeted, Error> {
+    address::span(address).map_err(Error::Invalid)?;
+    // "https://" becomes "wss://" and "http://" becomes "ws://".
+    let url = format!("{}{}", address.replacen("http", "ws", 1), protocol::WS_PATH);
+    let mut request = url.into_client_request().map_err(offline)?;
+    // Some proxies turn away whoever does not name themselves. No version, no platform.
+    let agent = HeaderValue::from_static(trust::AGENT);
+    request.headers_mut().insert(USER_AGENT, agent);
+    let (ws, shown, quic): (Box<dyn Frames>, _, _) = match port {
+        None => {
+            let (config, unproven) = trust::socket()?;
+            let (ws, _) = tokio_tungstenite::connect_async_tls_with_config(
+                request,
+                None,
+                false,
+                Some(Connector::Rustls(Arc::new(config))),
+            )
+            .await
+            .map_err(offline)?;
+            let certificate = match ws.get_ref() {
+                MaybeTlsStream::Rustls(tls) => tls.get_ref().1.peer_certificates(),
+                _ => None,
+            };
+            let shown = trust::shown(certificate.and_then(|c| c.first()), &unproven);
+            (Box::new(ws), shown, None)
+        }
+        Some(port) => {
+            let (connection, shown) = quic::open(address, port).await.ok_or(Error::Offline)?;
+            let stream = connection.open_bi().await.map_err(offline)?;
+            // The stream is inside TLS already: the upgrade is the plain one.
+            let plain = request.uri().to_string().replacen("wss", "ws", 1);
+            *request.uri_mut() = plain.parse().map_err(offline)?;
+            let (ws, _) = client_async(request, mux::quic_stream(stream, None))
+                .await
+                .map_err(offline)?;
+            (Box::new(ws), shown, Some(connection))
+        }
+    };
+    let mut socket = Socket { ws, last_id: 0 };
+    let client_nonce = random::<32>()?;
+    let speaks = trust::speaks();
+    let hello = protocol::Hello {
+        protocol_version: speaks.max,
+        min_protocol_version: speaks.min,
+        org: org.to_owned(),
+        client_nonce: client_nonce.to_vec().into(),
+        address: address.to_owned(),
+    };
+    let challenge = reply!(
+        socket.call(client_frame::Body::Hello(hello)).await?,
+        Challenge
+    )?;
+    oniontato_crypto::verify_server_hello(&challenge, &client_nonce, server_key, address, speaks)?;
+    // Until here nothing but `Hello` was said.
+    let pin = shown.proven_by(&challenge.tls_cert_sha256)?;
+    Ok(Greeted {
+        socket,
+        address: address.to_owned(),
+        challenge,
+        client_nonce,
+        pin,
+        quic,
+    })
+}
+
 /// The server at an address it was known by, else where the directory says it is now.
 pub(crate) async fn find(
     addresses: &[String],
@@ -164,8 +217,9 @@ pub(crate) async fn find(
     server_key: &[u8],
     directory: Option<&protocol::Directory>,
     looks: &mut Looks,
+    quic: Option<&(String, u16)>,
 ) -> Result<Greeted, Error> {
-    let failed = match greet(addresses, org, server_key).await {
+    let failed = match greet(addresses, org, server_key, quic).await {
         Ok(greeted) => return Ok(greeted),
         Err(failed) => failed,
     };
@@ -180,7 +234,9 @@ pub(crate) async fn find(
     let mut found = directory::look(directory).await;
     // What failed a moment ago is not asked again.
     found.retain(|address| !addresses.contains(address));
-    greet(&found, org, server_key).await.map_err(|_| failed)
+    greet(&found, org, server_key, None)
+        .await
+        .map_err(|_| failed)
 }
 
 /// Said only to an org that asks for a minimum: otherwise the app's version is nobody's business.
@@ -290,8 +346,92 @@ pub(crate) struct Request {
 #[derive(Clone)]
 pub(crate) struct Live {
     address: String,
-    /// For file transfers to `address`: it accepts the certificate the socket to it accepted.
-    http: reqwest::Client,
+    /// For file transfers to `address`.
+    files: Files,
+}
+
+/// What takes file requests to a server: a QUIC connection to it while one is up, else TCP.
+#[derive(Clone)]
+pub(crate) struct Files {
+    /// It accepts the certificate the socket accepted.
+    pub http: reqwest::Client,
+    /// Where the server offered QUIC, if it did.
+    quic: Option<Arc<Offer>>,
+}
+
+/// A server's offer of QUIC, and what became of it.
+struct Offer {
+    address: String,
+    port: u16,
+    /// The hash of the certificate the server signed: every connection is held to it.
+    signed: Vec<u8>,
+    state: Mutex<Quic>,
+}
+
+/// Idle -> (a file needs it) Dialing -> Up -> (closed as unused) Dialing
+/// A dial that fails, and an Up that ends any other way -> Idle for a while, so that where UDP is dead not every
+/// request tries it.
+enum Quic {
+    /// Not to be dialled before this.
+    Idle(Instant),
+    Dialing,
+    Up(quinn::Connection),
+}
+
+impl Offer {
+    /// The connection to use now. Nothing waits for one: what finds none goes over TCP, and may have started the dial.
+    fn connection(self: &Arc<Self>) -> Option<quinn::Connection> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = Instant::now();
+        match &*state {
+            Quic::Up(connection) => match connection.close_reason() {
+                None => return Some(connection.clone()),
+                // The server closes one that carries nothing.
+                Some(quinn::ConnectionError::ApplicationClosed(_)) => {}
+                Some(_) => {
+                    *state = Quic::Idle(now + AGAIN);
+                    return None;
+                }
+            },
+            Quic::Idle(from) if now >= *from => {}
+            Quic::Idle(_) | Quic::Dialing => return None,
+        }
+        *state = Quic::Dialing;
+        let offer = Arc::clone(self);
+        tokio::spawn(async move {
+            let dialled = timeout(CONNECT, quic::open(&offer.address, offer.port)).await;
+            // Already greeted over TCP: the same certificate, or nothing is said on this connection.
+            let next = match dialled {
+                Ok(Some((connection, shown))) if shown.clone().proven_by(&offer.signed).is_ok() => {
+                    Quic::Up(connection)
+                }
+                _ => Quic::Idle(Instant::now() + AGAIN),
+            };
+            *offer.state.lock().unwrap_or_else(PoisonError::into_inner) = next;
+        });
+        None
+    }
+}
+
+impl Files {
+    #[cfg(test)]
+    fn tcp(http: reqwest::Client) -> Self {
+        Self { http, quic: None }
+    }
+
+    pub(crate) async fn send(
+        &self,
+        request: reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, Error> {
+        let up = self.quic.as_ref().and_then(Offer::connection);
+        // A chunk is asked for and put whole, so whatever QUIC doesn't answer is asked again over TCP.
+        if let Some((connection, again)) = up.zip(request.try_clone())
+            && let Some(answer) = quic::send(&connection, again.build()?).await
+        {
+            return Ok(answer);
+        }
+        Ok(request.send().await?)
+    }
 }
 
 /// The effects' side of the connection. Clones share it.
@@ -347,7 +487,7 @@ impl Conn {
         let (conn, mut wire) = Self::new();
         wire.live.send_replace(Some(Live {
             address: String::new(),
-            http: trust::http(),
+            files: Files::tcp(trust::http()),
         }));
         tokio::spawn(async move {
             while let Some(request) = wire.requests.recv().await {
@@ -404,11 +544,11 @@ impl Conn {
             .unwrap_or_default()
     }
 
-    /// Where files go, and the client that takes them there.
-    pub(crate) fn files(&self) -> Result<(String, reqwest::Client), Error> {
+    /// Where files go, and what takes them there.
+    pub(crate) fn files(&self) -> Result<(String, Files), Error> {
         let live = self.live.borrow();
         let live = live.as_ref().ok_or(Error::Offline)?;
-        Ok((live.address.clone(), live.http.clone()))
+        Ok((live.address.clone(), live.files.clone()))
     }
 
     /// The server is to be looked for at these addresses, now.
@@ -439,6 +579,8 @@ pub(crate) struct Link {
     pub http: reqwest::Client,
     /// Read for the privacy level in force.
     pub states: watch::Receiver<Arc<AppState>>,
+    /// The QUIC connection the last session was on, if it was on one.
+    pub carried: Option<quinn::Connection>,
 }
 
 /// Resumes with the saved token, else signs the challenge. None: an admin has yet to let this device in.
@@ -592,6 +734,7 @@ impl Farewell {
                     &facts.server_key,
                     facts.directory().filter(|_| may_look).as_ref(),
                     &mut looks,
+                    None,
                 )
                 .await?;
                 // Still waiting for an admin: the request is what there is to take back.
@@ -713,12 +856,19 @@ impl Link {
             .facts
             .directory()
             .filter(|_| !private || asked == Some(Ask::Look));
+        // One that fell silent gets TCP alone once: UDP may pass a handshake and no more.
+        if let Some(carried) = self.carried.take()
+            && carried.close_reason() == Some(quinn::ConnectionError::TimedOut)
+        {
+            self.facts.quic = None;
+        }
         let mut greeted = find(
             &self.facts.addresses,
             &self.facts.org,
             &self.facts.server_key,
             directory.as_ref(),
             looks,
+            self.facts.quic.as_ref(),
         )
         .await?;
         let session = loop {
@@ -739,14 +889,34 @@ impl Link {
             Some(pin) => trust::pinned_http(pin)?,
             None => self.http.clone(),
         };
+        let challenge = &greeted.challenge;
+        let port = oniontato_crypto::quic_offer(challenge, &greeted.client_nonce, &greeted.address);
+        // Where to come over QUIC next time.
+        self.facts.quic = port.map(|port| (greeted.address.clone(), port));
+        self.carried = greeted.quic.take();
+        let files = Files {
+            http,
+            quic: port.map(|port| {
+                Arc::new(Offer {
+                    address: greeted.address.clone(),
+                    port,
+                    signed: challenge.tls_cert_sha256.to_vec(),
+                    state: Mutex::new(match &self.carried {
+                        Some(connection) => Quic::Up(connection.clone()),
+                        None => Quic::Idle(Instant::now()),
+                    }),
+                })
+            }),
+        };
         wire.live.send_replace(Some(Live {
             address: greeted.address.clone(),
-            http,
+            files,
         }));
         self.report(Connection::Online);
         let _ = self.jobs.send(Job::Connected(
             Box::new(greeted.challenge),
             Box::new(session),
+            self.facts.quic.clone(),
         ));
 
         let mut socket = greeted.socket;
@@ -812,7 +982,7 @@ mod tests {
     async fn an_unanswered_request_starts_a_new_connection() {
         let live = Live {
             address: String::new(),
-            http: trust::http(),
+            files: Files::tcp(trust::http()),
         };
         for (online, reconnects) in [(true, true), (false, false)] {
             let (conn, mut wire) = Conn::new();

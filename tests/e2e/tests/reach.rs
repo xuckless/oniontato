@@ -8,15 +8,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use common::{
-    PATIENCE, Person, Seat, Server, free_port, kit_file, lan, make_kit, read_invite, readdressed,
-    use_kit,
+    PATIENCE, Person, Seat, Server, a_file_arrives, content, free_port, kit_file, lan, make_kit,
+    read_invite, readdressed, use_kit,
 };
 use futures::{SinkExt as _, StreamExt as _};
 use mainline::{Dht, MutableItem, SigningKey, Testnet};
 use oniontato_admin_api::Direct;
 use oniontato_client_core::action::OrgAction;
-use oniontato_client_core::state::{Body, Connection, Join, Message, Privacy, Transfer};
-use oniontato_client_core::{Action, Id, use_test_directory};
+use oniontato_client_core::state::{Connection, Join, Privacy, Transfer};
+use oniontato_client_core::{Action, use_test_directory};
 use oniontato_protocol::directory::{ENTRY, open, seal};
 use oniontato_protocol::{
     ClientFrame, Directory, DirectoryEntry, WS_PATH, client_frame, prost::Message as _,
@@ -63,50 +63,6 @@ fn somebody_else() -> TlsAcceptor {
     TlsAcceptor::from(Arc::new(config))
 }
 
-fn content(message: &Message) -> Option<(Id, &Transfer)> {
-    match &message.body {
-        Body::Text { files, .. } => files.first().map(|file| (file.id, &file.transfer)),
-        _ => None,
-    }
-}
-
-/// `from` sends a file in the direct chat with `to`, who downloads it and finds it unchanged.
-async fn a_file_arrives(from: &Seat, to: &Seat, names: [&'static str; 2], text: &str) {
-    let [from_name, to_name] = names;
-    let folder = tempfile::tempdir().unwrap();
-    let path = folder.path().join("recipe.txt");
-    std::fs::write(&path, text).unwrap();
-    let direct = from.direct(to_name).await;
-    from.act(OrgAction::Send {
-        conversation: direct,
-        text: text.into(),
-        reply_to: None,
-        files: vec![path],
-    });
-    assert_eq!(to.direct(from_name).await, direct);
-    let message = to.reads(direct, text).await;
-    let (file, _) = content(&message).unwrap();
-    to.act(OrgAction::Download {
-        conversation: direct,
-        message: message.key,
-        file,
-    });
-    let kept = to
-        .sees("the download", |a| {
-            let messages = &a.timelines.get(&direct)?.messages;
-            match messages
-                .iter()
-                .find_map(|m| content(m).filter(|c| c.0 == file))?
-                .1
-            {
-                Transfer::Local(kept) => Some(kept.clone()),
-                _ => None,
-            }
-        })
-        .await;
-    assert_eq!(std::fs::read_to_string(kept).unwrap(), text);
-}
-
 /// Chat and files, at an address nothing but the server's own signature vouches for, also after a restart.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_server_without_a_domain_is_reached_at_its_address() {
@@ -124,7 +80,14 @@ async fn a_server_without_a_domain_is_reached_at_its_address() {
         let origin = format!("https://{listen}");
         let ann = Seat::new("ann", readdressed(&server.org("home").await, &origin)).await;
         let ben = Seat::new("ben", readdressed(&server.invite("home").await, &origin)).await;
-        a_file_arrives(&ann, &ben, ["ann", "ben"], "boil, then mash").await;
+        a_file_arrives(
+            &ann,
+            &ben,
+            ["ann", "ben"],
+            "boil, then mash",
+            b"boil, then mash",
+        )
+        .await;
         let certificate = read(server.dir.path());
         server.restart().await;
         assert_eq!(
@@ -132,7 +95,14 @@ async fn a_server_without_a_domain_is_reached_at_its_address() {
             certificate,
             "it keeps its certificate"
         );
-        a_file_arrives(&ben, &ann, ["ben", "ann"], "salt to taste").await;
+        a_file_arrives(
+            &ben,
+            &ann,
+            ["ben", "ann"],
+            "salt to taste",
+            b"salt to taste",
+        )
+        .await;
     }
 }
 
@@ -488,7 +458,7 @@ async fn a_server_that_moved_is_found_again() {
         (a.connection == Connection::Online && ben).then_some(())
     })
     .await;
-    a_file_arrives(&ben, &ann, ["ben", "ann"], "found you").await;
+    a_file_arrives(&ben, &ann, ["ben", "ann"], "found you", b"found you").await;
 }
 
 /// A kit holds where to look too: every address in it can be out of date.

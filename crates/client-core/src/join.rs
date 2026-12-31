@@ -52,6 +52,9 @@ pub(crate) struct Facts {
     /// The wire `Directory`: where to look when every address has failed. Secret, never logged.
     #[serde(default)]
     pub directory: Vec<u8>,
+    /// The address the last session was at, and the port it offered QUIC on.
+    #[serde(default)]
+    pub quic: Option<(String, u16)>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -220,6 +223,7 @@ pub(crate) async fn preview(
         &to.server_key,
         to.directory.as_ref().filter(|_| may_look),
         &mut Looks::default(),
+        None,
     )
     .await?;
     let org = greeted.challenge.org.unwrap_or_default();
@@ -353,6 +357,7 @@ pub(crate) async fn register(dir: &Path, key: &[u8; 32], who: Newcomer) -> Resul
         &to.server_key,
         to.directory.as_ref().filter(|_| who.may_look),
         &mut Looks::default(),
+        None,
     )
     .await?;
     let org_id = Id::from_slice(&greeted.challenge.org_id)
@@ -552,9 +557,11 @@ pub(crate) async fn connected(
     ctx: &Ctx,
     challenge: protocol::Challenge,
     session: protocol::Session,
+    quic: Option<(String, u16)>,
 ) -> Result<(), Error> {
     let mut facts = Facts::load(&ctx.db)?;
     facts.token = session.token;
+    facts.quic = quic;
     let recovered = facts.recovery.take().is_some();
     facts.set_org(challenge.org.as_ref());
     facts.keeps = session.keeps.unwrap_or_default().encode_to_vec();

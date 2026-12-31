@@ -18,6 +18,7 @@ use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep_until};
 
 use crate::app::{App, Outbound, QUEUE, asked_to_stop};
+use crate::reach::Door;
 use crate::session::{self, Entry, Greeting, Session, SignedIn};
 use crate::tls::CertHash;
 use crate::{
@@ -34,6 +35,7 @@ async fn upgrade(
     State(app): State<Arc<App>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Extension(certificate): Extension<CertHash>,
+    Extension(door): Extension<Door>,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
@@ -57,14 +59,15 @@ async fn upgrade(
     ws.max_message_size(MAX_FRAME)
         .max_frame_size(MAX_FRAME)
         .on_upgrade(move |socket| async move {
-            serve(app, socket, peer.ip(), web, certificate).await;
+            serve(app, socket, peer.ip(), door, web, certificate).await;
             drop(slot);
         })
 }
 
 /// The socket's lifecycle. A state that others can push to owns the receiving end.
 enum Conn {
-    New(CertHash),
+    /// The certificate it was served, and whether it came straight here.
+    New(CertHash, bool),
     Greeted(Greeting),
     Linking(Greeting, [u8; 16], mpsc::Receiver<Outbound>),
     /// For an admin to let the device in.
@@ -76,7 +79,7 @@ impl Conn {
     /// How long the client may stay silent.
     fn patience(&self) -> Duration {
         Duration::from_secs(match self {
-            Self::New(_) | Self::Greeted(_) => 30,
+            Self::New(..) | Self::Greeted(_) => 30,
             Self::Linking(..) => linking::TTL_MS as u64 / 1000,
             Self::Waiting(..) | Self::SignedIn(..) => 300,
         })
@@ -87,7 +90,7 @@ impl Conn {
             Self::Linking(_, _, rx) | Self::SignedIn(_, _, rx) | Self::Waiting(_, _, _, rx) => {
                 rx.recv().await
             }
-            Self::New(_) | Self::Greeted(_) => std::future::pending().await,
+            Self::New(..) | Self::Greeted(_) => std::future::pending().await,
         }
     }
 }
@@ -96,10 +99,11 @@ async fn serve(
     app: Arc<App>,
     mut socket: WebSocket,
     address: IpAddr,
+    door: Door,
     web: bool,
     certificate: CertHash,
 ) {
-    let mut conn = Conn::New(certificate);
+    let mut conn = Conn::New(certificate, door.straight);
     let mut deadline = Instant::now() + conn.patience();
     // Held until the socket is done with: the server waits for that before it ends.
     let mut stopping = app.stopping.subscribe();
@@ -146,6 +150,8 @@ async fn serve(
                 // Pings and typing take no time and would hide what does.
                 let timed = !silent && !matches!(body, client_frame::Body::Ping(_));
                 let asked = Instant::now();
+                // A QUIC connection may have moved since: what the org says of addresses is asked of where it is now.
+                let address = door.moving.as_ref().map_or(address, |quic| quic.remote_address().ip());
                 let reply = handle(&app, &mut conn, body, address, web).await;
                 if timed {
                     app.stats.answers.add(asked.elapsed());
@@ -176,7 +182,7 @@ async fn serve(
 
 async fn close(app: &Arc<App>, conn: Conn) {
     match conn {
-        Conn::New(_) | Conn::Greeted(_) => {}
+        Conn::New(..) | Conn::Greeted(_) => {}
         Conn::Linking(_, link, _) => app.links.close(&link),
         Conn::Waiting(_, _, id, _) => app.lobby.leave(id),
         Conn::SignedIn(signed, id, _) => {
@@ -246,8 +252,9 @@ async fn handle(
                 server_time: app.now(),
             }))
         }
-        (&Conn::New(certificate), B::Hello(req)) => {
-            let (greeting, challenge) = session::hello(app, req, address, web, certificate).await?;
+        (&Conn::New(certificate, straight), B::Hello(req)) => {
+            let (greeting, challenge) =
+                session::hello(app, req, address, web, certificate, straight).await?;
             *conn = Conn::Greeted(greeting);
             Ok(server_frame::Body::Challenge(challenge))
         }

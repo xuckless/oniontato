@@ -17,7 +17,7 @@ use oniontato_media::{
 };
 use oniontato_policy::{Policy, Value, keys};
 use oniontato_ui_kit::text::{SCREEN_SILENT, clock, now_ms};
-use parallax::gpui::{self, TestAppContext, VisualTestContext};
+use parallax::gpui::{self, TestAppContext, VisualTestContext, WindowVisibility};
 
 use super::{Cue, Engine, captures, follow, window};
 use crate::{
@@ -390,6 +390,18 @@ fn there_is_a_picture_for_everyone_and_only_those_shown_are_watched(cx: &mut Tes
         Source::PeerCamera(vec![2]),
         Source::PeerScreen(vec![2]),
     ];
+    assert_eq!(watched(), all);
+
+    // Minimised or covered, nothing is watched, whatever happens in the call; shown again, everything is at once.
+    screen
+        .cx
+        .simulate_visibility_change(WindowVisibility::Hidden);
+    screen.draw();
+    assert_eq!(watched(), []);
+    screen
+        .cx
+        .simulate_visibility_change(WindowVisibility::Visible);
+    screen.draw();
     assert_eq!(watched(), all);
 
     // Ana stops her camera and we our sharing; Ben leaves.

@@ -240,6 +240,48 @@ where they can't reach each other or the level or the org says so. The server is
   modified app sends none, and no app notices a screenshot, a screen recorder or a camera pointed at the screen. Turning
   capture off only removes the button from honest apps.
 
+**What is sent follows the call**, in the app, with nothing negotiated anew (`crates/media/src/ladder.rs`):
+
+| Others in the call | Camera | Camera, relayed | Camera while you share your screen | Shared screen |
+|---|---|---|---|---|
+| 1 | as large as the line gives, 2 Mbit/s at most | same | 360 lines | 10 fps |
+| 2-3 | 540 lines, 24 fps | 360 lines, 24 fps | 180 lines | 8 fps |
+| 4 and more | 360 lines, 24 fps, fewer bits | 180 lines, 15 fps | 180 lines | 5 fps |
+
+- The org's resolution and frame rate caps still hold. A shared screen keeps its size and gives up frames.
+- **Behind the line or the computer**, a device in a call of three or more steps its camera down (to 180 lines at 10 fps
+  at the lowest) when most of its connections have been behind for 6 seconds: allotted under 70% of the planned bitrate,
+  or, by libwebrtc's own word, held back by the processor. It tries a step up after 30 quiet seconds, and waits twice as
+  long after a step that did not hold. So after a bad spell the full picture can take two minutes to come back. With two
+  people libwebrtc bends the picture itself.
+- **What nobody looks at is not sent.** An app whose call window is minimised or covered, or that does not show a
+  picture, tells its sender, sealed like every call signal. **The sender's app therefore learns whether you have its
+  picture on screen.** That is new knowledge for the members of the call, not for the server. It is shown nowhere, but a
+  changed app could show it. An app that does not know the signal goes on sending.
+- **Calls do not offer the loudness of each packet** (an RTP header outside every encryption, from which whoever relays
+  could tell who speaks), and sound has a constant bitrate. Sizes and timing still show that a call goes on, and when a
+  camera or screen is sent.
+
+**Measured, today's mesh before this and after.** All people ran on **one computer** (12 cores), each in its own network
+namespace with a shaped line: 20 ms one way, 0.25% loss each way. The picture was a synthetic 720p one. No Wi-Fi, NAT,
+relay, camera or speakers. Upload is each person's, in Mbit/s; delays are medians in ms.
+
+| People, upload line | Picture received | Upload | Sound delay | Picture delay |
+|---|---|---|---|---|
+| 2, 3-40 | 540p30, unchanged | 2.6-3.6, unchanged | 50-148, unchanged | 79-208, unchanged |
+| 4, 10 | 540p30 -> 360p24 | 8.2 -> 3.6 | 113 -> 61 | 156 -> 91 |
+| 6, 10 | 264p30 -> 360p24 | 8.9 -> 4.0 | 108 -> 74 | 145 -> 99 |
+| 8, 3 | 180p29 -> 180p19 | 2.8 -> 2.5 | 104 -> 113 | 1028 -> 215 |
+| 8, 5 | 180p30 -> 360p24 | 4.7 -> 4.5 | 107 -> 113 | 269 -> 166 |
+| 8, 10 | 180p30 -> 360p24 | 7.2 -> 5.6 | 75 -> 70 | 112 -> 112 |
+| 8, 40 | 180p30 -> 360p24 | 7.9 -> 5.7 | 95 -> 54 | 107 -> 78 |
+| 8, 10, one screen | camera 180 -> 360, screen 1080 both | 7.6 -> 5.6 | 93 -> 140 | 118 -> 130 |
+
+With four people the 360 lines were measured at 700 kbit/s; since then direct calls of three and four start at 540 lines
+and 1100 kbit/s, less than before this but not measured again. That comes to about 4.6 Mbit/s of upload for four.
+
+A picture that is looked at again is there after 0.16-0.32 s. Relayed calls were not measured.
+
 ## Ideas taken from Tor Browser
 
 | Tor Browser | Here |

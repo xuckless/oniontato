@@ -11,12 +11,13 @@ use libwebrtc::desktop_capturer::{
     CaptureError, CaptureSource, DesktopCaptureSourceType, DesktopCapturer, DesktopCapturerOptions,
 };
 use libwebrtc::native::yuv_helper;
-use libwebrtc::video_frame::{I420Buffer, VideoFrame, VideoRotation};
+use libwebrtc::video_frame::{I420Buffer, VideoBuffer, VideoFrame, VideoRotation};
 use libwebrtc::video_source::native::NativeVideoSource;
 use nokhwa::pixel_format::RgbAFormat;
 use nokhwa::utils::{CameraIndex, CameraInfo, RequestedFormat, RequestedFormatType};
 
 use crate::engine::Shared;
+use crate::ladder::Rung;
 use crate::{Access, Ask, DeviceKind, Error, MediaEvent, Source};
 
 /// Linux has one kind of source, picked in the portal's own dialog.
@@ -124,8 +125,10 @@ impl Drop for Capture {
 pub(crate) struct Sink {
     video: NativeVideoSource,
     own: Source,
+    /// The org's: our own picture is shown, and saved, no taller than this.
     max_height: u32,
-    period: Duration,
+    /// What is sent, which changes with how many are in the call.
+    shape: Shape,
     due: Mutex<Instant>,
     shared: Arc<Shared>,
 }
@@ -140,7 +143,7 @@ impl Sink {
         let mut due = self.due.lock().unwrap_or_else(PoisonError::into_inner);
         let wants = now >= *due;
         if wants {
-            *due = (*due + self.period).max(now);
+            *due = (*due + current(&self.shape).period()).max(now);
         }
         wants
     }
@@ -161,15 +164,28 @@ impl Sink {
             width as i32,
             height as i32,
         );
-        if height > self.max_height {
-            let scaled =
-                (u64::from(width) * u64::from(self.max_height) / u64::from(height)) as i32 & !1;
-            picture = picture.scale(scaled, self.max_height as i32);
-        }
+        fit(&mut picture, self.max_height);
         self.shared.publish(&self.own, &picture);
+        fit(&mut picture, current(&self.shape).height);
         self.video
             .capture_frame(&VideoFrame::new(VideoRotation::VideoRotation0, picture));
     }
+}
+
+/// Makes a picture no taller than `height`, keeping its form.
+fn fit(picture: &mut I420Buffer, height: u32) {
+    let (width, tall) = (picture.width(), picture.height());
+    if tall > height {
+        let scaled = (u64::from(width) * u64::from(height) / u64::from(tall)) as i32 & !1;
+        *picture = picture.scale(scaled, height as i32);
+    }
+}
+
+/// What a track sends now, shared with the thread that captures for it.
+pub(crate) type Shape = Arc<Mutex<Rung>>;
+
+fn current(shape: &Shape) -> Rung {
+    *shape.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 pub(crate) fn start(
@@ -177,7 +193,7 @@ pub(crate) fn start(
     device: Device,
     name: Option<String>,
     video: NativeVideoSource,
-    (max_height, max_fps): (u32, u32),
+    (max_height, shape): (u32, Shape),
     shared: Arc<Shared>,
     ask: Ask,
 ) -> Capture {
@@ -190,7 +206,7 @@ pub(crate) fn start(
         video,
         own: own.clone(),
         max_height,
-        period: Duration::from_secs(1) / max_fps,
+        shape,
         due: Mutex::new(Instant::now()),
         shared: shared.clone(),
     };
@@ -278,7 +294,7 @@ fn screen(name: Option<String>, sink: Sink, stop: &Arc<AtomicBool>) -> Result<()
     let at = position(&screen_names(&sources), name.as_ref()).unwrap_or(0);
     let source = (at < sources.len()).then(|| sources.swap_remove(at));
     let ended = Arc::new(AtomicBool::new(false));
-    let (over, period) = (ended.clone(), sink.period);
+    let (over, shape) = (ended.clone(), sink.shape.clone());
     capturer.start_capture(source, move |result| match result {
         // libyuv's "ARGB" is B, G, R, A in memory, as desktops capture.
         Ok(frame) if sink.wants() => sink.put(
@@ -296,7 +312,7 @@ fn screen(name: Option<String>, sink: Sink, stop: &Arc<AtomicBool>) -> Result<()
             return Err(Error::Failed("screen sharing stopped".into()));
         }
         capturer.capture_frame();
-        std::thread::sleep(period);
+        std::thread::sleep(current(&shape).period());
     }
     Ok(())
 }

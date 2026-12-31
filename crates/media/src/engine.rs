@@ -1,5 +1,8 @@
 //! The mesh: one task owns every peer connection and takes [`Command`]s in order, so no caller blocks.
 //!
+//! What the pictures are follows the call: how many are in it, whether our screen is shared, whether we keep up (see
+//! [`crate::ladder`]) and who looks. All of it changes on the senders, without a new negotiation.
+//!
 //! Each connection carries the same three tracks from the start (microphone, camera, screen). One that is off is
 //! disabled: a microphone then sends silence, and a picture nothing at all, because its device is stopped. So nothing
 //! is ever negotiated again. (Taking the track off its sender instead crashes in libwebrtc 0.5.2's bindings.)
@@ -29,8 +32,9 @@ use libwebrtc::peer_connection_factory::{
     IceServer, IceTransportsType, PeerConnectionFactory, RtcConfiguration,
     native::PeerConnectionFactoryExt,
 };
+use libwebrtc::rtp_parameters::DegradationPreference;
 use libwebrtc::session_description::{SdpType, SessionDescription};
-use libwebrtc::stats::RtcStats;
+use libwebrtc::stats::{QualityLimitationReason, RtcStats};
 use libwebrtc::video_frame::{
     I420Buffer, VideoBuffer, VideoFormatType, VideoFrame as VideoFrameOut, VideoRotation,
 };
@@ -39,7 +43,8 @@ use libwebrtc::video_stream::native::NativeVideoStream;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::JoinHandle;
 
-use crate::capture::{self, Capture, Device};
+use crate::capture::{self, Capture, Device, Shape};
+use crate::ladder::{Load, Pace, Plan, Rung};
 use crate::{
     Access, Ask, CallMedia, Chosen, DeviceKind, Devices, Error, LAST_KEY_OPENS, MediaConfig,
     MediaEvent, Signal, Source, VideoFrame, Watch, access,
@@ -55,6 +60,8 @@ enum Track {
 /// The stream id each [`Track`] travels under, in the order the connections carry them.
 const STREAMS: [&str; 3] = ["microphone", "camera", "screen"];
 const LEVEL_EVERY: Duration = Duration::from_millis(200);
+/// How often it is judged whether we keep up.
+const PACE_EVERY: Duration = Duration::from_secs(1);
 /// How long a new connection may take before it is tried again.
 const FIRST_TRY: Duration = Duration::from_secs(10);
 /// After the path to a peer is lost: the wait before each new try, and at last before giving up. A change of network
@@ -98,6 +105,12 @@ impl Shared {
         if let Some(on_event) = on_event {
             on_event(event);
         }
+    }
+
+    fn watched(&self, source: &Source) -> bool {
+        lock(&self.viewers)
+            .get(source)
+            .is_some_and(|list| !list.is_empty())
     }
 
     pub(crate) fn publish(&self, source: &Source, picture: &dyn VideoBuffer) {
@@ -145,6 +158,10 @@ enum Command {
     Remote(Vec<u8>, MediaStreamTrack, String),
     Restart(Vec<u8>),
     Switch(Track, bool),
+    /// Someone began to watch: what we look at may be more.
+    Look,
+    /// Which of our camera and screen a peer shows.
+    Shown(Vec<u8>, [bool; 2]),
     Choose(DeviceKind, Option<String>),
     /// Ask for the speaker or the microphone.
     Open(DeviceKind),
@@ -233,6 +250,30 @@ fn hidden_description(sdp: &str) -> String {
         })
         .map(|line| line + "\r\n")
         .collect()
+}
+
+/// A description without what we never negotiate, applied to those we make and those we are sent:
+/// the loudness of each packet, which travels outside every encryption and tells whoever carries the call who speaks;
+/// and a bitrate of sound that follows what is said, which tells it too.
+fn private(sdp: &str) -> String {
+    sdp.lines()
+        .filter(|line| !(line.starts_with("a=extmap:") && line.ends_with(":ssrc-audio-level")))
+        .map(|line| {
+            // Only Opus knows this parameter.
+            let opus = line.starts_with("a=fmtp:") && line.contains("useinbandfec");
+            let steady = if opus && !line.contains("cbr=1") {
+                ";cbr=1"
+            } else {
+                ""
+            };
+            format!("{line}{steady}\r\n")
+        })
+        .collect()
+}
+
+fn described(sdp: &str, kind: SdpType) -> Result<SessionDescription, Error> {
+    SessionDescription::parse(&private(sdp), kind)
+        .map_err(|_| Error::Failed("unreadable call signal".into()))
 }
 
 /// The frame cryptors of one connection, one for each of its senders and receivers, in their order.
@@ -370,6 +411,59 @@ struct Peer {
     remote: Remote,
     path: Path,
     viewing: Vec<JoinHandle<()>>,
+    /// Which of our camera and screen it shows: both, until it says.
+    looks: [bool; 2],
+    /// Which of its own we last said we show; None: to be said, on a new path too, as the last word may be lost.
+    said: Option<[bool; 2]>,
+}
+
+impl Peer {
+    /// Puts the plan on the camera's and the screen's senders: nothing is negotiated again.
+    fn tune(&self, plan: Plan) {
+        // In the order of [`STREAMS`], after the microphone.
+        let senders = self.connection.senders().into_iter().skip(1);
+        for ((sender, rung), looked) in senders.zip([plan.camera, plan.screen]).zip(self.looks) {
+            let mut parameters = sender.parameters();
+            for encoding in &mut parameters.encodings {
+                encoding.active = looked;
+                encoding.max_bitrate = Some(u64::from(rung.kbps) * 1000);
+            }
+            parameters.set_degradation_preference(match rung.sharp {
+                true => DegradationPreference::MaintainResolution,
+                false => DegradationPreference::MaintainFramerate,
+            });
+            if let Err(error) = sender.set_parameters(parameters) {
+                log::warn!("a call picture keeps its settings: {}", error.message);
+            }
+        }
+    }
+
+    /// Whether the camera's picture gets out as planned; None: nothing to judge. Only a rung that is held to its size
+    /// is judged: the others libwebrtc bends itself.
+    async fn keeps_up(&self, rung: Rung) -> Option<bool> {
+        if !rung.sharp || !self.looks[0] || self.path != Path::Up {
+            return None;
+        }
+        // A connection that is closing has no numbers.
+        let stats = self.connection.get_stats().await.ok()?;
+        // The connections carry the places in [`STREAMS`] order.
+        let camera = (Track::Camera as usize).to_string();
+        stats.iter().find_map(|stat| match stat {
+            RtcStats::OutboundRtp(s) if s.outbound.mid == camera => {
+                // The line: what libwebrtc allots the encoder, which a quiet scene does not lower. It names no limit
+                // for a line that is too small while the size is held.
+                let short = s.outbound.target_bitrate < f64::from(rung.kbps) * 700.;
+                // The computer: its own word, so that a camera that is slow in the dark does not count.
+                let cpu = matches!(
+                    s.outbound.quality_limitation_reason,
+                    QualityLimitationReason::Cpu
+                );
+                let slow = cpu && s.outbound.frames_per_second < f64::from(rung.fps) * 0.6;
+                Some(!(short || slow))
+            }
+            _ => None,
+        })
+    }
 }
 
 impl Drop for Peer {
@@ -386,8 +480,13 @@ struct Mesh {
     frames: Frames,
     rtc: RtcConfiguration,
     hide_address: bool,
-    /// Height and frames each second, at most.
+    /// The org's: height and frames each second, at most.
     caps: (u32, u32),
+    /// What the camera and the screen capture for sending.
+    shapes: [Shape; 2],
+    load: Load,
+    pace: Pace,
+    judged: Instant,
     run: capture::Run,
     chosen: Chosen,
     tracks: [MediaStreamTrack; 3],
@@ -428,6 +527,8 @@ impl Mesh {
                 _ = levels.tick() => {
                     self.frames.retire(Instant::now());
                     self.levels().await;
+                    self.judge().await;
+                    self.look();
                     let peers: Vec<_> = self.peers.keys().cloned().collect();
                     for peer in peers {
                         self.step(&peer, PathEvent::Tick).await;
@@ -458,6 +559,7 @@ impl Mesh {
             }
             Command::Remove(peer) => {
                 self.peers.remove(&peer);
+                self.retune();
             }
             Command::Description(id, description) => self.describe(id, description).await?,
             Command::Candidate(id, candidate) => {
@@ -500,13 +602,92 @@ impl Mesh {
             }
             // Sound plays by itself through the audio device.
             Command::Remote(_, MediaStreamTrack::Audio(_), _) => {}
-            Command::Switch(track, on) => self.switch(track, on),
+            Command::Switch(track, on) => {
+                self.switch(track, on);
+                self.retune();
+            }
+            Command::Look => self.look(),
+            Command::Shown(id, looks) => {
+                let plan = self.plan();
+                if let Some(peer) = self.peers.get_mut(&id) {
+                    peer.looks = looks;
+                    peer.tune(plan);
+                }
+            }
             Command::Choose(kind, name) => self.choose(kind, name),
             Command::Open(kind) => self.ask_for(kind),
             Command::Asked(kind, allowed) => self.asked(kind, allowed),
             Command::HangUp => {}
         }
         Ok(())
+    }
+
+    fn plan(&self) -> Plan {
+        self.load.plan(self.pace.down, self.caps)
+    }
+
+    /// Makes every picture what the call calls for now.
+    fn retune(&mut self) {
+        let load = Load {
+            others: self.peers.len(),
+            relayed: self.hide_address,
+            sharing: self.on[Track::Screen as usize],
+        };
+        if load != self.load {
+            let lighter = load.lighter_than(self.load);
+            self.pace = self.pace.changed(lighter, load.room(), Instant::now());
+            self.load = load;
+        }
+        let plan = self.plan();
+        for (shape, rung) in self.shapes.iter().zip([plan.camera, plan.screen]) {
+            *lock(shape) = rung;
+        }
+        for peer in self.peers.values() {
+            peer.tune(plan);
+        }
+    }
+
+    /// Steps down or up when most connections have fallen behind or caught up: the line and the computer are ours,
+    /// one slow receiver is not.
+    async fn judge(&mut self) {
+        let now = Instant::now();
+        if now.duration_since(self.judged) < PACE_EVERY || !self.on[Track::Camera as usize] {
+            return;
+        }
+        self.judged = now;
+        let rung = self.plan().camera;
+        let (mut behind, mut all) = (0, 0);
+        for peer in self.peers.values() {
+            if let Some(keeps_up) = peer.keeps_up(rung).await {
+                behind += usize::from(!keeps_up);
+                all += 1;
+            }
+        }
+        let down = self.pace.down;
+        // Nothing sharp to judge is a call that keeps up: that is how a step up is tried again.
+        self.pace = self.pace.on(behind * 2 <= all, self.load.room(), now);
+        if self.pace.down != down {
+            self.retune();
+        }
+    }
+
+    /// Tells each peer which of its pictures are shown here, when that has changed.
+    fn look(&mut self) {
+        let mut news = Vec::new();
+        for (id, peer) in &mut self.peers {
+            let shows = [
+                Source::PeerCamera(id.clone()),
+                Source::PeerScreen(id.clone()),
+            ]
+            .map(|source| self.shared.watched(&source));
+            if peer.path == Path::Up && peer.said != Some(shows) {
+                peer.said = Some(shows);
+                news.push((id.clone(), shows));
+            }
+        }
+        for (id, [camera, screen]) in news {
+            self.signal(&id, Signal::Watching { camera, screen });
+        }
     }
 
     fn signal(&self, peer: &[u8], signal: Signal) {
@@ -537,9 +718,9 @@ impl Mesh {
             .create_offer(options)
             .await
             .map_err(failed)?;
-        let sdp = offer.to_string();
+        let sdp = private(&offer.to_string());
         peer.connection
-            .set_local_description(offer)
+            .set_local_description(described(&sdp, SdpType::Offer)?)
             .await
             .map_err(failed)?;
         self.signal(id, Signal::Offer(sdp));
@@ -577,9 +758,9 @@ impl Mesh {
                 .create_answer(AnswerOptions::default())
                 .await
                 .map_err(failed)?;
-            let sdp = answer.to_string();
+            let sdp = private(&answer.to_string());
             peer.connection
-                .set_local_description(answer)
+                .set_local_description(described(&sdp, SdpType::Answer)?)
                 .await
                 .map_err(failed)?;
             self.signal(&id, Signal::Answer(sdp));
@@ -595,6 +776,8 @@ impl Mesh {
                     .map_err(failed)?;
             }
         }
+        // The senders are there now.
+        self.retune();
         Ok(())
     }
 
@@ -641,6 +824,8 @@ impl Mesh {
                 next: Instant::now() + FIRST_TRY,
             },
             viewing: Vec::new(),
+            looks: [true; 2],
+            said: None,
         };
         if offer {
             Self::attach(&new.connection, &self.tracks)?;
@@ -763,7 +948,7 @@ impl Mesh {
                 device,
                 name.clone(),
                 video.clone(),
-                self.caps,
+                (self.caps.0, self.shapes[slot - 1].clone()),
                 self.shared.clone(),
                 self.ask.clone(),
             )
@@ -789,7 +974,12 @@ impl Mesh {
         let peer = id.to_vec();
         match effect {
             Effect::Nothing => {}
-            Effect::Connected => self.shared.emit(MediaEvent::Connected { peer }),
+            Effect::Connected => {
+                if let Some(of) = self.peers.get_mut(id) {
+                    of.said = None;
+                }
+                self.shared.emit(MediaEvent::Connected { peer });
+            }
             Effect::Disconnected => self.shared.emit(MediaEvent::Disconnected { peer }),
             Effect::Retry if self.peers[id].offers => {
                 if let Err(error) = self.offer(id, true).await {
@@ -1065,12 +1255,22 @@ fn start(config: MediaConfig, backing: Backing, ask: Ask) -> Result<Box<dyn Call
     let (commands, inbox) = unbounded_channel();
     let shared = Arc::new(Shared::default());
     let or = |value: u32, fallback: u32| if value == 0 { fallback } else { value };
+    let caps = (or(config.max_height, 1080), or(config.max_fps, 30));
+    let load = Load {
+        relayed: config.relay_only,
+        ..Load::default()
+    };
+    let plan = load.plan(0, caps);
     let mesh = Mesh {
         frames: Frames::new(factory.clone(), backing.encrypts),
         factory: factory.clone(),
         rtc,
         hide_address: config.relay_only,
-        caps: (or(config.max_height, 1080), or(config.max_fps, 30)),
+        caps,
+        shapes: [plan.camera, plan.screen].map(|rung| Arc::new(Mutex::new(rung))),
+        load,
+        pace: Pace::new(Instant::now()),
+        judged: Instant::now(),
         run: backing.run,
         chosen: config.chosen,
         tracks,
@@ -1134,14 +1334,9 @@ impl CallMedia for Engine {
         let unreadable = |_| Error::Failed("unreadable call signal".into());
         self.send(match signal {
             Signal::Restart => Command::Restart(peer),
-            Signal::Offer(sdp) => Command::Description(
-                peer,
-                SessionDescription::parse(&sdp, SdpType::Offer).map_err(unreadable)?,
-            ),
-            Signal::Answer(sdp) => Command::Description(
-                peer,
-                SessionDescription::parse(&sdp, SdpType::Answer).map_err(unreadable)?,
-            ),
+            Signal::Watching { camera, screen } => Command::Shown(peer, [camera, screen]),
+            Signal::Offer(sdp) => Command::Description(peer, described(&sdp, SdpType::Offer)?),
+            Signal::Answer(sdp) => Command::Description(peer, described(&sdp, SdpType::Answer)?),
             Signal::Candidate {
                 candidate,
                 sdp_mid,
@@ -1187,6 +1382,8 @@ impl CallMedia for Engine {
             .entry(source.clone())
             .or_default()
             .push((id, show.into()));
+        // At once: the picture is wanted back quickly. Nothing to tell once the call has ended.
+        let _ = self.send(Command::Look);
         let shared = self.shared.clone();
         Watch(Some(Box::new(move || {
             if let Some(list) = lock(&shared.viewers).get_mut(&source) {
@@ -1269,6 +1466,16 @@ mod tests {
             Path::Up,
             &[(1, State(Pc::Closed), Nothing)],
         );
+    }
+
+    #[test]
+    fn a_description_tells_nothing_about_the_sound() {
+        let sent = "v=0\r\na=extmap:1 urn:ietf:params:rtp-hdrext:ssrc-audio-level\r\na=extmap:2 urn:ietf:params:rtp-hdrext:sdes:mid\r\n\
+                    a=fmtp:111 minptime=10;useinbandfec=1\r\na=fmtp:97 apt=96\r\n";
+        let wanted = "v=0\r\na=extmap:2 urn:ietf:params:rtp-hdrext:sdes:mid\r\n\
+                      a=fmtp:111 minptime=10;useinbandfec=1;cbr=1\r\na=fmtp:97 apt=96\r\n";
+        assert_eq!(private(sent), wanted);
+        assert_eq!(private(wanted), wanted);
     }
 
     #[test]

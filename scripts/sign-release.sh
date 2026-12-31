@@ -49,9 +49,14 @@ sign_release() {
         die 'the draft does not hold exactly what the run built. Nothing was signed. Find out why before anything else.'
     fi
 
+    # Only what is on main is released: a run can be started on any branch.
+    git fetch --quiet origin '+refs/heads/main:refs/remotes/origin/main' ||
+        die 'could not fetch main from origin, so the commit can not be checked. Nothing was signed.'
+    git merge-base --is-ancestor "$commit" origin/main 2>/dev/null ||
+        die "commit $commit is not on origin/main. Nothing was signed."
+
     printf '\nOniontato %s\ncommit  %s\n' "$version" "$commit"
-    git log -1 --format='        %ad  %an: %s' --date=short "$commit" 2>/dev/null ||
-        printf '        NOT in this checkout: fetch and look at it before signing.\n'
+    git log -1 --format='        %ad  %an: %s' --date=short "$commit"
     printf 'run     %s\n\n' "$run"
     cat "$work/downloaded"
     printf '\nType sign to sign these files: '

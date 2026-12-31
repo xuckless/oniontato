@@ -16,7 +16,40 @@ use oniontato_release::{keygen, verify};
 
 const SCRIPT: &str = include_str!("../../../scripts/sign-release.sh");
 const TOOL: &str = env!("CARGO_BIN_EXE_oniontato-release");
-const COMMIT: &str = "0123456789012345678901234567890123456789";
+
+fn git(root: &Path, args: &[&str]) -> String {
+    let done = Command::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+        .args(["-c", "commit.gpgsign=false", "-C"])
+        .arg(root)
+        .args(args)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", root)
+        .output()
+        .expect("git");
+    assert!(done.status.success(), "git {args:?}");
+    String::from_utf8_lossy(&done.stdout).trim().to_owned()
+}
+
+/// A checkout with an `origin` whose main has one commit, and that commit.
+fn repository(root: &Path) -> String {
+    git(root, &["init", "-q", "-b", "main"]);
+    git(root, &["commit", "-q", "--allow-empty", "-m", "released"]);
+    git(root, &["init", "-q", "--bare", "origin.git"]);
+    git(root, &["remote", "add", "origin", "origin.git"]);
+    git(root, &["push", "-q", "origin", "main"]);
+    git(root, &["rev-parse", "HEAD"])
+}
+
+/// The workflow's run is said to have built `commit`.
+fn built_from(root: &Path, commit: &str) {
+    let log = fs::read_to_string(root.join("log")).expect("the log");
+    let was = fs::read_to_string(root.join("run")).expect("the run");
+    let was = was.trim().rsplit(' ').next().expect("a commit");
+    fs::write(root.join("log"), log.replace(was, commit)).expect("written");
+    fs::write(root.join("run"), format!("Release success {commit}\n")).expect("written");
+}
 
 const GH: &str = r##"#!/bin/sh
 here=${0%/*}/..
@@ -75,8 +108,8 @@ fn program(path: &Path, text: &str) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("mode");
 }
 
-/// A draft as the workflow leaves it, whose installer holds `carries`, and the run's log.
-fn draft(root: &Path, carries: &Key) {
+/// A draft as the workflow leaves it, built from `commit`, whose installer holds `carries`, and the run's log.
+fn draft(root: &Path, carries: &Key, commit: &str) {
     for folder in ["bin", "scripts", "draft", "published", "target/release"] {
         fs::create_dir_all(root.join(folder)).expect("folder");
     }
@@ -107,13 +140,13 @@ fn draft(root: &Path, carries: &Key) {
         .current_dir(root.join("draft"))
         .output()
         .expect("the sums");
-    let mut log = format!("draft\tstep\t2026-12-31T00:00:00Z RELEASE 1.2.3 {COMMIT}\n");
+    let mut log = format!("draft\tstep\t2026-12-31T00:00:00Z RELEASE 1.2.3 {commit}\n");
     // The list without its first line is what `sha256sum` prints.
     for line in String::from_utf8_lossy(&sums.stdout).lines().skip(1) {
         log.push_str(&format!("draft\tstep\t2026-12-31T00:00:00Z SUM {line}\n"));
     }
     fs::write(root.join("log"), log).expect("written");
-    fs::write(root.join("run"), format!("Release success {COMMIT}\n")).expect("written");
+    fs::write(root.join("run"), format!("Release success {commit}\n")).expect("written");
     fs::write(root.join("draft-state"), "true\n").expect("written");
 }
 
@@ -153,15 +186,49 @@ fn a_draft_is_signed_only_as_the_run_built_it() {
     const YES: &str = "sign\nopen sesame\n";
     let keys = tempfile::tempdir().expect("a folder");
     let (old, new) = (key(keys.path(), "old"), key(keys.path(), "new"));
-    let cases: [(&str, Spoil, &str, Option<&str>); 9] = [
+    let cases: [(&str, Spoil, &str, Option<&str>); 13] = [
         ("as built", |_, _, _| {}, YES, None),
         (
             "a bridge to new keys, signed with the old ones",
             |root, _, new| {
-                draft(root, new);
+                let commit = git(root, &["rev-parse", "HEAD"]);
+                draft(root, new, &commit);
             },
             YES,
             None,
+        ),
+        (
+            "an older commit of main, fetched only now",
+            |root, _, _| {
+                git(root, &["commit", "-q", "--allow-empty", "-m", "later"]);
+                git(root, &["push", "-q", "origin", "main"]);
+                git(root, &["update-ref", "-d", "refs/remotes/origin/main"]);
+            },
+            YES,
+            None,
+        ),
+        (
+            "a commit that is not on main",
+            |root, _, _| {
+                git(root, &["commit", "-q", "--allow-empty", "-m", "elsewhere"]);
+                built_from(root, &git(root, &["rev-parse", "HEAD"]));
+            },
+            YES,
+            Some("is not on origin/main"),
+        ),
+        (
+            "a commit nobody has",
+            |root, _, _| built_from(root, &"0123456789".repeat(4)),
+            YES,
+            Some("is not on origin/main"),
+        ),
+        (
+            "no origin to ask",
+            |root, _, _| {
+                fs::remove_dir_all(root.join("origin.git")).expect("removed");
+            },
+            YES,
+            Some("could not fetch main"),
         ),
         (
             "a swapped file",
@@ -178,7 +245,8 @@ fn a_draft_is_signed_only_as_the_run_built_it() {
         (
             "another workflow's run",
             |root, _, _| {
-                fs::write(root.join("run"), format!("CI success {COMMIT}\n")).expect("written");
+                let run = fs::read_to_string(root.join("run")).expect("the run");
+                fs::write(root.join("run"), run.replace("Release", "CI")).expect("written");
             },
             YES,
             Some("not a Release run"),
@@ -213,7 +281,8 @@ fn a_draft_is_signed_only_as_the_run_built_it() {
     for (name, spoil, typed, refused) in cases {
         let root = tempfile::tempdir().expect("a folder");
         let root = root.path();
-        draft(root, &old);
+        let commit = repository(root);
+        draft(root, &old, &commit);
         fs::write(root.join("published/install.sh"), installer(&old)).expect("written");
         spoil(root, &old, &new);
         let (ok, said) = sign(root, &old, typed);
@@ -225,7 +294,7 @@ fn a_draft_is_signed_only_as_the_run_built_it() {
             continue;
         }
         assert!(
-            said.contains(COMMIT) && said.contains("1.2.3"),
+            said.contains(&commit) && said.contains("1.2.3"),
             "{name}: {said}"
         );
         let read = |file: &str| fs::read(uploaded.join(file)).expect(file);

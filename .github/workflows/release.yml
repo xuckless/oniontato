@@ -16,13 +16,13 @@ jobs:
         # The older Ubuntu, so that the programs also start on older distributions.
         os: [ubuntu-22.04, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    # No build cache: nothing that another run could have filled goes into what is released.
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - if: runner.os == 'Linux'
         run: >-
           sudo apt-get update && sudo apt-get install -y libclang-dev libfontconfig1-dev libfreetype-dev libglib2.0-dev
           libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - if: runner.os == 'macOS'
         run: cargo install cargo-parallax --version "^0.12" --locked
       # `python` is what all three have.

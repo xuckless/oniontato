@@ -45,7 +45,8 @@ Not made yet.
 
        scripts/sign-release.sh <run id> ~/oniontato-keys/release ~/oniontato-keys/release.hybrid
 
-   Read what it shows before typing `sign`: the version, the commit, every file.
+   It refuses a commit that is not on `origin/main`. Read what it shows before typing `sign`: the version, the
+   commit, every file.
 4. On the draft's page: write the notes and publish. **Not as a pre-release**: the installers take the "latest"
    release, and pre-releases are never that.
 5. Try it on a computer: the command from the download page, then `--update` on one that had the release before.

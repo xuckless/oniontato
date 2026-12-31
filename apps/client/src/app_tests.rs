@@ -12,10 +12,12 @@ use oniontato_client_core::{
 use oniontato_policy::{Value, keys};
 use oniontato_ui_kit::text::{READABLE_WARNING, SESSION_ONLY};
 use parallax::gpui::{self, TestAppContext};
+use parallax_permissions::PermissionAnswer;
 
 use crate::{
     action_tests::administered,
     app::{Boot, Front},
+    shell::Permitted,
     testing::{Core as _, NARROW, WIDE, open, open_view},
 };
 
@@ -513,4 +515,30 @@ fn the_window_is_there_before_the_app_has_started(cx: &mut TestAppContext) {
         assert_eq!(screen.says(waiting), says == waiting);
         screen.close();
     }
+}
+
+#[gpui::test]
+fn refused_notifications_are_said_in_the_settings(cx: &mut TestAppContext) {
+    use PermissionAnswer as A;
+    let rows = [
+        (A::NotAsked, false),
+        (A::Allowed, false),
+        (A::Provisional, false),
+        (A::Refused, true),
+        (A::Blocked, true),
+        (A::Restricted, true),
+    ];
+    let mut state = at(OrgPage::Home, |_| {});
+    state.route = Route::AppSettings;
+    let mut screen = open(cx, state, WIDE);
+    for (answer, said) in rows {
+        screen.cx.update(|_, cx| cx.set_global(Permitted(answer)));
+        screen.frames(2);
+        assert_eq!(
+            screen.says("isn't letting Oniontato notify you"),
+            said,
+            "{answer:?}"
+        );
+    }
+    screen.close();
 }

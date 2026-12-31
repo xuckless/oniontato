@@ -23,6 +23,7 @@ parallax-audio-playback.workspace = true
 parallax-command-palette.workspace = true
 parallax-desktop-app-lifecycle.workspace = true
 parallax-notifications.workspace = true
+parallax-permissions.workspace = true
 parallax-rich-text.workspace = true
 parallax-system.workspace = true
 parallax-tray-icon.workspace = true

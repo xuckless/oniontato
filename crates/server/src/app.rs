@@ -23,6 +23,7 @@ use crate::limits::{Limits, Rate};
 use crate::linking::Links;
 use crate::portmap::Portmap;
 use crate::reach::Reachability;
+use crate::stats::Stats;
 use crate::tickets::Tickets;
 use crate::{Db, Error};
 
@@ -41,6 +42,7 @@ pub struct App {
     pub blobs: PathBuf,
     pub started_at: i64,
     pub calls: Calls,
+    pub stats: Stats,
     pub(crate) pacer: Pacer,
     /// The server's total bandwidth cap, shared by its connections and the calls it relays.
     pub(crate) total: Arc<Pace>,
@@ -92,6 +94,7 @@ impl App {
             blobs,
             started_at: system_ms(),
             calls: Calls::default(),
+            stats: Stats::default(),
             pacer: Pacer::default(),
             total: Arc::default(),
             reach: RwLock::default(),

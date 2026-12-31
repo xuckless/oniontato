@@ -366,6 +366,10 @@ impl Portmap {
             .send_modify(|asked| asked.again = asked.again.wrapping_add(1));
     }
 
+    pub fn outcome(&self) -> Outcome {
+        *self.outcome.borrow()
+    }
+
     pub fn outcomes(&self) -> watch::Receiver<Outcome> {
         self.outcome.subscribe()
     }

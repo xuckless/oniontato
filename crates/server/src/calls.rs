@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use oniontato_policy::keys;
-use oniontato_protocol::{self as protocol, ConversationKind, Protection, server_frame};
+use oniontato_protocol::{self as protocol, CallEnd, ConversationKind, Protection, server_frame};
 use rusqlite::Connection;
 
 use crate::app::{App, hex, unhex};
@@ -47,6 +47,7 @@ enum Stage {
         answered_at: Option<i64>,
         at: i64,
         note_by: Option<[u8; 32]>,
+        why: CallEnd,
     },
 }
 
@@ -125,7 +126,7 @@ impl Call {
                 let over = self.ends_with_a_peer();
                 self.peers.retain(|peer| peer.device != device);
                 if over || self.peers.is_empty() {
-                    self.end(now, Some(device));
+                    self.end(now, Some(device), CallEnd::HungUp);
                 }
                 true
             }
@@ -136,27 +137,34 @@ impl Call {
                 self.declined.push(user);
                 if self.kind == ConversationKind::Direct {
                     let caller = self.peers.first().map(|peer| peer.device);
-                    self.end(now, caller);
+                    self.end(now, caller, CallEnd::Declined);
                 }
                 true
             }
             Event::Leave { .. } => false,
             Event::Sweep { online, allowed } => {
                 let before = self.peers.len();
+                let mut removed = false;
                 self.peers.retain_mut(|peer| {
                     peer.gone = (!online.contains(&peer.device)).then(|| peer.gone.unwrap_or(now));
-                    allowed.iter().any(|(device, _)| *device == peer.device)
-                        && peer.gone.is_none_or(|since| now - since < GRACE_MS)
+                    let may = allowed.iter().any(|(device, _)| *device == peer.device);
+                    removed |= !may;
+                    may && peer.gone.is_none_or(|since| now - since < GRACE_MS)
                 });
                 let left = self.peers.len();
                 let expires = self.expires_at();
-                let over = left == 0
-                    || (expires > 0 && now >= expires)
-                    || (left < before && self.ends_with_a_peer());
+                let dropped = left == 0 || (left < before && self.ends_with_a_peer());
+                let over = dropped || (expires > 0 && now >= expires);
                 if over {
+                    let why = match (dropped, removed) {
+                        (true, true) => CallEnd::Removed,
+                        (true, false) => CallEnd::ServerLost,
+                        (false, _) if matches!(self.stage, Stage::Ringing) => CallEnd::NoAnswer,
+                        (false, _) => CallEnd::TooLong,
+                    };
                     let writer = self.peers.iter().find(|peer| peer.gone.is_none());
                     let writer = writer.map(|peer| peer.device);
-                    self.end(now, writer);
+                    self.end(now, writer, why);
                 }
                 let mut rang_out = false;
                 if let Stage::Talking { ringing, .. } = &mut self.stage
@@ -183,11 +191,12 @@ impl Call {
         matches!(self.stage, Stage::Ringing) || self.kind == ConversationKind::Direct
     }
 
-    fn end(&mut self, at: i64, note_by: Option<[u8; 32]>) {
+    fn end(&mut self, at: i64, note_by: Option<[u8; 32]>, why: CallEnd) {
         self.stage = Stage::Ended {
             answered_at: self.answered_at(),
             at,
             note_by,
+            why,
         };
         // Their ways through the relay close with them.
         self.peers.clear();
@@ -230,9 +239,11 @@ impl Call {
                 ]
             })
             .unwrap_or_default();
-        let (ended_at, note_by) = match &self.stage {
-            Stage::Ended { at, note_by, .. } => (*at, note_by.map(|by| by.to_vec())),
-            _ => (0, None),
+        let (ended_at, note_by, end) = match &self.stage {
+            Stage::Ended {
+                at, note_by, why, ..
+            } => (*at, note_by.map(|by| by.to_vec()), *why),
+            _ => (0, None, CallEnd::default()),
         };
         protocol::Call {
             call_id: id.to_vec().into(),
@@ -255,6 +266,7 @@ impl Call {
             note_by: note_by.unwrap_or_default().into(),
             expires_at: self.expires_at(),
             revision: self.revision,
+            end: end.into(),
         }
     }
 }
@@ -268,6 +280,21 @@ impl Calls {
         u32::try_from(self.active_calls().len()).unwrap_or(u32::MAX)
     }
 
+    /// How many people are in a call.
+    pub(crate) fn people(&self) -> u32 {
+        let calls = self.active_calls();
+        let users: HashSet<[u8; 16]> = calls
+            .values()
+            .flat_map(|call| call.peers.iter().map(|peer| peer.user))
+            .collect();
+        users.len() as u32
+    }
+
+    /// Whether calls can be relayed here.
+    pub(crate) fn relays(&self) -> bool {
+        self.relay.get().is_some()
+    }
+
     pub(crate) fn offer_relay(&self, address: String) {
         // STUN and TURN start once; a second start keeps the first address.
         let _ = self.relay.set(address);
@@ -278,7 +305,7 @@ impl Calls {
     }
 
     /// Where the relay is reached: from home, and from outside if the router lets it. None before it started.
-    fn relays(&self) -> Vec<String> {
+    fn relay_addresses(&self) -> Vec<String> {
         let Some(relay) = self.relay.get() else {
             return Vec::new();
         };
@@ -349,7 +376,7 @@ async fn announce(app: &App, id: [u8; 16], last: Call, out: Vec<Listener>) -> Re
     for device in devices {
         app.registry.push_device(
             &device.0,
-            server_frame::Body::Call(call.wire(id, device, &app.calls.relays())),
+            server_frame::Body::Call(call.wire(id, device, &app.calls.relay_addresses())),
         );
     }
     Ok(())
@@ -375,7 +402,7 @@ pub(crate) async fn greet(app: &App, s: &Session) -> Result<(), Error> {
         {
             app.registry.push_device(
                 &s.device,
-                server_frame::Body::Call(call.wire(id, me, &app.calls.relays())),
+                server_frame::Body::Call(call.wire(id, me, &app.calls.relay_addresses())),
             );
         }
     }
@@ -466,7 +493,7 @@ pub async fn start_call(app: &Arc<App>, s: &Session, req: protocol::StartCall) -
             return Ok(server_frame::Body::Call(call.wire(
                 *id,
                 me,
-                &app.calls.relays(),
+                &app.calls.relay_addresses(),
             )));
         }
         if !may_start {
@@ -513,7 +540,7 @@ pub async fn start_call(app: &Arc<App>, s: &Session, req: protocol::StartCall) -
         active.insert(id, call.clone());
         (id, call)
     };
-    let reply = started.wire(id, me, &app.calls.relays());
+    let reply = started.wire(id, me, &app.calls.relay_addresses());
     announce(app, id, started, Vec::new()).await?;
     Ok(server_frame::Body::Call(reply))
 }
@@ -546,7 +573,10 @@ pub async fn join_call(app: &Arc<App>, s: &Session, req: protocol::JoinCall) -> 
             gone: None,
         };
         call.on(Event::Join(peer), app.now());
-        (call.clone(), call.wire(id, me, &app.calls.relays()))
+        (
+            call.clone(),
+            call.wire(id, me, &app.calls.relay_addresses()),
+        )
     };
     announce(app, id, joined, Vec::new()).await?;
     Ok(server_frame::Body::Call(reply))
@@ -696,9 +726,10 @@ mod tests {
             Stage::Ended {
                 answered_at,
                 note_by,
+                why,
                 ..
             } => format!(
-                "{} by {}",
+                "{} by {}, {why:?}",
                 answered_at.map_or("missed", |_| "ended"),
                 note_by.map_or(0, |device| device[0])
             ),
@@ -709,11 +740,14 @@ mod tests {
     fn the_relay_is_named_from_home_and_from_outside() {
         let calls = Calls::default();
         calls.outside_relay(Some("203.0.113.5:3478".into()));
-        assert!(calls.relays().is_empty(), "none before the relay started");
+        assert!(
+            calls.relay_addresses().is_empty(),
+            "none before the relay started"
+        );
         calls.offer_relay(":3478".into());
-        assert_eq!(calls.relays(), [":3478", "203.0.113.5:3478"]);
+        assert_eq!(calls.relay_addresses(), [":3478", "203.0.113.5:3478"]);
         calls.outside_relay(None);
-        assert_eq!(calls.relays(), [":3478"]);
+        assert_eq!(calls.relay_addresses(), [":3478"]);
     }
 
     #[test]
@@ -748,9 +782,14 @@ mod tests {
                 &[Join(2, 2), Join(2, 2)],
                 "talking [1, 2]",
             ),
-            ("declined", Direct, &[Leave(2, 2)], "missed by 1"),
-            ("cancelled", Direct, &[Leave(1, 1)], "missed by 1"),
-            ("cancelled in a group", Group, &[Leave(1, 1)], "missed by 1"),
+            ("declined", Direct, &[Leave(2, 2)], "missed by 1, Declined"),
+            ("cancelled", Direct, &[Leave(1, 1)], "missed by 1, HungUp"),
+            (
+                "cancelled in a group",
+                Group,
+                &[Leave(1, 1)],
+                "missed by 1, HungUp",
+            ),
             (
                 "one of a group declines",
                 Group,
@@ -769,7 +808,12 @@ mod tests {
                 &[Leave(1, 4)],
                 "ringing [1]",
             ),
-            ("hung up", Direct, &[Join(2, 2), Leave(1, 1)], "ended by 1"),
+            (
+                "hung up",
+                Direct,
+                &[Join(2, 2), Leave(1, 1)],
+                "ended by 1, HungUp",
+            ),
             (
                 "a group goes on",
                 Group,
@@ -792,13 +836,13 @@ mod tests {
                 "until the last leaves",
                 Group,
                 &[Join(2, 2), Leave(1, 1), Leave(2, 2)],
-                "ended by 2",
+                "ended by 2, HungUp",
             ),
             (
                 "a channel with nobody else",
                 Channel,
                 &[Leave(1, 1)],
-                "missed by 1",
+                "missed by 1, HungUp",
             ),
             (
                 "just before it rang out",
@@ -810,13 +854,13 @@ mod tests {
                 "rang out",
                 Direct,
                 &[Clock(RING_MS, ALL, ALL)],
-                "missed by 1",
+                "missed by 1, NoAnswer",
             ),
             (
                 "rang out in a group",
                 Group,
                 &[Clock(RING_MS, ALL, ALL)],
-                "missed by 1",
+                "missed by 1, NoAnswer",
             ),
             (
                 "answered calls don't ring out",
@@ -828,13 +872,13 @@ mod tests {
                 "the longest call",
                 Group,
                 &[Join(2, 2), Clock(LONGEST, ALL, ALL)],
-                "ended by 1",
+                "ended by 1, TooLong",
             ),
             (
                 "the longest call, in an empty channel",
                 Channel,
                 &[Clock(LONGEST, ALL, ALL)],
-                "missed by 1",
+                "missed by 1, TooLong",
             ),
             (
                 "a lost connection may come back",
@@ -861,7 +905,7 @@ mod tests {
                 "or not",
                 Direct,
                 &[Join(2, 2), Clock(0, &[1], ALL), Clock(GRACE_MS, &[1], ALL)],
-                "ended by 1",
+                "ended by 1, ServerLost",
             ),
             (
                 "or not, in a group",
@@ -878,13 +922,13 @@ mod tests {
                 "the caller is lost while it rings",
                 Direct,
                 &[Clock(0, &[], ALL), Clock(GRACE_MS, &[], ALL)],
-                "missed by 0",
+                "missed by 0, ServerLost",
             ),
             (
                 "everyone is lost",
                 Group,
                 &[Join(2, 2), Clock(0, &[], ALL), Clock(GRACE_MS, &[], ALL)],
-                "ended by 0",
+                "ended by 0, ServerLost",
             ),
             (
                 "removed from the conversation",
@@ -896,13 +940,13 @@ mod tests {
                 "removed from the org, one to one",
                 Direct,
                 &[Join(2, 2), Clock(0, ALL, &[1])],
-                "ended by 1",
+                "ended by 1, Removed",
             ),
             (
                 "what has ended stays so",
                 Direct,
                 &[Leave(1, 1), Join(2, 2), Clock(1, ALL, ALL)],
-                "missed by 1",
+                "missed by 1, HungUp",
             ),
         ];
         let bucket = Bucket::new(1);

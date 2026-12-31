@@ -20,6 +20,7 @@ use crate::Error;
 use crate::app::{App, hex, random};
 use crate::bandwidth::Pace;
 use crate::limits::per_minute;
+use crate::stats::{Dir, Kind, Way as WayIn};
 
 const REALM: &str = "oniontato";
 /// Where relayed addresses seem to be: an address reserved for documentation, which nobody has.
@@ -303,6 +304,14 @@ struct Listening {
 }
 
 impl Listening {
+    /// The call port is reached directly: neither the relay nor a tunnel carries UDP.
+    fn count(&self, dir: Dir, bytes: usize) {
+        self.app
+            .stats
+            .traffic
+            .add(WayIn::Direct, Kind::Calls, dir, bytes);
+    }
+
     /// Whether a datagram may come in. Addresses without a way open get only a trickle, to sign in with.
     fn admits(&self, from: SocketAddr) -> bool {
         self.hub.open().sources.contains_key(&from)
@@ -327,8 +336,12 @@ impl Conn for Listening {
     async fn recv_from(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr)> {
         loop {
             match Conn::recv_from(&self.socket, buf).await {
-                Ok((read, from)) if self.admits(from) => return Ok((read, from)),
-                Ok(_) => {}
+                Ok((read, from)) => {
+                    self.count(Dir::Down, read);
+                    if self.admits(from) {
+                        return Ok((read, from));
+                    }
+                }
                 // Windows reports here that an earlier answer found nobody; the next datagram is unaffected.
                 Err(error) => {
                     log::debug!("call port: {error}");
@@ -343,7 +356,9 @@ impl Conn for Listening {
     }
 
     async fn send_to(&self, buf: &[u8], target: SocketAddr) -> Result<usize> {
-        Conn::send_to(&self.socket, buf, target).await
+        let sent = Conn::send_to(&self.socket, buf, target).await?;
+        self.count(Dir::Up, sent);
+        Ok(sent)
     }
 
     fn local_addr(&self) -> Result<SocketAddr> {

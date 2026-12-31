@@ -518,7 +518,16 @@ impl Seat {
 
     /// The first is the org's owner; everyone knows everyone when this returns.
     pub async fn org<const N: usize>(server: &Server, names: [&'static str; N]) -> [Self; N] {
-        let mut link = server.org("home").await;
+        let owner = server.org("home").await;
+        Self::org_from(server, owner, names).await
+    }
+
+    /// [`Seat::org`] for an org already made, with its owner's invite.
+    pub async fn org_from<const N: usize>(
+        server: &Server,
+        mut link: String,
+        names: [&'static str; N],
+    ) -> [Self; N] {
         let mut seats = Vec::new();
         for name in names {
             seats.push(Self::new(name, link).await);

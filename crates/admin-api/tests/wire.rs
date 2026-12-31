@@ -8,7 +8,17 @@ use serde_json::json;
 /// Every message and enum of the admin API, with its numbers. A number is never changed or used again.
 const PINNED: &str = "\
 ApiError message=1 field=2
-Status version=1 started_at=2 server_key=3 addresses=4 local_only=5 connecting=6 online=7 problem=8 online_devices=9 active_calls=10 storage_used=11 disk_free=12 tunnel=13 led_here=14
+Status version=1 started_at=2 server_key=3 addresses=4 local_only=5 connecting=6 online=7 problem=8 online_devices=9 active_calls=10 storage_used=11 disk_free=12 tunnel=13 led_here=14 people_in_calls=15 files_moving=16 worst=17
+Check title=1 state=2 means=3 next=4 at=5
+Health checks=1
+LogLine n=1 at=2 level=3 target=4 text=5
+LogLines lines=1 level=2
+LogLevel level=1
+Flow up=1 down=2
+Split traffic=1 now=2 today=3 total=4
+Sample n=1 flow=2
+Timing median_us=1 p95_us=2 of=3
+Live seconds=1 minutes=2 now=3 peak=4 today=5 total=6 splits=7 bandwidth_bps=8 messages_last_minute=9 connections=10 online_devices=11 sign_ins_refused=12 requests_limited=13 active_calls=14 people_in_calls=15 files_moving=16 undelivered=17 database_bytes=18 writes=19 answers=20 memory_bytes=21 cpu_percent=22 storage_used=23 disk_free=24 started_at=25 uptime_ms=26
 WayChoice tunnel=1 origin=2
 TunnelStatus chosen=1 off=2 starting=3 online=4 problem=5 visit=6 address=7 address_changed=8
 AutomaticCertificate contact_email=1
@@ -35,6 +45,8 @@ AuditLog entries=1
 BackupRow file=1 at=2 size=3
 Backups backups=1
 BackupKey key=1
+CheckState CHECK_STATE_FINE=0 CHECK_STATE_LOOK=1 CHECK_STATE_BROKEN=2
+Traffic TRAFFIC_MESSAGES=0 TRAFFIC_FILES=1 TRAFFIC_CALLS=2 TRAFFIC_OTHER=3 TRAFFIC_DIRECT=4 TRAFFIC_RELAY=5 TRAFFIC_TUNNEL=6
 Tunnel TUNNEL_NONE=0 TUNNEL_CLOUDFLARE=1 TUNNEL_TAILSCALE=2
 DashboardAccess DASHBOARD_ACCESS_THIS_COMPUTER=0 DASHBOARD_ACCESS_NETWORK=1
 Direct DIRECT_OFF=0 DIRECT_HOME=1 DIRECT_ROUTER=2

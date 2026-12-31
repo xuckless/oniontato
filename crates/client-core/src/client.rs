@@ -367,6 +367,7 @@ impl Engine {
             transfers: features::files::Transfers::default(),
             call_keys: Mutex::default(),
             call_numbers: Mutex::default(),
+            call_why: Mutex::default(),
             new_call_key: Arc::default(),
         });
         let mut loaded = join::load(&ctx, &facts)?;

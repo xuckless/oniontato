@@ -3,6 +3,7 @@
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
 
@@ -37,6 +38,7 @@ use crate::config::Config;
 use crate::directory;
 use crate::helper::{self, Programs};
 use crate::portmap;
+use crate::stats::{self, Metered, Tag};
 use crate::tls::{self, CertHash};
 
 const HANDSHAKE: Duration = Duration::from_secs(10);
@@ -87,6 +89,8 @@ pub struct Reachability {
     added: Vec<String>,
     /// The owner's own addresses that led back here when last asked.
     led_here: Vec<String>,
+    /// When an address was last asked whether it leads here.
+    checked_at: Option<i64>,
     /// The tunnel the server runs a program for: its one state, and the address while it has one.
     tunnel: TunnelStatus,
 }
@@ -99,6 +103,7 @@ impl Default for Reachability {
             relay: None,
             added: Vec::new(),
             led_here: Vec::new(),
+            checked_at: None,
             tunnel: TunnelStatus {
                 state: Some(TunnelState::Off(Ack {})),
                 ..TunnelStatus::default()
@@ -154,6 +159,17 @@ pub fn state(app: &App) -> Reach {
         .unwrap_or(Reach::LocalOnly(Ack {}))
 }
 
+/// When an address was last asked whether it leads here.
+pub(crate) fn checked_at(app: &App) -> Option<i64> {
+    reading(app).checked_at
+}
+
+/// The relay's state, when the owner set one.
+pub(crate) fn relay_state(app: &App) -> Option<Reach> {
+    let relay = &reading(app).ways[Way::Relay as usize];
+    app.cfg.relay.as_ref().map(|_| relay.clone())
+}
+
 /// The addresses, the owner's and the tunnel's, that have led back here.
 pub(crate) fn led_here(app: &App) -> Vec<String> {
     let reach = reading(app);
@@ -190,6 +206,10 @@ pub(crate) fn tunnel_chosen(app: &App, chosen: Tunnel) {
 pub(crate) fn tunnel_state(app: &App, from: Tunnel, state: TunnelState) {
     let mut reach = writing(app);
     if reach.tunnel.chosen == from as i32 {
+        // These two are what asking the tunnel's address found.
+        if matches!(state, TunnelState::Online(_) | TunnelState::Problem(_)) {
+            reach.checked_at = Some(app.now());
+        }
         reach.tunnel.state = Some(state);
     }
 }
@@ -431,7 +451,10 @@ async fn test_own(app: Arc<App>) {
             }
         }
         let reached = !led.is_empty();
-        writing(&app).led_here = led;
+        {
+            let mut reach = writing(&app);
+            (reach.led_here, reach.checked_at) = (led, Some(app.now()));
+        }
         // While one of them does not answer, it is asked again soon.
         failures = if problem.is_some() { failures + 1 } else { 0 };
         let patient = failures >= helper::PATIENT;
@@ -484,8 +507,10 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
 type Io = Box<dyn Stream>;
 
 /// Who is on a connection and what they were served.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct Peer {
+    /// What the bytes of this connection count as.
+    tag: Tag,
     address: SocketAddr,
     certificate: CertHash,
     /// Came through the relay's tunnel rather than to this server's own port.
@@ -520,13 +545,13 @@ impl Listener for Incoming {
     }
 
     fn local_addr(&self) -> io::Result<Peer> {
-        Ok(self.local)
+        Ok(self.local.clone())
     }
 }
 
 impl Connected<IncomingStream<'_, Incoming>> for Peer {
     fn connect_info(stream: IncomingStream<'_, Incoming>) -> Self {
-        *stream.remote_addr()
+        stream.remote_addr().clone()
     }
 }
 
@@ -593,7 +618,14 @@ async fn arrived(
     mut request: Request,
     next: Next,
 ) -> Response {
-    let visit = visit(peer, app.cfg.named_proxy(), request.headers());
+    let visit = visit(peer.clone(), app.cfg.named_proxy(), request.headers());
+    // A proxy's word replaced the address: it came through a tunnel or a proxy.
+    let way = match (peer.relayed, visit.address == peer.address) {
+        (true, _) => stats::Way::Relay,
+        (false, true) => stats::Way::Direct,
+        (false, false) => stats::Way::Tunnel,
+    };
+    peer.tag.request(way, visit.admin, request.uri().path());
     request.extensions_mut().insert(ConnectInfo(visit.address));
     request.extensions_mut().insert(visit.certificate);
     if !visit.admin {
@@ -607,6 +639,7 @@ fn hand_over(
     permit: OwnedSemaphorePermit,
     to: Sender,
     address: SocketAddr,
+    tag: Tag,
     relayed: bool,
     handshake: impl Future<Output = io::Result<(Io, CertHash)>> + Send + 'static,
 ) {
@@ -614,6 +647,7 @@ fn hand_over(
         let _permit = permit;
         if let Ok(Ok((stream, certificate))) = timeout(HANDSHAKE, handshake).await {
             let peer = Peer {
+                tag,
                 address,
                 certificate,
                 relayed,
@@ -673,16 +707,23 @@ async fn listen(
             }
         };
         let tls = tls.clone().filter(|_| may_use_tls(&app.cfg, address.ip()));
+        let turned_away = Arc::clone(&app);
         let local = tcp.local_addr().map(|local| local.ip());
         let trusted = local.is_ok_and(|local| may_be_plain(&app.cfg, address.ip(), local));
-        hand_over(permit, to.clone(), address, false, async move {
+        let tag = Tag::new(stats::Way::Direct);
+        let (traffic, counted) = (Arc::clone(&app.stats.traffic), tag.clone());
+        hand_over(permit, to.clone(), address, tag, false, async move {
             let mut first = [0];
             let plain = plain_for_all
                 || (trusted && tcp.peek(&mut first).await? > 0 && first[0] != TLS_HANDSHAKE);
+            let tcp = Metered::new(tcp, traffic, counted);
             Ok(if plain {
                 (Box::new(tcp) as Io, CertHash::default())
             } else {
-                let tls = tls.ok_or_else(|| io::Error::other("no certificate for this address"))?;
+                let tls = tls.ok_or_else(|| {
+                    turned_away.limits.refused.fetch_add(1, Ordering::Relaxed);
+                    io::Error::other("no certificate for this address")
+                })?;
                 let (stream, certificate) = tls::accept(&tls, tcp).await?;
                 (Box::new(stream) as Io, certificate)
             })
@@ -771,7 +812,9 @@ async fn relayed(app: &Arc<App>, client: &Client, name: &str, slots: &Arc<Semaph
                     continue;
                 }
                 let (Some(tls), Ok(permit)) = (tls.clone(), Arc::clone(slots).try_acquire_owned()) else { continue };
-                hand_over(permit, to.clone(), visitor_address(address), true, async move {
+                let tag = Tag::new(stats::Way::Relay);
+                let stream = Metered::new(stream, Arc::clone(&app.stats.traffic), tag.clone());
+                hand_over(permit, to.clone(), visitor_address(address), tag, true, async move {
                     let (stream, certificate) = tls::accept(&tls, stream).await?;
                     Ok((Box::new(stream) as Io, certificate))
                 });
@@ -836,14 +879,16 @@ pub async fn serve_with(app: Arc<App>, router: Router<()>, options: Options) -> 
         to.clone(),
     ));
     ways.spawn(helper::run(Arc::clone(&app), local));
+    ways.spawn(stats::run(Arc::clone(&app)));
     ways.spawn(test_own(Arc::clone(&app)));
     ways.spawn(directory::run(Arc::clone(&app)));
     ways.spawn(portmap::run(Arc::clone(&app), local.port()));
     if let Some(relay) = app.cfg.relay.clone() {
         ways.spawn(tunnel(Arc::clone(&app), relay, options, slots, to));
     }
-    log::info!("listening on {local}");
+    log::info!("listening on port {}", local.port());
     let local = Peer {
+        tag: Tag::new(stats::Way::Direct),
         address: local,
         certificate: CertHash::default(),
         relayed: false,
@@ -1125,6 +1170,7 @@ mod tests {
                 headers.append(*header, value.parse().expect("a header"));
             }
             let peer = Peer {
+                tag: Tag::new(stats::Way::Direct),
                 address: from.parse().expect("an address"),
                 certificate: OURS,
                 relayed,
@@ -1143,6 +1189,7 @@ mod tests {
         // Without TLS here, only this computer may ask.
         for (from, admin) in [("127.0.0.1:5", true), ("100.64.0.9:5", false)] {
             let peer = Peer {
+                tag: Tag::new(stats::Way::Direct),
                 address: from.parse().expect("an address"),
                 certificate: CertHash::default(),
                 relayed: false,

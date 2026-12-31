@@ -3,10 +3,11 @@
 #![allow(clippy::unwrap_used)]
 
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 
 use oniontato_admin_api::{DashboardAccess, Direct};
-use oniontato_server::{App, admin, config::Config, reach, router};
+use oniontato_server::{App, admin, config::Config, reach, router, stats};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
@@ -36,6 +37,7 @@ fn lan() -> IpAddr {
 }
 
 struct Server {
+    app: Arc<App>,
     port: u16,
     _dir: TempDir,
     serving: JoinHandle<()>,
@@ -56,6 +58,7 @@ impl Server {
         config.0.data_dir = dir.path().to_string_lossy().into_owned();
         configure(&mut config);
         let app = App::open(config, dir.path()).await.unwrap();
+        let kept = app.clone();
         let shared = app.clone();
         let serving = tokio::spawn(async move {
             reach::serve(shared.clone(), router(shared)).await.unwrap();
@@ -68,6 +71,7 @@ impl Server {
         .await
         .expect("the server listens");
         Self {
+            app: kept,
             port,
             _dir: dir,
             serving,
@@ -148,5 +152,12 @@ async fn a_server_s_own_certificate_answers_others_only_when_chosen() {
         }
         let got = request.send().await.ok().map(|got| got.status().as_u16());
         assert_eq!(got, answer, "{direct:?} {from} {path}");
+        // One closed before TLS counts as turned away.
+        let turned_away = stats::live(&server.app, 0).await.unwrap().requests_limited;
+        assert_eq!(
+            turned_away > 0,
+            answer.is_none(),
+            "{direct:?} {from} {path}"
+        );
     }
 }

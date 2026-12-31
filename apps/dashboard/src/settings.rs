@@ -12,11 +12,12 @@ use parallax::{
     widgets::generic::{Button, Select, Switch, TextField},
 };
 
+use crate::leave::{Choice, Ending};
 use crate::{
     computer::KEEPS_AWAKE,
     dashboard::{Dashboard, Data, Load},
     pages::{button, muted, optional, text},
-    server::{Host, Link, LinkEvent, Then},
+    server::{Host, Link, Then},
 };
 
 type Fresh = fn() -> Option<Certificate>;
@@ -72,7 +73,7 @@ fn number<T: std::str::FromStr>(text: &str, into: &mut T) -> bool {
     text.trim().parse().map(|value| *into = value).is_ok()
 }
 
-const MEGABIT: f64 = 1_000_000.;
+pub const MEGABIT: f64 = 1_000_000.;
 
 const FIELDS: [Field; 15] = [
     Field {
@@ -411,7 +412,7 @@ impl Dashboard {
         );
         if child {
             body.push(button("restart", "Restart the server", cx, |this, cx| {
-                this.send(LinkEvent::Stop(Then::StartAgain), cx);
+                this.leave(Choice::Ask(Ending::Stop(Then::StartAgain)), cx);
             }));
         }
         body

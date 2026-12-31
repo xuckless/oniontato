@@ -23,7 +23,7 @@ use crate::{
         Here, Link, Then,
         tests::{own_folder, until},
     },
-    settings::{NETWORK_RISK, PLAIN_BACKUP_RISK, PLAIN_HTTP_RISK, WAYS_IN},
+    settings::{KEEP_AWAKE, NETWORK_RISK, PLAIN_BACKUP_RISK, PLAIN_HTTP_RISK, WAYS_IN},
 };
 
 /// How many times over the computer is being kept awake.
@@ -313,8 +313,7 @@ pub fn walk(program: &Path, cx: &mut TestAppContext) {
     app.screen.press("end");
     app.screen.press("enter");
     app.says(NETWORK_RISK);
-    app.screen
-        .click("Keep this computer awake while the server runs");
+    app.screen.click(KEEP_AWAKE);
     app.screen.click("Start when I log in");
     app.screen.click("Save");
     app.wait(

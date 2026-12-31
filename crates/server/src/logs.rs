@@ -13,6 +13,7 @@ use oniontato_admin_api::{LogLine, LogLines};
 
 use crate::Error;
 use crate::app::system_ms;
+use crate::stats::go_on_from;
 
 /// The lines kept.
 const LINES: usize = 2000;
@@ -160,6 +161,7 @@ impl Logger {
 
     fn after(&self, n: u64) -> Vec<LogLine> {
         let lines = self.lines.lock().unwrap_or_else(PoisonError::into_inner);
+        let n = go_on_from(n, lines.0);
         lines.1.iter().filter(|line| line.n > n).cloned().collect()
     }
 }
@@ -315,5 +317,7 @@ mod tests {
         assert_eq!(kept.len(), LINES);
         assert_eq!((kept[0].n, kept[0].text.len()), (6, LINE_BYTES));
         assert_eq!(logger.after(LINES as u64 + 3).len(), 2);
+        // Asked by somebody who read further in the run before this one.
+        assert_eq!(logger.after(LINES as u64 + 500).len(), LINES);
     }
 }

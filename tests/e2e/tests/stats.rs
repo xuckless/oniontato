@@ -114,7 +114,11 @@ async fn what_passes_the_server_is_counted_and_looking_is_not() {
     assert_eq!((after.active_calls, after.people_in_calls), (0, 0));
     assert!(after.peak.unwrap().up > 0);
     assert!(after.answers.unwrap().of > 0 && after.writes.unwrap().of > 0);
-    assert!(after.memory_bytes > 0 && after.database_bytes > 0 && after.storage_used > SIZE);
+    assert!(after.memory_bytes > 0 && after.database_bytes > 0);
+    live_when(&server, "the file in the data folder's size", |live| {
+        live.storage_used > SIZE
+    })
+    .await;
 
     // Samples after the last one seen, and no older.
     let last = after.seconds.last().unwrap().n;

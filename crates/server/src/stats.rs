@@ -161,6 +161,22 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Metered<S> {
         Poll::Ready(Ok(written))
     }
 
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        parts: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let written = ready!(Pin::new(&mut this.inner).poll_write_vectored(cx, parts))?;
+        this.traffic
+            .count(this.tag.0.load(Relaxed), Dir::Up, written);
+        Poll::Ready(Ok(written))
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.get_mut().inner).poll_flush(cx)
     }
@@ -333,6 +349,11 @@ impl History {
     }
 }
 
+/// Where to go on from: a number this run hasn't reached yet comes from the run before, so everything is new.
+pub(crate) fn go_on_from(n: u64, newest: u64) -> u64 {
+    if n > newest { 0 } else { n }
+}
+
 fn since(ring: &VecDeque<Second>, n: u64) -> Vec<Sample> {
     let newer = ring.iter().filter(|second| second.n > n);
     newer
@@ -360,12 +381,26 @@ pub struct Stats {
     history: Mutex<History>,
     /// Memory and processor use are read through this; it holds what the last reading was compared with.
     system: Mutex<sysinfo::System>,
+    /// What the data folder takes up, and when that was added up.
+    storage: Mutex<Option<(Instant, u64)>>,
 }
+
+/// Adding up the data folder looks at every file in it, so it is not done for each question.
+const STORAGE_HOLDS: Duration = Duration::from_secs(10);
 
 impl Stats {
     /// When the computer was last seen to have slept.
     pub(crate) fn slept_at(&self) -> Option<i64> {
         locked(&self.history).slept_at
+    }
+
+    /// The bytes in the data folder, as they were at most [`STORAGE_HOLDS`] ago. Blocks.
+    pub(crate) fn storage(&self, dir: &Path) -> u64 {
+        let mut storage = locked(&self.storage);
+        match *storage {
+            Some((at, bytes)) if at.elapsed() < STORAGE_HOLDS => bytes,
+            _ => storage.insert((Instant::now(), backup::size(dir))).1,
+        }
     }
 
     fn sample(&self, at: i64) {
@@ -423,7 +458,7 @@ pub async fn live(app: &Arc<App>, n: u64) -> Result<Live, Error> {
                 .sum();
             Ok::<_, Error>((
                 database,
-                backup::size(dir),
+                asked.stats.storage(dir),
                 fs2::available_space(dir)?,
                 asked.stats.process(),
             ))
@@ -432,6 +467,7 @@ pub async fn live(app: &Arc<App>, n: u64) -> Result<Live, Error> {
         .map_err(Error::internal)??;
     let total = app.stats.traffic.read();
     let history = locked(&app.stats.history);
+    let n = go_on_from(n, history.n);
     let today = minus(&total, &history.day_base);
     let all: Lanes = |_| true;
     let splits = SPLITS

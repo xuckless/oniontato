@@ -241,12 +241,10 @@ fn created(app: &App, org: &str, invite: InviteRow, code: String) -> CreatedInvi
 }
 
 async fn status(_: Owner, State(app): State<Arc<App>>) -> Answer<Status> {
-    let data_dir = app.cfg.data_dir.clone();
+    let asked = Arc::clone(&app);
     let (storage_used, disk_free) = tokio::task::spawn_blocking(move || {
-        Ok::<_, Error>((
-            backup::size(Path::new(&data_dir)),
-            fs2::available_space(&data_dir)?,
-        ))
+        let dir = Path::new(&asked.cfg.data_dir);
+        Ok::<_, Error>((asked.stats.storage(dir), fs2::available_space(dir)?))
     })
     .await
     .map_err(Error::internal)??;

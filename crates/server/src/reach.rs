@@ -158,7 +158,13 @@ type Io = Box<dyn Stream>;
 struct Peer {
     address: SocketAddr,
     certificate: CertHash,
+    /// Came through the relay's tunnel rather than to this server's own port.
+    relayed: bool,
 }
+
+/// Marks a request that came through the relay.
+#[derive(Clone, Copy)]
+pub(crate) struct Relayed;
 
 type Sender = mpsc::Sender<(Io, Peer)>;
 
@@ -201,6 +207,9 @@ async fn arrived(
 ) -> Response {
     request.extensions_mut().insert(ConnectInfo(peer.address));
     request.extensions_mut().insert(peer.certificate);
+    if peer.relayed {
+        request.extensions_mut().insert(Relayed);
+    }
     next.run(request).await
 }
 
@@ -209,6 +218,7 @@ fn hand_over(
     permit: OwnedSemaphorePermit,
     to: Sender,
     address: SocketAddr,
+    relayed: bool,
     handshake: impl Future<Output = io::Result<(Io, CertHash)>> + Send + 'static,
 ) {
     tokio::spawn(async move {
@@ -217,6 +227,7 @@ fn hand_over(
             let peer = Peer {
                 address,
                 certificate,
+                relayed,
             };
             // Fails only when the server is stopping.
             let _ = to.send((stream, peer)).await;
@@ -242,7 +253,7 @@ async fn listen(
             }
         };
         let tls = tls.clone();
-        hand_over(permit, to.clone(), address, async move {
+        hand_over(permit, to.clone(), address, false, async move {
             let mut first = [0];
             let plain = plain_for_all
                 || (address.ip().is_loopback()
@@ -259,7 +270,7 @@ async fn listen(
     }
 }
 
-/// The address a relay reports, in its plain form and never one that means this computer: the admin API trusts that.
+/// The address a relay reports, in its plain form and never one that means this computer: limits go by it.
 fn visitor_address(reported: SocketAddr) -> SocketAddr {
     let ip = reported.ip().to_canonical();
     let ip = if ip.is_loopback() {
@@ -337,7 +348,7 @@ async fn relayed(app: &Arc<App>, client: &Client, name: &str, slots: &Arc<Semaph
             accepted = client.accept() => {
                 let Ok((stream, address)) = accepted else { return };
                 let (Some(tls), Ok(permit)) = (tls.clone(), Arc::clone(slots).try_acquire_owned()) else { continue };
-                hand_over(permit, to.clone(), visitor_address(address), async move {
+                hand_over(permit, to.clone(), visitor_address(address), true, async move {
                     let (stream, certificate) = tls::accept(&tls, stream).await?;
                     Ok((Box::new(stream) as Io, certificate))
                 });
@@ -414,6 +425,7 @@ pub async fn serve_with(app: Arc<App>, router: Router<()>, options: Options) -> 
     let local = Peer {
         address: local,
         certificate: CertHash::default(),
+        relayed: false,
     };
     let router = router.layer(middleware::from_fn(arrived));
     axum::serve(

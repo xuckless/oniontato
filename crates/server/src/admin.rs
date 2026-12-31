@@ -1,5 +1,5 @@
 //! The admin API of `oniontato-admin-api`, for the dashboard: from this computer unless the owner opened it to the
-//! network, and with the admin token.
+//! network, never through the relay, and with the admin token.
 
 use std::net::SocketAddr;
 use std::path::Path;
@@ -30,6 +30,7 @@ use oniontato_protocol::{self as protocol, Ack, ErrorCode};
 use crate::app::{App, hex, secret_file};
 use crate::config::Config;
 use crate::limits::per_minute;
+use crate::reach::Relayed;
 use crate::session::ct_eq;
 use crate::{Error, audit, backup, conversations, invites, members, orgs, policy, reach};
 
@@ -136,9 +137,13 @@ impl FromRequestParts<Arc<App>> for Owner {
     }
 }
 
-/// This computer may ask. Another one only when the owner opened the dashboard to the network, the server has a
+/// Nobody who came through the relay may ask. This computer may. Another one only when the owner opened the dashboard to the network, the server has a
 /// certificate (so it speaks TLS to every other computer) and it shows the token, whatever it asks.
 fn admitted(app: &App, request: &Request) -> Result<(), Error> {
+    let refused = || Error::forbidden("The admin API answers this computer only.");
+    if request.extensions().get::<Relayed>().is_some() {
+        return Err(refused());
+    }
     let peer = request
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
@@ -148,11 +153,7 @@ fn admitted(app: &App, request: &Request) -> Result<(), Error> {
     }
     let open =
         app.cfg.dashboard_access() == DashboardAccess::Network && app.cfg.certificate.is_some();
-    let Some(peer) = peer.filter(|_| open) else {
-        return Err(Error::forbidden(
-            "The admin API answers this computer only.",
-        ));
-    };
+    let peer = peer.filter(|_| open).ok_or_else(refused)?;
     app.rate("admin-remote", peer.to_string().as_bytes(), per_minute(120))?;
     holds_token(app, request.headers())
 }
@@ -218,7 +219,7 @@ fn created(app: &App, org: &str, invite: InviteRow, code: String) -> CreatedInvi
     }
 }
 
-async fn status(State(app): State<Arc<App>>) -> Answer<Status> {
+async fn status(_: Owner, State(app): State<Arc<App>>) -> Answer<Status> {
     let data_dir = app.cfg.data_dir.clone();
     let (storage_used, disk_free) = tokio::task::spawn_blocking(move || {
         Ok::<_, Error>((

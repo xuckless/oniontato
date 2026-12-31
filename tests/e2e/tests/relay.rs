@@ -15,7 +15,7 @@ use futures::{SinkExt as _, StreamExt as _};
 use oniontato_admin_api::server_config::Certificate;
 use oniontato_admin_api::status::Reach;
 use oniontato_admin_api::{
-    Ack, CertificateFiles, CreatedInvite, CreatedOrg, NewInvite, NewOrg, Status,
+    Ack, CertificateFiles, CreatedInvite, CreatedOrg, DashboardAccess, NewInvite, NewOrg, Status,
 };
 use oniontato_client_core::{
     AccountId, Id,
@@ -154,6 +154,8 @@ impl PublicRelay {
         };
         Server::start_with(
             |config, dir| {
+                // Open to the network, the admin API still answers nobody who comes through the relay.
+                config.0.dashboard_access = DashboardAccess::Network as i32;
                 let files = ca.issue(dir, "server", hosts);
                 let path = |path: PathBuf| path.to_string_lossy().into_owned();
                 config.0.certificate = Some(Certificate::Files(CertificateFiles {

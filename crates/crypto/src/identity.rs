@@ -34,7 +34,7 @@ pub(crate) fn verifying_key(bytes: &[u8]) -> Result<VerifyingKey> {
 }
 
 /// Strict verification: no small-order keys, no malleable signatures.
-fn verify(key: &[u8], input: &[u8], signature: &[u8]) -> Result<()> {
+pub(crate) fn verify(key: &[u8], input: &[u8], signature: &[u8]) -> Result<()> {
     let signature =
         Signature::from_slice(signature).map_err(|_| Error::Crypto("signature length"))?;
     verifying_key(key)?

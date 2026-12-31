@@ -49,6 +49,20 @@ own key and clients check it. The relay does see IP addresses, times and sizes.
 An invite link can list several addresses for one server (domain, relay). The client tries them in
 order.
 
+## Calls
+
+Calls are a mesh: each device sends its sound and pictures straight to each of the others, or through the org's server
+where they can't reach each other or the level or the org says so. The server is STUN and TURN itself.
+
+- **One UDP port** (`call_port`, 3478 unless changed) has to reach the server, over IPv4. No range of ports.
+- **Relayed media passes only between members of the same call.** It is handed over inside the server: no other port is
+  opened and nothing is sent to an address that a client names. Leaving the call closes the way through.
+- **An org reached only through the Oniontato relay has no STUN or TURN.** Its calls connect only where the devices can
+  reach each other directly. **OPEN:** whether the relay should carry them.
+- **What "tell the person captured" can't promise.** The notice is sent by the app of whoever takes the picture. A
+  modified app sends none, and no app notices a screenshot, a screen recorder or a camera pointed at the screen. Turning
+  capture off only removes the button from honest apps.
+
 ## Ideas taken from Tor Browser
 
 | Tor Browser | Here |

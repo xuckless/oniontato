@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 use oniontato_server::config::Config;
-use oniontato_server::{App, Error, admin, backup, jobs, reach, turn};
+use oniontato_server::{App, Error, admin, backup, calls, jobs, reach, turn};
 
 #[derive(Parser)]
 #[command(version, about = "The Oniontato server.")]
@@ -76,6 +76,7 @@ async fn main() -> Result<(), Error> {
                 .inspect_err(|error| log::error!("calls can't be relayed: {error}"))
                 .ok();
             tokio::spawn(jobs::run(app.clone()));
+            tokio::spawn(calls::run(app.clone()));
             tokio::select! {
                 served = reach::serve(app.clone(), oniontato_server::router(app)) => served?,
                 stop = stopped() => stop?,

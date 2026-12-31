@@ -61,6 +61,10 @@ Small throwaway programs, before any porting.
 **Done when** an 8-person call holds up on a home connection, or the limit is lowered to what does.
 
 ## 7. Version 1.0
+- One command in a terminal installs the client or the server: `install.sh` for macOS and Linux, `install.ps1` for Windows.
+  No signed binaries needed, so this comes first, with the alpha. The script checks each download against a signed list
+  of checksums, needs no administrator rights, and can also update and uninstall.
+- A download page on GitHub Pages, until there is a domain.
 - Signed installers and updates; reproducible builds, so anyone can check a download against the source.
 - Open specification 1.0, test vectors and a conformance suite for other people's clients.
 - An outside security review if we can get one, and a written threat model.

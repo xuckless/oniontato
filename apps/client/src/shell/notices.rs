@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use oniontato_client_core::{
     AccountId, Action, Id,
-    state::{Account, AppState, CallPhase, Conversation, NotificationText, OrgPage, Route},
+    state::{Account, AppState, CallPhase, Conversation, NotificationText, OrgPage},
 };
 use parallax::{
     gpui::{App, TaskExt as _, Window},
@@ -13,7 +13,7 @@ use parallax::{
 };
 use parallax_notifications::Notification;
 
-use crate::store;
+use crate::{conversation, store};
 
 /// What has been told already.
 #[derive(Default)]
@@ -50,7 +50,7 @@ fn unread(state: &AppState) -> u32 {
 fn arrivals<'a>(
     before: &'a AppState,
     now: &'a AppState,
-    watching: bool,
+    watched: impl Fn(AccountId, Id) -> bool + Copy + 'a,
 ) -> impl Iterator<Item = (&'a Account, &'a Conversation)> {
     now.accounts.iter().flat_map(move |account| {
         let old = before.accounts.iter().find(|a| a.id == account.id);
@@ -60,13 +60,8 @@ fn arrivals<'a>(
                 .iter()
                 .find(|o| o.id == c.id)
                 .map_or((0, 0), |o| (o.unread, o.mentions));
-            let open = now.route
-                == Route::Org {
-                    account: account.id,
-                    page: OrgPage::Conversation(c.id),
-                };
             let news = c.mentions > had.1 || (c.unread > had.0 && !c.muted);
-            (news && !(watching && open)).then_some((&**account, c))
+            (news && !watched(account.id, c.id)).then_some((&**account, c))
         })
     })
 }
@@ -113,10 +108,16 @@ impl Announcer {
             .map(|n| n.id)
             .fold(self.toasted, u64::max);
 
-        for (account, conversation) in arrivals(&self.seen, &now, window.is_window_active()) {
-            let text = conversation.last_message.as_ref().map(|m| m.text.as_str());
-            let tells = now.notification_text(account);
-            let shown = notification(account, conversation, tells, "New message", text);
+        let app = &*cx;
+        let watched = |account, conversation| conversation::watched(account, conversation, app);
+        let news: Vec<_> = arrivals(&self.seen, &now, watched)
+            .map(|(account, conversation)| {
+                let text = conversation.last_message.as_ref().map(|m| m.text.as_str());
+                let tells = now.notification_text(account);
+                notification(account, conversation, tells, "New message", text)
+            })
+            .collect();
+        for shown in news {
             parallax_notifications::show(shown, cx).detach_and_log_err(cx);
         }
         let ringing = now

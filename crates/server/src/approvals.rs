@@ -177,6 +177,26 @@ pub(crate) fn withdraw(
     )?)
 }
 
+/// Takes back the request of one waiting device, at its own asking.
+pub(crate) async fn withdraw_own(app: &App, org: [u8; 16], device: [u8; 32]) -> Reply {
+    let now = app.now();
+    app.db
+        .write(move |c| {
+            let username: String = c
+                .query_row(
+                    "DELETE FROM approvals WHERE org_id = ?1 AND device_id = ?2 RETURNING username",
+                    params![org, device],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .ok_or_else(|| Error::not_found("Someone has already answered this."))?;
+            audit::record(c, org, &username, "withdrew a request", now)
+        })
+        .await?;
+    tell_admins(app, org).await?;
+    Ok(server_frame::Body::Ack(protocol::Ack {}))
+}
+
 fn list(c: &Connection, org: [u8; 16]) -> Result<server_frame::Body, Error> {
     let mut statement = c.prepare(&format!(
         "SELECT {COLUMNS} FROM approvals WHERE org_id = ?1 ORDER BY created_at, id"

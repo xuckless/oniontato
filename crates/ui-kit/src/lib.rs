@@ -1,6 +1,8 @@
 //! Oniontato's theme and shared widgets, on Parallax.
 
 pub mod policy_form;
+#[cfg(feature = "test-support")]
+pub mod testing;
 pub mod text;
 pub mod theme;
 mod widgets;

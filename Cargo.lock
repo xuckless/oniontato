@@ -6036,6 +6036,7 @@ dependencies = [
  "rustix 1.1.7",
  "serde_json",
  "tempfile",
+ "zbus 5.19.2",
 ]
 
 [[package]]

@@ -69,6 +69,11 @@ pub fn state(cx: &App) -> Arc<AppState> {
 }
 
 /// For what isn't an action: the call engine hooks in here.
+/// Runs `on_change` after every change of state, for what belongs to the app and to no window.
+pub fn observe_app(cx: &mut App, on_change: impl Fn() + 'static) {
+    cx.observe_global::<Store>(move |_| on_change()).detach();
+}
+
 pub fn client_of(cx: &App) -> Option<&Client> {
     match &cx.global::<Store>().core {
         Core::Client(client) => Some(client),

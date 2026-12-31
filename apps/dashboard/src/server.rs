@@ -15,27 +15,51 @@ use crate::api::{Answer, Api};
 /// How long a server asked to stop is given before it is killed.
 const GRACE: Duration = Duration::from_secs(5);
 
-/// The child process. Dropping it stops the server.
-pub struct Process(Child);
+/// The child process. Dropping it stops the server and waits until it has stopped.
+pub struct Process {
+    child: Child,
+    /// When it was asked to stop.
+    asked: Option<Instant>,
+}
 
-impl Drop for Process {
-    fn drop(&mut self) {
+impl Process {
+    pub fn new(child: Child) -> Self {
+        Self { child, asked: None }
+    }
+
+    /// Asks the server to stop, without waiting for it. Asking twice is asking once.
+    fn ask(&mut self) {
+        if self.asked.is_some() {
+            return;
+        }
+        self.asked = Some(Instant::now());
         // The server stops when this closes: on every system, and also when the dashboard dies without getting here.
-        drop(self.0.stdin.take());
-        // Asked first. Not one that has ended already: its number may be another process's by now.
+        drop(self.child.stdin.take());
+        // Not one that has ended already: its number may be another process's by now.
         #[cfg(unix)]
-        if matches!(self.0.try_wait(), Ok(None)) {
-            let child = rustix::process::Pid::from_child(&self.0);
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let child = rustix::process::Pid::from_child(&self.child);
             // It fails only when the process has just ended.
             let _ = rustix::process::kill_process(child, rustix::process::Signal::TERM);
         }
-        let until = Instant::now() + GRACE;
-        while matches!(self.0.try_wait(), Ok(None)) && Instant::now() < until {
+    }
+
+    /// Whether there is nothing left to wait for: it has ended, or has had its time.
+    fn done(&mut self) -> bool {
+        !matches!(self.child.try_wait(), Ok(None))
+            || self.asked.is_some_and(|asked| asked.elapsed() >= GRACE)
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        self.ask();
+        while !self.done() {
             std::thread::sleep(Duration::from_millis(20));
         }
         // It fails only when the process has already ended.
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
@@ -47,6 +71,12 @@ pub struct Here {
 }
 
 impl Here {
+    /// The server's settings as its folder holds them.
+    pub fn config(&self) -> Option<ServerConfig> {
+        let json = std::fs::read(self.data.join("server.json")).ok()?;
+        serde_json::from_slice(&json).ok()
+    }
+
     pub fn command(&self, subcommand: &str) -> Command {
         let mut command = Command::new(&self.program);
         command
@@ -83,9 +113,29 @@ pub struct Seen {
 }
 
 pub enum Link {
-    Off { problem: Option<String> },
-    Connecting { host: Host, problem: Option<String> },
-    Up { host: Host, seen: Seen },
+    Off {
+        problem: Option<String>,
+    },
+    Connecting {
+        host: Host,
+        problem: Option<String>,
+    },
+    Up {
+        host: Host,
+        seen: Seen,
+    },
+    /// A child has been asked to stop and may take a moment.
+    Stopping {
+        process: Process,
+        then: Then,
+    },
+}
+
+/// What follows once a stopping server has gone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Then {
+    Nothing,
+    StartAgain,
 }
 
 pub enum LinkEvent {
@@ -93,7 +143,10 @@ pub enum LinkEvent {
     Reached(Seen),
     Missed(String),
     Exited(String),
-    Stop,
+    /// The person stops it, to leave it stopped or to start it again.
+    Stop(Then),
+    /// The stopping child has nothing left to wait for.
+    Gone,
 }
 
 impl Default for Link {
@@ -103,7 +156,8 @@ impl Default for Link {
 }
 
 impl Link {
-    /// Every transition. The host is dropped, and a child stopped, on the way to `Off`.
+    /// Every transition. A child is asked to stop on the way to `Stopping`; its host is dropped on the way to `Off`,
+    /// which waits for it unless it has gone already.
     pub fn on(self, event: LinkEvent) -> Self {
         use LinkEvent::*;
         match (self, event) {
@@ -111,7 +165,15 @@ impl Link {
                 host,
                 problem: None,
             },
-            (_, Stop) => Self::default(),
+            (Self::Connecting { host, .. } | Self::Up { host, .. }, Stop(then)) => match host {
+                Host::Child { mut process, .. } => {
+                    process.ask();
+                    Self::Stopping { process, then }
+                }
+                Host::Attached { .. } => Self::default(),
+            },
+            (Self::Stopping { process, .. }, Stop(then)) => Self::Stopping { process, then },
+            (Self::Stopping { .. }, Gone) => Self::default(),
             (Self::Connecting { host, .. } | Self::Up { host, .. }, Reached(seen)) => {
                 Self::Up { host, seen }
             }
@@ -124,7 +186,17 @@ impl Link {
             (Self::Connecting { .. } | Self::Up { .. }, Exited(problem)) => Self::Off {
                 problem: Some(problem),
             },
-            (off @ Self::Off { .. }, Reached(_) | Missed(_) | Exited(_)) => off,
+            (link @ Self::Off { .. }, Reached(_) | Missed(_) | Exited(_) | Stop(_) | Gone)
+            | (link @ Self::Stopping { .. }, Reached(_) | Missed(_) | Exited(_))
+            | (link @ (Self::Connecting { .. } | Self::Up { .. }), Gone) => link,
+        }
+    }
+
+    /// Whether a stopping child has gone, or had its time.
+    pub fn stopped(&mut self) -> bool {
+        match self {
+            Self::Stopping { process, .. } => process.done(),
+            _ => false,
         }
     }
 
@@ -136,7 +208,7 @@ impl Link {
         let Host::Child { process, here } = host else {
             return None;
         };
-        let status = process.0.try_wait().ok().flatten()?;
+        let status = process.child.try_wait().ok().flatten()?;
         let log = std::fs::read_to_string(here.data.join(LOG)).unwrap_or_default();
         let lines: Vec<&str> = log.lines().collect();
         let tail = lines[lines.len().saturating_sub(5)..].join("\n");
@@ -151,7 +223,7 @@ impl Link {
             Typed(String, String),
         }
         let from = match self {
-            Self::Off { .. } => return None,
+            Self::Off { .. } | Self::Stopping { .. } => return None,
             Self::Up { seen, .. } => Source::Known(seen.api.clone()),
             Self::Connecting {
                 host: Host::Child { here, .. },
@@ -168,9 +240,8 @@ impl Link {
                 Source::Typed(url, token) => Arc::new(Api::new(&url, &token)?),
                 // The child's admin API: plain HTTP on this computer, with the token the server made.
                 Source::Local(here) => {
-                    let port = std::fs::read(here.data.join("server.json"))
-                        .ok()
-                        .and_then(|json| serde_json::from_slice::<ServerConfig>(&json).ok())
+                    let port = here
+                        .config()
                         .and_then(|config| config.listen.rsplit_once(':')?.1.parse::<u16>().ok())
                         .unwrap_or(8443);
                     let output = here
@@ -208,10 +279,10 @@ pub fn start(here: Here) -> Answer<Host> {
     };
     let child = spawn().map_err(|error| format!("The server can't be started: {error}"))?;
     Ok(Host::Child {
-        process: Process(child),
+        process: Process::new(child),
         here,
     })
 }
 
 #[cfg(test)]
-mod tests;
+pub mod tests;

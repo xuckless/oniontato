@@ -19,7 +19,7 @@ pub fn open(account: AccountId, window: &mut Window, cx: &mut App) {
                 let Some(account) = state.accounts.iter().find(|a| a.id == account) else {
                     return Text::muted("You're no longer in this org.").into_any_element();
                 };
-                let relayed = state.settings.privacy == Privacy::Private
+                let relayed = state.privacy(account) == Privacy::Private
                     || account.policy.text(keys::CALLS_ROUTE) == "server";
                 let mut body = div()
                     .id("privacy")
@@ -28,7 +28,11 @@ pub fn open(account: AccountId, window: &mut Window, cx: &mut App) {
                     .flex()
                     .flex_col()
                     .gap(Space::Inline.px(window, cx));
-                for (heading, lines) in privacy_panel(&account.address, relayed, &account.policy) {
+                let keeps = account.keeps;
+                let hours = (keeps.backup_hours, keeps.unfinished_upload_hours);
+                for (heading, lines) in
+                    privacy_panel(&account.address, relayed, &account.policy, hours)
+                {
                     body = body
                         .child(section_label(heading, window, cx))
                         .children(lines.into_iter().map(note));

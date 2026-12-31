@@ -160,6 +160,8 @@ pub enum OrgAction {
     ExportAccount(PathBuf),
     /// Leaves the org for good: the server erases one's data, this device wipes its own.
     DeleteAccount,
+    /// Takes back the request of a device that waits for an admin, and forgets the org here.
+    WithdrawRequest,
 
     // People
     UpdateProfile {

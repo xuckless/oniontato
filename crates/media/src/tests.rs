@@ -5,7 +5,8 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use crate::{
-    CallMedia, DeviceKind, Error, MediaConfig, MediaEvent, Signal, Source, Watch, save, synthetic,
+    CallMedia, DeviceKind, Error, IceServer, MediaConfig, MediaEvent, Signal, Source, Watch, save,
+    synthetic,
 };
 
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -63,12 +64,21 @@ fn engine(me: usize, config: MediaConfig, news: Sender<(usize, News)>) -> Box<dy
 
 impl Mesh {
     fn new(count: usize, relay_only: bool) -> Self {
+        Self::with(
+            count,
+            MediaConfig {
+                relay_only,
+                ..MediaConfig::default()
+            },
+        )
+    }
+
+    fn with(count: usize, config: MediaConfig) -> Self {
         let (sender, news) = channel();
         let config = MediaConfig {
-            relay_only,
             max_height: HEIGHT,
             max_fps: FPS,
-            ..MediaConfig::default()
+            ..config
         };
         let engines: Vec<_> = (0..count)
             .map(|me| Some(engine(me, config.clone(), sender.clone())))
@@ -192,6 +202,42 @@ fn two_people_hear_and_see_each_other_within_the_caps() {
     mesh.until(&[1], &[]);
     let until = Instant::now() + PATIENCE;
     while mesh.carry(until).expect("the other camera") != (0, 1, Fact::Camera(Seen::Red)) {}
+}
+
+/// Behind an HTTP tunnel the server's call port gets nothing through: whoever can reach each other still does, at once.
+#[test]
+fn a_call_port_that_never_answers_does_not_hold_up_a_direct_call() {
+    // Bound and never read: what is sent there goes nowhere.
+    let hole = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let address = hole.local_addr().unwrap();
+    let began = Instant::now();
+    let mut mesh = Mesh::with(
+        2,
+        MediaConfig {
+            ice_servers: vec![
+                IceServer {
+                    urls: vec![format!("stun:{address}")],
+                    ..IceServer::default()
+                },
+                IceServer {
+                    urls: vec![
+                        format!("turn:{address}?transport=udp"),
+                        "turn:tunnel.invalid:3478?transport=udp".into(),
+                    ],
+                    username: "call:device".into(),
+                    credential: "secret".into(),
+                },
+            ],
+            ..MediaConfig::default()
+        },
+    );
+    mesh.until(&[0, 1], &[Fact::Connected]);
+    // Far below the time after which a connection is tried again.
+    assert!(
+        began.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        began.elapsed()
+    );
 }
 
 #[test]

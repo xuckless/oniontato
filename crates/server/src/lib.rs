@@ -26,6 +26,7 @@ pub mod members;
 pub mod orgs;
 pub mod policy;
 pub mod reach;
+pub mod reports;
 pub mod roles;
 pub mod session;
 pub mod socket;
@@ -34,6 +35,11 @@ pub mod tls;
 pub mod turn;
 
 use std::sync::Arc;
+
+use axum::http::HeaderValue;
+use axum::http::header::CACHE_CONTROL;
+use axum::middleware::map_response;
+use axum::response::Response;
 
 pub use app::{App, Outbound, Registry};
 pub use db::Db;
@@ -48,5 +54,13 @@ pub fn router(app: Arc<App>) -> axum::Router {
     socket::routes()
         .merge(files::routes())
         .merge(admin::routes(&app))
+        // A proxy or tunnel in front must not keep an answer for whoever asks next.
+        .layer(map_response(no_store))
         .with_state(app)
+}
+
+async fn no_store(mut response: Response) -> Response {
+    let value = HeaderValue::from_static("no-store");
+    response.headers_mut().insert(CACHE_CONTROL, value);
+    response
 }

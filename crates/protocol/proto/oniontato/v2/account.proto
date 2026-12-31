@@ -60,7 +60,9 @@ message Session {
   Member me = 4;
   repeated Setting policy = 5;
   ServerKeeps keeps = 6;
+  repeated string addresses = 7;  // origins this server is reached at from outside, best first; never this computer only
 }
+message Addresses { repeated string addresses = 1; }  // push: where the server is reached has changed
 // How long the server keeps what no org setting governs, so that members can see it. Hours.
 message ServerKeeps {
   uint32 backup_hours = 1;             // backups may hold deleted data this long; 0: until the owner removes them
@@ -229,6 +231,8 @@ message AccountData {
   message File { bytes conversation_id = 1; uint64 stored_bytes = 2; int64 created_at = 3; int64 expires_at = 4; }
   message Message { bytes conversation_id = 1; int64 sent_at = 2; bytes content = 3; }  // content: a Content
   message Access { int64 at = 1; string address = 2; }
+  message Reaction { bytes conversation_id = 1; uint64 seq = 2; string emoji = 3; int64 sent_at = 4; }  // readable channels
+  message Reported { bytes conversation_id = 1; uint64 seq = 2; string reason = 3; int64 created_at = 4; }  // open reports
   string org = 1;
   string username = 2;
   string display_name = 3;
@@ -245,5 +249,7 @@ message AccountData {
   string custom_role = 14;              // the org's own role they have, by name
   int64 leaves_at = 15;                 // guests: when their time is over
   repeated Device waiting_devices = 16; // yet to be approved
+  repeated Reaction reactions = 17;
+  repeated Reported reports = 18;
 }
 message DeleteAccount {}                  // reply: Ack; the socket then closes

@@ -14,12 +14,39 @@ const MAX_BYTES: usize = 16 * 1024;
 /// Below this many left, the device is asked for more.
 const FEW: u32 = 10;
 
+/// Those not claimed yet.
 fn count(c: &Connection, device: [u8; 32]) -> Result<u32, Error> {
     Ok(c.query_row(
-        "SELECT count(*) FROM key_packages WHERE device_id = ?1",
+        "SELECT count(*) FROM key_packages WHERE device_id = ?1 AND claimed_conversation IS NULL",
         [device],
         |row| row.get(0),
     )?)
+}
+
+/// Tells a device when few of its packages are left.
+fn ask_for_more(app: &App, device: &[u8; 32], count: u32) {
+    if count < FEW {
+        app.registry.push_device(
+            device,
+            server_frame::Body::KeyPackageCount(protocol::KeyPackageCount { count }),
+        );
+    }
+}
+
+/// [`ask_for_more`] for a device that just connected: its packages may have been claimed while it was away.
+pub(crate) async fn check(app: &App, device: [u8; 32]) -> Result<(), Error> {
+    let left = app.db.read(move |c| count(c, device)).await?;
+    ask_for_more(app, &device, left);
+    Ok(())
+}
+
+/// The commit that ends `epoch` was accepted: what was claimed for it is spent.
+pub(crate) fn spend(c: &Connection, conversation: [u8; 16], epoch: i64) -> Result<(), Error> {
+    c.execute(
+        "DELETE FROM key_packages WHERE claimed_conversation = ?1 AND claimed_epoch <= ?2",
+        params![conversation, epoch],
+    )?;
+    Ok(())
 }
 
 pub async fn upload_key_packages(
@@ -80,15 +107,18 @@ pub async fn claim_key_packages(
     let (packages, left) = app
         .db
         .write(move |c| {
-            let members = conversations::member_devices(c, conversation, user)?;
+            let epoch = conversations::joined(c, conversation, user)?.epoch;
+            let members = conversations::audience(c, conversation)?;
             let mut packages = Vec::new();
             let mut left = Vec::new();
             for device in members.into_iter().filter(|device| req.device_ids.iter().any(|id| id.as_ref() == device)) {
                 let claimed: Option<Vec<u8>> = c
                     .query_row(
-                        "DELETE FROM key_packages WHERE id =
-                         (SELECT id FROM key_packages WHERE device_id = ?1 ORDER BY id LIMIT 1) RETURNING data",
-                        [device],
+                        "UPDATE key_packages SET claimed_conversation = ?2, claimed_epoch = ?3 WHERE id =
+                         (SELECT id FROM key_packages WHERE device_id = ?1
+                          AND (claimed_conversation IS NULL OR (claimed_conversation = ?2 AND claimed_epoch = ?3))
+                          ORDER BY claimed_conversation IS NULL, id LIMIT 1) RETURNING data",
+                        params![device, conversation, epoch],
                         |row| row.get(0),
                     )
                     .optional()?;
@@ -103,12 +133,8 @@ pub async fn claim_key_packages(
             Ok((packages, left))
         })
         .await?;
-    for (device, count) in left.into_iter().filter(|(_, count)| *count < FEW) {
-        app.registry.push_device(
-            &device,
-            server_frame::Body::KeyPackageCount(protocol::KeyPackageCount { count }),
-        );
-    }
+    left.into_iter()
+        .for_each(|(device, count)| ask_for_more(app, &device, count));
     Ok(server_frame::Body::ClaimedKeyPackages(
         protocol::ClaimedKeyPackages { packages },
     ))

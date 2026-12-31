@@ -17,7 +17,12 @@ use crate::{Error, Reply, policy};
 pub(crate) fn erase(c: &Connection, user: [u8; 16]) -> Result<(), Error> {
     for sql in [
         "DELETE FROM files WHERE user_id = ?1",
+        "DELETE FROM pins WHERE (conversation_id, seq) IN (SELECT conversation_id, seq FROM history WHERE sender_user_id = ?1)",
         "DELETE FROM history WHERE sender_user_id = ?1",
+        "DELETE FROM history_reactions WHERE user_id = ?1",
+        "DELETE FROM reports WHERE reporter_id = ?1",
+        // A report about them stays for the moderators, without what they wrote.
+        "UPDATE reports SET text = '' WHERE author_id = ?1",
         "DELETE FROM file_usage WHERE user_id = ?1",
         "DELETE FROM mailbox WHERE device_id IN (SELECT id FROM devices WHERE user_id = ?1)",
         "DELETE FROM sent WHERE device_id IN (SELECT id FROM devices WHERE user_id = ?1)",
@@ -171,6 +176,35 @@ fn holdings(c: &Connection, user: [u8; 16], skip: u64) -> Result<protocol::Accou
             })
         },
         &mut all.access_log,
+    )?;
+    page.fill(
+        c,
+        "SELECT conversation_id, seq, emoji, sent_at FROM history_reactions WHERE user_id = ?1 ORDER BY sent_at, rowid",
+        user,
+        |row| {
+            Ok(export::Reaction {
+                conversation_id: row.get::<_, [u8; 16]>(0)?.to_vec().into(),
+                seq: row.get::<_, i64>(1)?.cast_unsigned(),
+                emoji: row.get(2)?,
+                sent_at: row.get(3)?,
+            })
+        },
+        &mut all.reactions,
+    )?;
+    // What they wrote themselves: a reported message is someone else's.
+    page.fill(
+        c,
+        "SELECT conversation_id, seq, reason, created_at FROM reports WHERE reporter_id = ?1 ORDER BY created_at, id",
+        user,
+        |row| {
+            Ok(export::Reported {
+                conversation_id: row.get::<_, [u8; 16]>(0)?.to_vec().into(),
+                seq: row.get::<_, i64>(1)?.cast_unsigned(),
+                reason: row.get(2)?,
+                created_at: row.get(3)?,
+            })
+        },
+        &mut all.reports,
     )?;
     // Devices an admin has yet to approve.
     page.fill(

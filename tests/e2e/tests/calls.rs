@@ -19,9 +19,7 @@ use futures::StreamExt as _;
 use oniontato_client_core::{
     AccountId, Action, AppState, Id, MediaEvents, MediaFactory,
     action::OrgAction,
-    state::{
-        Body, Call, CallOutcome, CallPhase, ConversationKind, Link, Membership, OrgPage, Privacy,
-    },
+    state::{Body, Call, CallOutcome, CallPhase, ConversationKind, Membership, OrgPage, Privacy},
 };
 use oniontato_media::{
     CallMedia, DeviceKind, Devices, Error, MediaConfig, MediaEvent, Signal, Source, VideoFrame,
@@ -927,8 +925,8 @@ async fn the_org_settings_take_effect_and_refusals_are_in_words() {
     cat.act(OrgAction::OpenDirect(other));
     let cats = cat
         .person
-        .conversation(cat.account, "cat and ann", |c| {
-            c.kind == ConversationKind::Direct
+        .conversation(cat.account, "cat and ann, with its keys", |c| {
+            c.kind == ConversationKind::Direct && c.membership == Membership::Joined
         })
         .await;
     ann.knows(cats).await;
@@ -1065,30 +1063,8 @@ async fn second_device(host: &Host, first: &Caller) -> Caller {
     let person = Person::new(first.person.name);
     let engines = Arc::new(Engines::default());
     person.client.media(engines.factory());
-    person.client.send(Action::StartLink {
-        invite: host.server.invite("home").await,
-        session_only: false,
-    });
-    let code = person
-        .until("the link code", |s| match &s.link {
-            Link::Showing { code, .. } => Some(code.clone()),
-            _ => None,
-        })
-        .await;
-    first.person.client.send(Action::ReadLinkCode {
-        account: first.account,
-        code,
-    });
-    first
-        .person
-        .until("the question", |s| {
-            matches!(s.link, Link::Confirm { .. }).then_some(())
-        })
-        .await;
-    first.person.client.send(Action::ApproveLink);
-    let account = person
-        .until("the second device", |s| s.accounts.first().map(|a| a.id))
-        .await;
+    let invite = host.server.invite("home").await;
+    let account = common::link(&person, &first.person, first.account, invite).await;
     Caller {
         person,
         account,
@@ -1101,8 +1077,6 @@ async fn a_person_is_in_a_call_with_one_device() {
     let host = Host::start().await;
     let (ann, ben, direct) = pair(&host).await;
     let laptop = second_device(&host, &ben).await;
-    // The others give a new device its keys when they sign in, and it has none to be given before it signed in.
-    ben.act(OrgAction::Reconnect);
     laptop.knows(direct).await;
 
     ann.call(direct);

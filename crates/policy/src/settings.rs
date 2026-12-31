@@ -106,15 +106,15 @@ settings! {
         "Group chat size",
         "The most people one group chat can hold.",
         Kind::Number { min: 2, max: 500, unit: Unit::Count }, DefaultValue::Number(50);
-    CHANNELS_MAX_CHANNELS = "channels.max_channels", Channels, Server, false,
+    CHANNELS_MAX_CHANNELS = "channels.max_channels", Channels, Server, true,
         "Channels per org",
         "The most channels the org can have.",
         Kind::Number { min: 1, max: 10_000, unit: Unit::Count }, DefaultValue::Number(200);
-    CHANNELS_MAX_GROUPS = "channels.max_groups", Channels, Server, false,
+    CHANNELS_MAX_GROUPS = "channels.max_groups", Channels, Server, true,
         "Group chats per org",
         "The most group chats the org can have; 0 means no limit.",
         Kind::Number { min: 0, max: 100_000, unit: Unit::Count }, DefaultValue::Number(0);
-    CHANNELS_ANNOUNCEMENTS_ALLOWED = "channels.announcements_allowed", Channels, Server, false,
+    CHANNELS_ANNOUNCEMENTS_ALLOWED = "channels.announcements_allowed", Channels, Server, true,
         "Announcement channels",
         "Allows channels where only moderators and up can post.",
         Kind::Flag, DefaultValue::Flag(true);
@@ -126,7 +126,7 @@ settings! {
         "Default channels",
         "Channels new members join automatically, separated by commas.",
         Kind::Text { max_chars: 1000 }, DefaultValue::Text("general");
-    CHANNELS_WHO_MAY_MENTION_EVERYONE = "channels.who_may_mention_everyone", Channels, Client, false,
+    CHANNELS_WHO_MAY_MENTION_EVERYONE = "channels.who_may_mention_everyone", Channels, Client, true,
         "Who may mention everyone",
         "The lowest role whose @everyone notifies people.",
         Kind::Choice(WHO), DefaultValue::Text("admins");
@@ -142,9 +142,9 @@ settings! {
         "Messages per minute",
         "How many messages one member can send in a minute.",
         Kind::Number { min: 1, max: 600, unit: Unit::Count }, DefaultValue::Number(60);
-    MESSAGES_SLOW_MODE_MS = "messages.slow_mode_ms", Messages, Server, false,
+    MESSAGES_SLOW_MODE_MS = "messages.slow_mode_ms", Messages, Server, true,
         "Slow mode",
-        "The wait between two messages from one member in a channel; 0 turns it off.",
+        "The wait between two messages from one member in a channel; 0 turns it off. Moderators don't wait.",
         Kind::Number { min: 0, max: 6 * HOUR_MS, unit: Unit::Milliseconds }, DefaultValue::Number(0);
     MESSAGES_EDITING = "messages.editing", Messages, Client, true,
         "Editing allowed",
@@ -182,19 +182,19 @@ settings! {
         "Longest disappearing timer",
         "The longest timer anyone can choose.",
         Kind::Number { min: 1000, max: 365 * DAY_MS, unit: Unit::Milliseconds }, DefaultValue::Number(90 * DAY_MS);
-    MESSAGES_REACTIONS = "messages.reactions", Messages, Client, false,
+    MESSAGES_REACTIONS = "messages.reactions", Messages, Client, true,
         "Reactions",
         "Lets people react to messages with emoji.",
         Kind::Flag, DefaultValue::Flag(true);
-    MESSAGES_REPLIES = "messages.replies", Messages, Client, false,
+    MESSAGES_REPLIES = "messages.replies", Messages, Client, true,
         "Replies",
         "Lets people reply to a particular message.",
         Kind::Flag, DefaultValue::Flag(true);
-    MESSAGES_THREADS = "messages.threads", Messages, Client, false,
+    MESSAGES_THREADS = "messages.threads", Messages, Client, true,
         "Threads",
         "Lets replies form their own side conversation.",
         Kind::Flag, DefaultValue::Flag(false);
-    MESSAGES_PINS_PER_CHANNEL = "messages.pins_per_channel", Messages, Server, false,
+    MESSAGES_PINS_PER_CHANNEL = "messages.pins_per_channel", Messages, Server, true,
         "Pins per channel",
         "The most messages that can be pinned in one channel.",
         Kind::Number { min: 0, max: 500, unit: Unit::Count }, DefaultValue::Number(50);
@@ -206,19 +206,19 @@ settings! {
         "Read receipts",
         "Whether people can see that their messages were read.",
         Kind::Choice(RECEIPTS), DefaultValue::Text("optional");
-    MESSAGES_TYPING_INDICATORS = "messages.typing_indicators", Messages, Server, false,
+    MESSAGES_TYPING_INDICATORS = "messages.typing_indicators", Messages, Server, true,
         "Typing indicators",
         "Shows when someone is typing.",
         Kind::Flag, DefaultValue::Flag(true);
-    MESSAGES_PRESENCE = "messages.presence", Messages, Server, false,
+    MESSAGES_PRESENCE = "messages.presence", Messages, Server, true,
         "Presence",
         "Shows who is online.",
         Kind::Flag, DefaultValue::Flag(true);
-    MESSAGES_BLOCKED_WORDS = "messages.blocked_words", Messages, ServerWhenReadable, false,
+    MESSAGES_BLOCKED_WORDS = "messages.blocked_words", Messages, ServerWhenReadable, true,
         "Blocked words",
         "Words refused in server-readable channels, separated by commas.",
         Kind::Text { max_chars: 8000 }, DefaultValue::Text("");
-    MESSAGES_FORWARDING = "messages.forwarding", Messages, Client, false,
+    MESSAGES_FORWARDING = "messages.forwarding", Messages, Client, true,
         "Forwarding",
         "Lets people forward messages.",
         Kind::Flag, DefaultValue::Flag(true);
@@ -458,17 +458,17 @@ settings! {
         "Block, mute, time out, kick, ban",
         "Lets moderators act against members.",
         Kind::Flag, DefaultValue::Flag(true);
-    MODERATION_REPORTS_TO = "moderation.reports_to", Moderation, Server, false,
+    MODERATION_REPORTS_TO = "moderation.reports_to", Moderation, Server, true,
         "Reports go to",
         "Who receives reports from members.",
         Kind::Choice(REPORTS), DefaultValue::Text("moderators");
-    MODERATION_REPORT_INCLUDES_MESSAGE = "moderation.report_includes_message", Moderation, Client, false,
+    MODERATION_REPORT_INCLUDES_MESSAGE = "moderation.report_includes_message", Moderation, Client, true,
         "Reports include the message",
         "The reported message is sent along if the reporter agrees.",
         Kind::Flag, DefaultValue::Flag(true);
-    MODERATION_NEW_MEMBER_LIMITS_HOURS = "moderation.new_member_limits_hours", Moderation, Server, false,
+    MODERATION_NEW_MEMBER_LIMITS_HOURS = "moderation.new_member_limits_hours", Moderation, Server, true,
         "New-member limits",
-        "How long new members cannot post files or links; 0 turns it off.",
+        "How long new members cannot post files or links; 0 turns it off. In encrypted chats their app checks links.",
         Kind::Number { min: 0, max: 720, unit: Unit::Hours }, DefaultValue::Number(0);
     SERVER_ADDRESS = "server.address", Server, Server, false,
         "Public address",

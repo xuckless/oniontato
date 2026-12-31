@@ -15,9 +15,10 @@ and Windows are planned from the start but untested. No outside security review 
 - **Calls:** voice, video and screen sharing, for 8 people unless the org changes it. Not yet tried with real cameras and microphones.
 - **Several orgs at once**, each on its own server with its own keys. Link more devices by QR or paste code.
 - **For orgs:** roles, invites, join approval, rules, how long things are kept, moderation and an audit log.
-- **For hosts:** a dashboard for everything, automatic certificates and encrypted backups.
+- **For hosts:** a dashboard for everything, automatic certificates, encrypted backups, and hosting behind your own
+  Cloudflare Tunnel, Tailscale, ngrok or reverse proxy ([what works through each](docs/architecture-v2.md#behind-your-own-tunnel-or-proxy)).
 
-Being built now: threads, pins, reports and forwarding, and hosting through Cloudflare Tunnel, Tailscale and similar.
+Being built now: threads, pins, reports and forwarding.
 What comes after is in the [roadmap](docs/roadmap.md).
 
 ## What the encryption covers
@@ -43,7 +44,8 @@ cargo run -p oniontato-dashboard    # start a server, create an org, copy the in
 cargo run -p oniontato              # paste the link to join
 ```
 
-Without a domain, invites work only on the server's own computer for now.
+Without a domain, enter the address of your tunnel, proxy or tailnet in the dashboard's server settings, and invites work
+from other computers. With none of these, they work only on the server's own computer for now.
 
 To run the server without the dashboard: `cargo run -p oniontato-server -- --help`.
 

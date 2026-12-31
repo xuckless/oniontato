@@ -76,7 +76,8 @@ impl Server {
     /// The status line of a plain HTTP request for `path`, or nothing when the server hangs up.
     async fn plain(&self, host: IpAddr, path: &str) -> Option<String> {
         let mut stream = TcpStream::connect((host, self.port)).await.unwrap();
-        let request = format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+        let request =
+            format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
         let mut answer = Vec::new();
         let talk = async {
             stream.write_all(request.as_bytes()).await?;

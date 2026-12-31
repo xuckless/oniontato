@@ -98,6 +98,16 @@ fn name(action: &Action) -> &'static str {
             O::ExportAccount(_) => "ExportAccount",
             O::DeleteAccount => "DeleteAccount",
             O::WithdrawRequest => "WithdrawRequest",
+            // TODO: threads, forwarding, pins and reports have no control yet either.
+            O::SendInThread { .. } => "SendInThread",
+            O::Forward { .. } => "Forward",
+            O::Pin { .. } => "Pin",
+            O::OpenAside { .. } => "OpenAside",
+            O::CloseAside => "CloseAside",
+            O::ShowMessage { .. } => "ShowMessage",
+            O::Report { .. } => "Report",
+            O::LoadReports => "LoadReports",
+            O::CloseReport(_) => "CloseReport",
         },
     }
 }

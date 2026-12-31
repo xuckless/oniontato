@@ -20,6 +20,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ".oniontato.admin.v1.ServerConfig.dashboard_access",
         "#[serde(with = \"crate::access_text\")]",
     );
+    // A list may be left out of the file, as the other settings that have no value are.
+    config.field_attribute(
+        ".oniontato.admin.v1.ServerConfig.public_origins",
+        "#[serde(default)]",
+    );
     config.compile_fds(files)?;
     Ok(())
 }

@@ -1,18 +1,19 @@
 //! What every effect gets, one for each signed-in account, and the errors effects return.
 
 use std::{
+    collections::BTreeMap,
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use oniontato_crypto::Core;
 use oniontato_protocol as protocol;
-use tokio::sync::watch;
+use tokio::{sync::watch, time::Instant};
 
 use crate::{
-    AccountId, MediaFactory,
-    db::Db,
+    AccountId, Id, MediaFactory,
+    db::{Db, Table},
     event::Emit,
     net::Conn,
     state::{Account, AppState},
@@ -62,11 +63,14 @@ macro_rules! reply {
 }
 pub(crate) use reply;
 
-/// Unix milliseconds.
+/// Unix milliseconds, by this device's clock.
 pub(crate) fn now() -> i64 {
-    SystemTime::now()
+    let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as i64)
+        .map_or(0, |d| d.as_millis() as i64);
+    #[cfg(feature = "test-roots")]
+    let now = now + crate::trust::clock_error();
+    now
 }
 
 pub(crate) fn random<const N: usize>() -> Result<[u8; N], Error> {
@@ -74,6 +78,17 @@ pub(crate) fn random<const N: usize>() -> Result<[u8; N], Error> {
     getrandom::getrandom(&mut bytes)
         .map_err(|_| Error::Invalid("This system gives no random numbers."))?;
     Ok(bytes)
+}
+
+/// What an account's worker does later, at most once each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Due {
+    /// Compare a conversation's group with its members.
+    Reconcile(Id),
+    /// The group is ahead of this device, and what would bring it there has not come: ask to be added again.
+    Rejoin(Id),
+    /// Send what waits.
+    Flush,
 }
 
 pub(crate) struct Ctx {
@@ -90,6 +105,7 @@ pub(crate) struct Ctx {
     pub states: watch::Receiver<Arc<AppState>>,
     /// One delivery at a time, so the outbox goes out in order.
     pub sending: tokio::sync::Mutex<()>,
+    pub due: watch::Sender<BTreeMap<Due, Instant>>,
     /// The call this account rings with or is in.
     pub call: tokio::sync::Mutex<Option<crate::features::calls::Live>>,
     pub transfers: crate::features::files::Transfers,
@@ -102,6 +118,63 @@ pub(crate) struct Ctx {
 }
 
 impl Ctx {
+    /// Keeps how far this device's clock is from the server's, as the server says on signing in.
+    pub(crate) fn heard_clock(&self, server_time: i64) -> Result<(), Error> {
+        let ahead = server_time - now();
+        self.db
+            .write(Table::Meta, b"server_clock", 0, &ahead.to_be_bytes())
+    }
+
+    /// The server's time, as near as this device knows it: for what is compared with times the server gave.
+    pub(crate) fn server_now(&self) -> i64 {
+        let ahead = self.db.read(Table::Meta, b"server_clock").ok().flatten();
+        now()
+            + ahead
+                .and_then(|b| b.try_into().ok())
+                .map_or(0, i64::from_be_bytes)
+    }
+
+    /// Has the worker do this after `wait`, or when it was due already if that is sooner.
+    pub(crate) fn later(&self, what: Due, wait: Duration) {
+        let at = Instant::now() + wait;
+        self.due.send_modify(|due| {
+            due.entry(what)
+                .and_modify(|old| *old = at.min(*old))
+                .or_insert(at);
+        });
+    }
+
+    /// Whether it was due; it no longer is.
+    pub(crate) fn cancel(&self, what: Due) -> bool {
+        let mut was = false;
+        self.due
+            .send_modify(|due| was = due.remove(&what).is_some());
+        was
+    }
+
+    /// Waits for the next thing that is due, and takes it. Safe to drop while waiting.
+    pub(crate) async fn next_due(&self) -> Due {
+        let mut changes = self.due.subscribe();
+        loop {
+            let next = changes
+                .borrow_and_update()
+                .iter()
+                .map(|(what, at)| (*at, *what))
+                .min();
+            // The sender lives in `self`, so `changed` always comes back with a change.
+            match next {
+                None => drop(changes.changed().await),
+                Some((at, what)) => tokio::select! {
+                    () = tokio::time::sleep_until(at) => {
+                        self.cancel(what);
+                        return what;
+                    }
+                    _ = changes.changed() => {}
+                },
+            }
+        }
+    }
+
     /// Runs a crypto call and persists whatever it changed, also when it failed halfway.
     pub(crate) fn crypto<T>(
         &self,

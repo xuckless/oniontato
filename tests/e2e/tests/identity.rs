@@ -536,6 +536,7 @@ async fn every_way_into_an_org() {
         let Person { client, dir, .. } = who;
         drop(client);
         let who = Person {
+            away: None,
             client: Person::client(dir.path()),
             dir,
             name,
@@ -907,9 +908,12 @@ async fn lock_and_clear_until_the_pin() {
     ben.reads(b, chat, "while you were locked").await;
 
     // A restart starts locked, with nothing connected.
-    let Person { client, dir, name } = ben;
+    let Person {
+        client, dir, name, ..
+    } = ben;
     drop(client);
     let ben = Person {
+        away: None,
         client: Person::client(dir.path()),
         dir,
         name,
@@ -1006,7 +1010,9 @@ async fn a_session_only_account_leaves_no_trace() {
     assert_eq!(folders.count(), 0, "nothing was downloaded");
 
     // Closing the app signs the device out.
-    let Person { client, dir, name } = ben;
+    let Person {
+        client, dir, name, ..
+    } = ben;
     ann.act(a, OrgAction::Open(OrgPage::People));
     drop(client);
     let devices = async || {

@@ -72,6 +72,12 @@ impl Db {
             .map_err(Error::internal)?
     }
 
+    /// Writes the log back into the database and empties it. With `secure_delete`, what was deleted is then in neither.
+    pub async fn checkpoint(&self) -> Result<(), Error> {
+        self.read(|c| Ok(c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?))
+            .await
+    }
+
     /// Runs `f` in one transaction: an error rolls everything back.
     pub async fn write<T: Send + 'static>(
         &self,

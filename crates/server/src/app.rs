@@ -262,6 +262,10 @@ impl Registry {
         self.push_where(&body, |peer| peer.user == *user);
     }
 
+    pub(crate) fn push_all(&self, body: server_frame::Body) {
+        self.push_where(&body, |_| true);
+    }
+
     pub fn push_org(&self, org: &[u8; 16], body: server_frame::Body) {
         self.push_where(&body, |peer| peer.org == *org);
     }

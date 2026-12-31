@@ -1,11 +1,12 @@
 //! The server's own settings (`ServerConfig` of the admin API), kept in `server.json` in the data folder.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::ops::Deref;
 use std::path::Path;
 
 use oniontato_admin_api::server_config::Certificate;
 use oniontato_admin_api::{DashboardAccess, ServerConfig};
+use oniontato_protocol::address;
 
 use crate::Error;
 
@@ -43,6 +44,8 @@ impl Default for Config {
             backup_encrypted: true,
             start_at_login: false,
             log_level: "info".into(),
+            proxy: None,
+            public_origins: Vec::new(),
         })
     }
 }
@@ -94,6 +97,26 @@ const RULES: &[Rule] = &[
         |c| ["off", "error", "warn", "info", "debug"].contains(&c.log_level.as_str()),
         "The log level is off, error, warn, info or debug.",
     ),
+    (
+        "proxy",
+        |c| {
+            c.proxy.as_deref().is_none_or(|proxy| {
+                proxy
+                    .parse::<IpAddr>()
+                    .is_ok_and(|ip| !ip.to_canonical().is_loopback())
+            })
+        },
+        "Write the IP address of a proxy that is not on this computer, like 172.18.0.5. One on this computer needs none.",
+    ),
+    (
+        "public_origins",
+        |c| {
+            c.public_origins
+                .iter()
+                .all(|origin| address::span(origin).is_ok())
+        },
+        "Write each as https://host or https://host:port, with nothing after. http:// is only for this computer and a tailnet (100.64.0.0/10, fd7a:115c:a1e0::/48, *.ts.net).",
+    ),
 ];
 
 impl Config {
@@ -103,6 +126,12 @@ impl Config {
             .iter()
             .find(|(_, holds, _)| !holds(config))
             .map(|&(field, _, message)| (field, message))
+    }
+
+    /// The proxy the owner named, as connections are compared with it.
+    pub fn named_proxy(&self) -> Option<IpAddr> {
+        let proxy = self.0.proxy.as_deref()?.parse::<IpAddr>().ok()?;
+        Some(proxy.to_canonical())
     }
 
     pub fn load(data_dir: &Path) -> Result<Self, Error> {

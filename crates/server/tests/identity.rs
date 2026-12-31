@@ -1358,14 +1358,18 @@ async fn key_packages_are_pooled_within_limits_and_claimed_once() {
     };
     // Bob isn't in it: neither may he claim there, nor is his claimed there.
     refused(&bob.call(claim(vec![cat.keys.id()])).await, E::NotFound);
-    for expected in [1, 0] {
+    // Claiming again for the same commit, as after a lost answer, gives the same package and spends no more.
+    let mut given = Vec::new();
+    for _ in 0..2 {
         let Body::ClaimedKeyPackages(claimed) =
             owner.call(claim(vec![cat.keys.id(), bob.keys.id()])).await
         else {
             panic!()
         };
-        assert_eq!(claimed.packages.len(), expected);
+        assert_eq!(claimed.packages.len(), 1);
+        given.push(claimed.packages);
     }
+    assert_eq!(given[0], given[1]);
 }
 
 /// Finding 12.

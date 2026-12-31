@@ -230,7 +230,7 @@ pub(crate) enum Entry {
 impl Issued {
     fn entry(self, app: &App) -> Entry {
         let mut me = self.user.wire(app);
-        me.online = true;
+        me.online = self.policy.flag(keys::MESSAGES_PRESENCE);
         let reply = protocol::Session {
             token: self.token,
             expires_at: self.expires_at,
@@ -238,6 +238,7 @@ impl Issued {
             me: Some(me),
             policy: self.policy.to_wire(),
             keeps: Some(jobs::keeps(&app.cfg)),
+            addresses: crate::reach::shareable(app),
         };
         Entry::SignedIn(Box::new(self.signed), Box::new(reply))
     }

@@ -24,13 +24,14 @@ use oniontato_admin_api::{
     ServerConfig, Status,
 };
 use oniontato_policy::Policy;
+use oniontato_protocol::address::{self, Span};
 use oniontato_protocol::prost::Message;
 use oniontato_protocol::{self as protocol, Ack, ErrorCode};
 
 use crate::app::{App, hex, secret_file};
 use crate::config::Config;
 use crate::limits::per_minute;
-use crate::reach::Relayed;
+use crate::reach::NoAdmin;
 use crate::session::ct_eq;
 use crate::{Error, audit, backup, conversations, invites, members, orgs, policy, reach};
 
@@ -137,12 +138,21 @@ impl FromRequestParts<Arc<App>> for Owner {
     }
 }
 
-/// Nobody who came through the relay may ask. This computer may. Another one only when the owner opened the dashboard
-/// to the network, the server has a certificate (so it speaks TLS to every other computer) and it shows the token,
-/// whatever it asks.
+/// Whether the request was meant for this computer by name: what a tunnel that adds no header still gives away, since
+/// its visitors ask for its public name.
+fn asks_for_this_computer(request: &Request) -> bool {
+    let host = request.headers().get(header::HOST);
+    let host = host.and_then(|host| host.to_str().ok());
+    host.or_else(|| request.uri().authority().map(|a| a.as_str()))
+        .is_some_and(|host| address::span(&format!("http://{host}")) == Ok(Span::Loopback))
+}
+
+/// Nobody who came through the relay or a proxy may ask. This computer may, asking for itself. Another one only when
+/// the owner opened the dashboard to the network, the server has a certificate (so it speaks TLS to it) and it shows
+/// the token, whatever it asks.
 fn admitted(app: &App, request: &Request) -> Result<(), Error> {
     let refused = || Error::forbidden("The admin API answers this computer only.");
-    if request.extensions().get::<Relayed>().is_some() {
+    if request.extensions().get::<NoAdmin>().is_some() {
         return Err(refused());
     }
     let peer = request
@@ -150,7 +160,9 @@ fn admitted(app: &App, request: &Request) -> Result<(), Error> {
         .get::<ConnectInfo<SocketAddr>>()
         .map(|peer| peer.0.ip().to_canonical());
     if peer.is_some_and(|ip| ip.is_loopback()) {
-        return Ok(());
+        return asks_for_this_computer(request)
+            .then_some(())
+            .ok_or_else(refused);
     }
     let open =
         app.cfg.dashboard_access() == DashboardAccess::Network && app.cfg.certificate.is_some();

@@ -25,6 +25,7 @@ parallax-desktop-app-lifecycle.workspace = true
 parallax-notifications.workspace = true
 parallax-rich-text.workspace = true
 parallax-system.workspace = true
+parallax-tray-icon.workspace = true
 env_logger.workspace = true
 futures.workspace = true
 getrandom.workspace = true

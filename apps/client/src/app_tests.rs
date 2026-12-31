@@ -51,6 +51,7 @@ fn every_route_renders_in_every_state(cx: &mut TestAppContext) {
         OrgPage::Profile(Id([3; 16])),
         OrgPage::Profile(Id([99; 16])),
         OrgPage::People,
+        OrgPage::Reports,
         OrgPage::Devices,
         OrgPage::Invites,
         OrgPage::OrgSettings,

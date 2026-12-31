@@ -114,6 +114,8 @@ pub enum OrgPage {
     Conversation(Id),
     Profile(Id),
     People,
+    /// For those who receive reports.
+    Reports,
     Devices,
     Invites,
     /// Admins: the policy form.
@@ -190,6 +192,9 @@ pub struct Account {
     pub custom_roles: Vec<CustomRole>,
     /// The link made last, shown once.
     pub new_invite_link: Option<String>,
+    /// The org's address and server key without an invite, for linking one's own devices; filled when the devices
+    /// page opens.
+    pub own_link: String,
     /// Values by `oniontato-policy` key.
     pub policy: Arc<oniontato_policy::Policy>,
     pub keeps: Keeps,
@@ -292,6 +297,9 @@ pub struct Member {
     pub trust: Trust,
     /// 60 digits; filled when their profile is open.
     pub safety_number: Option<String>,
+    /// Blocked by this person, on this device: their messages are hidden and they can't ring or write here directly.
+    /// They aren't told.
+    pub blocked: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -339,6 +347,8 @@ pub struct Conversation {
     pub draft: String,
     /// Encrypted, and no other member has a device in its group yet: messages stay `Sending` until one does.
     pub unreached: bool,
+    /// Encrypted, and something was said before this device could read along.
+    pub missed_history: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -397,7 +407,8 @@ pub struct Message {
 impl Message {
     /// Where it stands in a timeline: by the server's time and number. Those it hasn't accepted come after all it has.
     pub(crate) fn order(&self) -> (bool, i64, u64) {
-        (self.seq == 0, self.sent_at, self.seq)
+        let unsent = self.seq == 0 && !matches!(self.body, Body::Note(_));
+        (unsent, self.sent_at, self.seq)
     }
 }
 

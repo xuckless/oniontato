@@ -45,7 +45,7 @@ fn cancel(label: &'static str) -> Button {
 }
 
 /// The code as a QR picture, black on white in every theme or cameras won't read it. `None` if it is too long for one.
-fn picture(code: &str) -> Option<AnyElement> {
+pub fn picture(code: &str) -> Option<AnyElement> {
     // The lowest correction level: a screen isn't scratched, and fewer modules scan better.
     let qr = QrCode::with_error_correction_level(code.as_bytes(), EcLevel::L).ok()?;
     let (width, colors) = (qr.width(), qr.to_colors());
@@ -82,8 +82,7 @@ pub fn progress(link: &Link) -> Option<(&'static str, Vec<AnyElement>)> {
         Link::Showing { code, expires_at } => {
             let copy = code.clone();
             let mut body = vec![
-                note("On a signed-in device, open Devices and scan or paste this code.")
-                    .into_any_element(),
+                note("On a signed-in device, open Devices and paste this code.").into_any_element(),
             ];
             body.extend(picture(code));
             body.extend([

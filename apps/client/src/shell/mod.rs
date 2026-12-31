@@ -22,7 +22,7 @@ use crate::{conversation::open_create_dialog, store};
 pub use band::band;
 pub use list::ListPane;
 pub use lock::PinForm;
-pub use notices::{Announcer, destination};
+pub use notices::{Announcer, announce, destination};
 pub use palette::open as open_palette;
 pub use welcome::{Welcome, centred};
 
@@ -68,6 +68,8 @@ pub enum Gate {
     Anyone,
     Lowest(Role),
     Setting(&'static str),
+    /// Those the org's reports go to.
+    Reports,
 }
 
 impl Gate {
@@ -84,12 +86,18 @@ impl Gate {
                 Who::Admins => Role::Admin,
                 Who::Everyone => Role::Member,
             },
+            // As the server's `receiver` has it.
+            Self::Reports => match account.policy.text(keys::MODERATION_REPORTS_TO).as_str() {
+                "moderators" => Role::Moderator,
+                _ => Role::Owner,
+            },
         }
     }
 }
 
-const PAGES: [(&str, OrgPage, Gate); 4] = [
+const PAGES: [(&str, OrgPage, Gate); 5] = [
     ("People", OrgPage::People, Gate::Anyone),
+    ("Reports", OrgPage::Reports, Gate::Reports),
     (
         "Invites",
         OrgPage::Invites,

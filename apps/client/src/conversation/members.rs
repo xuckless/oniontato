@@ -30,8 +30,9 @@ fn standing(member: &Member) -> String {
         Trust::KeyChanged => Some("Key changed"),
     };
     let suspended = member.suspended.then_some("Suspended");
+    let blocked = member.blocked.then_some("Blocked");
     let handle = format!("@{}", member.username);
-    [Some(handle.as_str()), role, trust, suspended]
+    [Some(handle.as_str()), role, trust, suspended, blocked]
         .into_iter()
         .flatten()
         .collect::<Vec<_>>()

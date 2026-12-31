@@ -6,8 +6,8 @@ use oniontato_client_core::{
     Action, Id,
     action::OrgAction,
     state::{
-        AppState, Body, CallPhase, Connection, CustomRole, Delivery, Join, JoinRequest, Link, Lock,
-        OrgPage, Role, Route, Transfer,
+        AppState, Aside, AsideKind, Body, CallPhase, Connection, CustomRole, Delivery, Join,
+        JoinRequest, Link, Lock, OrgPage, Report, Role, Route, Transfer,
     },
 };
 use oniontato_policy::{Kind, SETTINGS, Value, keys};
@@ -98,7 +98,6 @@ fn name(action: &Action) -> &'static str {
             O::ExportAccount(_) => "ExportAccount",
             O::DeleteAccount => "DeleteAccount",
             O::WithdrawRequest => "WithdrawRequest",
-            // TODO: threads, forwarding, pins and reports have no control yet either.
             O::SendInThread { .. } => "SendInThread",
             O::Forward { .. } => "Forward",
             O::Pin { .. } => "Pin",
@@ -108,6 +107,7 @@ fn name(action: &Action) -> &'static str {
             O::Report { .. } => "Report",
             O::LoadReports => "LoadReports",
             O::CloseReport(_) => "CloseReport",
+            O::Block { .. } => "Block",
         },
     }
 }
@@ -143,7 +143,7 @@ const CONVERSATIONS: [&str; 10] = [
     "DeleteConversation",
     "Mute",
 ];
-const MESSAGES: [&str; 11] = [
+const MESSAGES: [&str; 20] = [
     "SetDraft",
     "Send",
     "Retry",
@@ -155,8 +155,17 @@ const MESSAGES: [&str; 11] = [
     "MarkRead",
     "Download",
     "CancelUpload",
+    "SendInThread",
+    "Forward",
+    "Pin",
+    "OpenAside",
+    "CloseAside",
+    "ShowMessage",
+    "Report",
+    "LoadReports",
+    "CloseReport",
 ];
-const ORG: [&str; 17] = [
+const ORG: [&str; 18] = [
     "UpdateProfile",
     "SetVerified",
     "SetRole",
@@ -174,6 +183,7 @@ const ORG: [&str; 17] = [
     "DeleteCustomRole",
     "SetOrgPicture",
     "WithdrawRequest",
+    "Block",
 ];
 const CALLS: [&str; 9] = [
     "StartCall",
@@ -193,7 +203,7 @@ const PIN: [&str; 3] = ["SetPin", "Lock", "Unlock"];
 fn no_action_is_left_out_of_every_area() {
     let areas: [&[&str]; 6] = [&JOINING, &CONVERSATIONS, &MESSAGES, &ORG, &CALLS, &PIN];
     let names: BTreeSet<_> = areas.into_iter().flatten().collect();
-    assert_eq!(names.len(), 65);
+    assert_eq!(names.len(), 75);
 }
 
 /// Acts out every row, each in a window of its own so that no view keeps what the last row did, and gives what they
@@ -386,6 +396,42 @@ fn conversations_have_controls(cx: &mut TestAppContext) {
     all_sent(&acted(cx, rows), &CONVERSATIONS);
 }
 
+/// The chat in an org with threads, its second message pinned, with `aside` open beside it.
+pub fn threaded(aside: Option<AsideKind>) -> AppState {
+    let mut state = at(OrgPage::Conversation(Id([10; 16])), |a| {
+        Arc::make_mut(&mut a.policy)
+            .set(keys::MESSAGES_THREADS, Value::Flag(true))
+            .expect("a flag");
+        a.conversations[0].pinned = vec![2];
+        let message = a.timelines[&Id([10; 16])].messages[1].clone();
+        a.aside = aside.map(|kind| Aside {
+            conversation: Id([10; 16]),
+            kind,
+            messages: vec![message],
+        });
+    });
+    state.notices.clear();
+    state
+}
+
+/// The reports page, holding one about the chat's second message.
+pub fn reported() -> AppState {
+    let mut state = at(OrgPage::Reports, |a| {
+        a.reports = vec![Report {
+            id: Id([60; 16]),
+            conversation: Id([10; 16]),
+            seq: 2,
+            author: Id([2; 16]),
+            reporter: Id([3; 16]),
+            reason: "rude".into(),
+            text: "onions".into(),
+            created_at: 0,
+        }];
+    });
+    state.notices.clear();
+    state
+}
+
 #[gpui::test]
 fn messages_have_controls(cx: &mut TestAppContext) {
     let rows = vec![
@@ -402,6 +448,41 @@ fn messages_have_controls(cx: &mut TestAppContext) {
         (at(OrgPage::Conversation(Id([11; 16])), |_| {}), vec![]),
         (chat(), vec![Click("Download")]),
         (uploading(), vec![Click("Cancel upload")]),
+        (
+            threaded(None),
+            vec![RightClick("🥔 2"), Click("Reply in thread")],
+        ),
+        (
+            threaded(Some(AsideKind::Thread(2))),
+            vec![
+                Click("Reply in thread"),
+                Type("yes"),
+                Click("Reply"),
+                Click("Close"),
+            ],
+        ),
+        (
+            threaded(Some(AsideKind::Pins)),
+            vec![Click("Show in conversation")],
+        ),
+        (threaded(None), vec![Click("Pins (1)")]),
+        (threaded(None), vec![RightClick("🥔 2"), Click("Unpin")]),
+        (
+            threaded(None),
+            vec![RightClick("🥔 2"), Click("Forward"), Over("announcements")],
+        ),
+        (
+            threaded(None),
+            vec![
+                RightClick("🥔 2"),
+                Click("Report"),
+                Click("What is wrong"),
+                Type("rude"),
+                Click("Send report"),
+            ],
+        ),
+        (reported(), vec![Click("Show message")]),
+        (reported(), vec![Click("Close report")]),
     ];
     all_sent(&acted(cx, rows), &MESSAGES);
 }
@@ -463,6 +544,7 @@ fn people_invites_and_settings_have_controls(cx: &mut TestAppContext) {
         (ana(), vec![Click("Suspend")]),
         (ana(), vec![Click("Remove"), Over("Remove")]),
         (ana(), vec![Click("Ban"), Over("Ban")]),
+        (ana(), vec![Click("Block"), Over("Block")]),
         (invites(), vec![Click("Create invite")]),
         (
             at(OrgPage::Invites, |a| {

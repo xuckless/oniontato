@@ -3,8 +3,11 @@ mod action_tests;
 mod app;
 #[cfg(test)]
 mod app_tests;
+mod background;
 mod call;
 mod conversation;
+#[cfg(test)]
+mod everyday_tests;
 #[cfg(test)]
 mod form_tests;
 #[cfg(test)]

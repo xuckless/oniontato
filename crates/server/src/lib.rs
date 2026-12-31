@@ -23,6 +23,7 @@ pub mod jobs;
 pub mod keys;
 pub mod limits;
 pub mod linking;
+pub mod logs;
 pub mod mailbox;
 pub mod members;
 pub mod orgs;

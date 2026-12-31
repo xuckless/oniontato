@@ -12,6 +12,8 @@ import "oniontato/v2/account.proto";
 // | GET status                            |              | Status                  |
 // | GET live?since={n}                    |              | Live                    |
 // | GET health                            |              | Health                  |
+// | GET logs?since={n}                    |              | LogLines                |
+// | PUT log-level                         | LogLevel     | LogLevel                |
 // | GET, PUT config                       | ServerConfig | ServerConfig            |
 // | PUT way                               | WayChoice    | TunnelStatus            |
 // | GET orgs                              |              | Orgs                    |
@@ -73,6 +75,21 @@ message Check {
   optional int64 at = 5;    // the moment the check is about: when last asked, when it ends
 }
 message Health { repeated Check checks = 1; }  // worst first
+
+// A line of the server's log. Secrets and addresses are masked before it is printed or kept.
+message LogLine {
+  uint64 n = 1;
+  int64 at = 2;
+  string level = 3;   // error, warn, info or debug
+  string target = 4;  // the part of the program that said it
+  string text = 5;
+}
+message LogLines {
+  repeated LogLine lines = 1;  // the latest 2000 at most, after number `since`
+  string level = 2;            // what is recorded now
+}
+// off, error, warn, info or debug. In force until the server stops.
+message LogLevel { string level = 1; }
 
 // What a split of the traffic is about: a kind over every way in, or a way in over every kind.
 enum Traffic {

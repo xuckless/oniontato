@@ -143,7 +143,9 @@ pub(crate) fn acceptor(
                             }
                             Ok(EventOk::AccountCacheStore) => {}
                             Err(error) => {
-                                log::warn!("certificate: {error}");
+                                // The error can name the owner's address: Health shows it.
+                                log::warn!("could not get a certificate; see Health");
+                                log::debug!("certificate: {error}");
                                 let message = format!(
                                     "Could not get a certificate: {error}. {}",
                                     way.certificate_advice()

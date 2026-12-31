@@ -11,6 +11,9 @@ ApiError message=1 field=2
 Status version=1 started_at=2 server_key=3 addresses=4 local_only=5 connecting=6 online=7 problem=8 online_devices=9 active_calls=10 storage_used=11 disk_free=12 tunnel=13 led_here=14 people_in_calls=15 files_moving=16 worst=17
 Check title=1 state=2 means=3 next=4 at=5
 Health checks=1
+LogLine n=1 at=2 level=3 target=4 text=5
+LogLines lines=1 level=2
+LogLevel level=1
 Flow up=1 down=2
 Split traffic=1 now=2 today=3 total=4
 Sample n=1 flow=2

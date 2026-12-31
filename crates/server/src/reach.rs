@@ -842,7 +842,7 @@ pub async fn serve_with(app: Arc<App>, router: Router<()>, options: Options) -> 
     if let Some(relay) = app.cfg.relay.clone() {
         ways.spawn(tunnel(Arc::clone(&app), relay, options, slots, to));
     }
-    log::info!("listening on {local}");
+    log::info!("listening on port {}", local.port());
     let local = Peer {
         tag: Tag::new(stats::Way::Direct),
         address: local,

@@ -6069,6 +6069,7 @@ dependencies = [
  "env_logger",
  "futures",
  "image",
+ "log",
  "oniontato-admin-api",
  "oniontato-client-core",
  "oniontato-media",

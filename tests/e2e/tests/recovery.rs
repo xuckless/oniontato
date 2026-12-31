@@ -148,6 +148,14 @@ async fn a_device_that_is_still_there_is_told_and_one_signed_out_is_told_why() {
         (warning.device_name.as_str(), warning.pending),
         ("Test", false)
     );
+    // "This was me" ends that warning, also once the server has sent its list again.
+    ann.act(OrgAction::RecoveryWasMine {
+        device: warning.device_id.clone(),
+        at: warning.at,
+    });
+    ann.sees("no warning", |a| a.recoveries.is_empty().then_some(()))
+        .await;
+    ann.person.restart().await;
 
     // The owner, afterwards, without signing anyone out, sees which device came by the kit.
     let owner = Person::new("ann");
@@ -159,6 +167,12 @@ async fn a_device_that_is_still_there_is_told_and_one_signed_out_is_told_why() {
             .filter(|d| !d.current && d.recovery)
             .count();
         (a.devices.len() == 3 && kits == 1).then_some(())
+    })
+    .await;
+    // Another use of the kit is another warning, and the only one there now.
+    ann.sees("only the second", |a| {
+        let ids: Vec<_> = a.recoveries.iter().map(|w| &w.device_id).collect();
+        (ids.len() == 1 && *ids[0] != warning.device_id).then_some(())
     })
     .await;
 
@@ -281,6 +295,35 @@ async fn a_recovery_waits_for_an_admin_like_any_new_device() {
     sees(&new, account, "let in", online).await;
     sees(&new, account, "alone", |a| {
         (a.devices.len() == 1).then_some(())
+    })
+    .await;
+
+    // A request that still waits can't be answered as one's own: once let in, it warns.
+    let other = Person::new("ben");
+    use_kit(&other, &path, &code, false).await;
+    let asks = sees(&new, account, "the request's warning", |a| {
+        a.recoveries.iter().find(|w| w.pending).cloned()
+    })
+    .await;
+    new.act(
+        account,
+        OrgAction::RecoveryWasMine {
+            device: asks.device_id.clone(),
+            at: asks.at,
+        },
+    );
+    let request = owner
+        .sees("the second request", |a| a.join_requests.first().cloned())
+        .await;
+    owner.act(OrgAction::AnswerJoinRequest {
+        request: request.id,
+        accept: true,
+    });
+    sees(&new, account, "the warning, let in", |a| {
+        a.recoveries
+            .iter()
+            .any(|w| !w.pending && w.device_id == asks.device_id)
+            .then_some(())
     })
     .await;
 }

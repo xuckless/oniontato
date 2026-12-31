@@ -969,6 +969,8 @@ pub(crate) async fn do_job(ctx: &Arc<Ctx>, job: Job) -> Result<(), Error> {
             | A::ShowMessage { .. }
             | A::LoadOlder(_)
             | A::MarkRead(_) => messages::handle(ctx, action).await,
+            // In the worker, in turn with the warnings that arrive.
+            A::RecoveryWasMine { device, at } => features::recovery::was_mine(ctx, device, at),
             _ => {
                 let ctx = ctx.clone();
                 tokio::spawn(async move {

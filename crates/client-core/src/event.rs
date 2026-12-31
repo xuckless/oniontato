@@ -50,6 +50,11 @@ pub(crate) enum Change {
     Removed,
     Connection(Connection),
     Recoveries(Vec<RecoveryWarning>),
+    /// The person said this use of their kit was them.
+    RecoveryAnswered {
+        device: Vec<u8>,
+        at: i64,
+    },
     Org {
         name: String,
         icon: Option<Arc<[u8]>>,

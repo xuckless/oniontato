@@ -287,6 +287,12 @@ pub enum OrgAction {
     },
     ChangePolicy(Vec<(String, Value)>),
     RevokeDevice(Vec<u8>),
+    /// The person's own answer to a warning that their recovery kit was used: this device was them. Kept on this
+    /// device alone, since a thief's device could otherwise answer for them.
+    RecoveryWasMine {
+        device: Vec<u8>,
+        at: i64,
+    },
 
     // Calls
     StartCall {

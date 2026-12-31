@@ -12,6 +12,7 @@ use oniontato_ui_kit::{
     text::{KIT, KIT_DEVICES, KIT_HOLDER, KIT_STOLEN, date},
 };
 use parallax::{
+    TestTextExt as _,
     gpui::PathPromptOptions,
     prelude::*,
     widgets::{
@@ -253,7 +254,9 @@ impl KitPanel {
             section_label("Your recovery code", window, cx).into_any_element(),
             note("Write it down. It is shown only now, and the app keeps no copy of it.")
                 .into_any_element(),
-            Text::mono(code.expose().to_owned()).into_any_element(),
+            Text::mono(code.expose().to_owned())
+                .test_text(code.expose().to_owned())
+                .into_any_element(),
             note(KIT).into_any_element(),
             note(KIT_HOLDER).into_any_element(),
             note(KIT_STOLEN).into_any_element(),
@@ -295,7 +298,10 @@ impl KitPanel {
             } else {
                 ""
             };
-            Text::body(format!("{} as @{}{here}", org.name, org.username)).into_any_element()
+            let words = format!("{} as @{}{here}", org.name, org.username);
+            Text::body(words.clone())
+                .test_text(words)
+                .into_any_element()
         }));
         parts.extend([
             note("This computer signs in to each as a new device. Messages from before can't be read on it.")
@@ -404,19 +410,36 @@ pub fn kit_bar(state: &AppState, window: &Window, cx: &App) -> Vec<AnyElement> {
                 date(warning.at)
             );
             let open = Run::open(id, OrgPage::Devices);
-            row(
-                vec![
-                    div().flex_1().min_w_0().child(Text::body(words)).into_any_element(),
+            let mine = OrgAction::RecoveryWasMine {
+                device: warning.device_id.clone(),
+                at: warning.at,
+            };
+            let mut parts = vec![
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(Text::body(words.clone()).test_text(words))
+                        .into_any_element(),
                     Button::new(
                         SharedString::from(format!("recovery-{:?}-{:?}", id.0, warning.device_id)),
                         "See my devices",
                     )
                     .on_click(move |_, window, cx| open.invoke(window, cx))
                     .into_any_element(),
-                ],
-                window,
-                cx,
-            )
+            ];
+            // One that waits is let in or not by an admin: there is nothing to have done yet.
+            if !warning.pending {
+                parts.push(
+                    Button::new(
+                        SharedString::from(format!("mine-{:?}-{:?}", id.0, warning.device_id)),
+                        "This was me",
+                    )
+                    .variant(Variant::Ghost)
+                    .on_click(move |_, _, cx| store::send(Action::Org(id, mine.clone()), cx))
+                    .into_any_element(),
+                );
+            }
+            row(parts, window, cx)
         }));
     }
     if let Some(what) = state.kit_due() {

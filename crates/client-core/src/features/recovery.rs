@@ -210,6 +210,19 @@ pub(crate) fn status(local: &Db) -> Result<KitStatus, Error> {
     })
 }
 
+/// By device id, the time of the use the person answered: another use of the kit is another warning.
+fn answered_key(device: &[u8]) -> Vec<u8> {
+    [b"kit_mine".as_slice(), device].concat()
+}
+
+pub(crate) fn was_mine(ctx: &Ctx, device: Vec<u8>, at: i64) -> Result<(), Error> {
+    ctx.db
+        .write(Table::Extra, &answered_key(&device), 0, &at.to_be_bytes())?;
+    ctx.emit
+        .change(ctx.account, Change::RecoveryAnswered { device, at });
+    Ok(())
+}
+
 pub(crate) fn on_push(ctx: &Ctx, body: &server_frame::Body) -> bool {
     let server_frame::Body::RecoveryWarnings(list) = body else {
         return false;
@@ -217,6 +230,15 @@ pub(crate) fn on_push(ctx: &Ctx, body: &server_frame::Body) -> bool {
     let warnings = list
         .warnings
         .iter()
+        // A request that still waits can't have been answered. A database that can't be read hides nothing.
+        .filter(|w| {
+            let answer = ctx.db.read(Table::Extra, &answered_key(&w.device_id));
+            w.pending
+                || answer
+                    .ok()
+                    .flatten()
+                    .is_none_or(|at| at != w.at.to_be_bytes())
+        })
         .map(|w| RecoveryWarning {
             device_id: w.device_id.to_vec(),
             device_name: w.device_name.clone(),

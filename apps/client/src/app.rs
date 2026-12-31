@@ -401,7 +401,14 @@ impl Render for Main {
         if state.kit_step != KitStep::Idle {
             self.page = None;
             let panel = vec![self.kit.clone().into_any_element()];
-            return shell::centred("Recovery kit", panel, window, cx)
+            // A call still rings over the panel, which stays with what it shows while the call is answered.
+            let panel = shell::centred("Recovery kit", panel, window, cx);
+            return div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(CallBanner)
+                .child(div().flex_1().min_h_0().child(panel))
                 .bg(cx.theme().colors.background)
                 .text_color(cx.theme().colors.foreground)
                 .into_any_element();

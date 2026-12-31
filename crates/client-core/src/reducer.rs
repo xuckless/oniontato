@@ -279,6 +279,9 @@ fn apply_change(account: &mut Account, change: Change) {
         Change::Removed | Change::Open(_) => {}
         Change::Connection(connection) => account.connection = connection,
         Change::Recoveries(warnings) => account.recoveries = warnings,
+        Change::RecoveryAnswered { device, at } => account
+            .recoveries
+            .retain(|w| w.pending || w.device_id != device || w.at != at),
         Change::Org {
             name,
             icon,

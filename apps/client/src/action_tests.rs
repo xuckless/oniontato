@@ -86,6 +86,7 @@ fn name(action: &Action) -> &'static str {
             O::RevokeDevice(_) => "RevokeDevice",
             O::StartCall { .. } => "StartCall",
             O::AnswerCall { .. } => "AnswerCall",
+            O::RecoveryWasMine { .. } => "RecoveryWasMine",
             O::EndCall => "EndCall",
             O::SetMicrophone(_) => "SetMicrophone",
             O::SetCamera(_) => "SetCamera",
@@ -208,7 +209,7 @@ const CALLS: [&str; 9] = [
 ];
 
 const PIN: [&str; 3] = ["SetPin", "Lock", "Unlock"];
-const KIT: [&str; 7] = [
+const KIT: [&str; 8] = [
     "MakeKit",
     "SaveKit",
     "PostponeKit",
@@ -216,6 +217,7 @@ const KIT: [&str; 7] = [
     "CloseKit",
     "OpenKit",
     "Restore",
+    "RecoveryWasMine",
 ];
 
 #[test]
@@ -230,7 +232,7 @@ fn no_action_is_left_out_of_every_area() {
         &KIT,
     ];
     let names: BTreeSet<_> = areas.into_iter().flatten().collect();
-    assert_eq!(names.len(), 83);
+    assert_eq!(names.len(), 84);
 }
 
 /// Acts out every row, each in a window of its own so that no view keeps what the last row did, and gives what they
@@ -683,6 +685,57 @@ fn the_lock_has_controls(cx: &mut TestAppContext) {
     all_sent(&acted(cx, rows), &PIN);
 }
 
+/// Signing the other devices out asks first, and a no sends nothing.
+#[gpui::test]
+fn signing_the_others_out_with_a_kit_asks_first(cx: &mut TestAppContext) {
+    let mut state = at(OrgPage::Home, |_| {});
+    state.kit_step = KitStep::Opened {
+        orgs: vec![KitOrg {
+            name: "Home".into(),
+            username: "sam".into(),
+            already: false,
+        }],
+    };
+    let mut screen = open(cx, state, WIDE);
+    screen.tall();
+    screen.click("Sign out all my other devices: they are lost or stolen");
+    screen.click("Bring them back");
+    assert!(screen.says("Sign out all your other devices?"));
+    screen.click_over("Cancel");
+    assert_eq!(screen.taken().len(), 0);
+    screen.click("Bring them back");
+    screen.click_over("Sign them out");
+    let restore = Action::Restore {
+        sign_out_others: true,
+    };
+    assert!(matches!(&screen.taken()[..], [sent] if *sent == restore));
+}
+
+/// A call that rings while the code is on screen can be answered, and the code and what was typed stay.
+#[gpui::test]
+fn a_call_is_answered_over_the_kit_panel(cx: &mut TestAppContext) {
+    let code = "AAAA-BBBB-CCCC-DDDD-EEEE-FFFF-GGGG";
+    let state = |phase| {
+        let mut state = in_call(phase, |_| {});
+        state.kit_step = KitStep::Showing {
+            code: code.into(),
+            ask: [1, 3],
+        };
+        state
+    };
+    let mut screen = open(cx, state(CallPhase::RingingIn), WIDE);
+    screen.tall();
+    screen.click("First group asked for");
+    screen.type_text("BBBB");
+    screen.click("Answer");
+    let answered = screen.taken();
+    assert!(answered.iter().any(|a| name(a) == "AnswerCall"));
+    screen.show(state(CallPhase::Connecting));
+    screen.draw();
+    assert!(screen.says(code), "{:#?}", screen.words());
+    assert!(screen.says("BBBB"), "{:#?}", screen.words());
+}
+
 #[gpui::test]
 fn the_recovery_kit_has_controls(cx: &mut TestAppContext) {
     let settings = || {
@@ -760,6 +813,7 @@ fn the_recovery_kit_has_controls(cx: &mut TestAppContext) {
         (offered(KitStatus::Offered), vec![Click("Later")]),
         (offered(KitStatus::Later), vec![Click("Don't remind me")]),
         (restored(), vec![Click("Done")]),
+        (warned(), vec![Click("This was me")]),
     ];
     all_sent(&acted(cx, rows), &KIT);
     // What stands at the end of a recovery, and over the app once a kit was used on an account.

@@ -1,0 +1,30 @@
+syntax = "proto3";
+
+package oniontato.v2;
+
+// The registration that opens a tunnel from a home server to a relay (see crates/tunnel/src/wire.rs). Each message
+// follows a big-endian u16 length, on a TLS connection of its own, before the connection is multiplexed.
+
+message TunnelRegister {
+  uint32 version = 1;
+  string name = 2;       // the wanted label: <name>.<relay domain>
+  bytes key = 3;         // the server's Ed25519 public key
+  bytes signature = 4;   // over "oniontato-tunnel-v1" 0x00 exported(32) key(32) name
+}
+
+message TunnelAnswer {
+  oneof result {
+    string host = 1;             // accepted: <name>.<relay domain>
+    TunnelRefusal refusal = 2;
+  }
+}
+
+enum TunnelRefusal {
+  TUNNEL_REFUSAL_UNSPECIFIED = 0;
+  TUNNEL_REFUSAL_VERSION = 1;
+  TUNNEL_REFUSAL_BAD_SIGNATURE = 2;
+  TUNNEL_REFUSAL_BAD_NAME = 3;
+  TUNNEL_REFUSAL_NAME_TAKEN = 4;
+  TUNNEL_REFUSAL_REVOKED = 5;
+  TUNNEL_REFUSAL_LIMIT = 6;
+}

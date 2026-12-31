@@ -1,0 +1,66 @@
+# Read by `cargo deny check`. See LICENSES.md.
+
+[graph]
+all-features = true
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "wasm32-unknown-unknown",
+]
+
+[advisories]
+version = 2
+yanked = "deny"
+# An unmaintained crate deep inside a dependency is not ours to replace; one we name ourselves is.
+unmaintained = "workspace"
+ignore = []
+
+[licenses]
+version = 2
+# AGPL is deliberately not here: only our two crates below have it.
+allow = [
+    "MIT",
+    "MIT-0",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "CC0-1.0",
+]
+confidence-threshold = 0.9
+unused-allowed-license = "allow"
+exceptions = [
+    # The fonts built into Parallax.
+    { crate = "parallax", allow = ["OFL-1.1"] },
+    # Permissive, approved by the owner for these crates only.
+    { crate = "webpki-roots", allow = ["CDLA-Permissive-2.0"] },
+    { crate = "mozjpeg", allow = ["IJG"] },
+    { crate = "mozjpeg-sys", allow = ["IJG"] },
+    { crate = "ksni", allow = ["Unlicense"] },
+    { crate = "oniontato-server", allow = ["AGPL-3.0-only"] },
+    { crate = "oniontato-relay", allow = ["AGPL-3.0-only"] },
+    # Tests only, never shipped.
+    { crate = "oniontato-e2e", allow = ["AGPL-3.0-only"] },
+]
+
+[bans]
+multiple-versions = "allow"
+# Our path dependencies carry no version.
+wildcards = "allow"
+# No library or app links the AGPL crates. A crate that needs one for its tests is added to `wrappers`;
+# .github/scripts/licence-boundary.py then still refuses it as a shipped dependency.
+deny = [
+    { crate = "oniontato-server", wrappers = ["oniontato-relay", "oniontato-e2e"] },
+    { crate = "oniontato-relay", wrappers = ["oniontato-server", "oniontato-e2e"] },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

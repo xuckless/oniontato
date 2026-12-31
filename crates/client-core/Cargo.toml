@@ -35,6 +35,8 @@ zeroize.workspace = true
 [features]
 # `fixtures::demo()`: a rich `AppState` for interface tests.
 fixtures = []
+# Lets a test add its own certificate authority. Only tests/e2e turns it on.
+test-roots = []
 
 [dev-dependencies]
 tempfile.workspace = true

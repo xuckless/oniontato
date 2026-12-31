@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 
 use crate::app::{App, random};
 use crate::limits::per_hour;
+use crate::tls::CertHash;
 use crate::{Error, audit, devices, invites, members, orgs, policy};
 
 /// Who is asking.
@@ -113,6 +114,7 @@ pub(crate) async fn hello(
     req: protocol::Hello,
     address: IpAddr,
     web: bool,
+    CertHash(tls): CertHash,
 ) -> Result<(Greeting, protocol::Challenge), Error> {
     app.rate(
         "hello",
@@ -141,7 +143,6 @@ pub(crate) async fn hello(
         client_nonce,
         server_nonce: random()?,
     };
-    let tls = app.tls_cert_sha256();
     let input = signed_input(
         context::SERVER_HELLO,
         &[

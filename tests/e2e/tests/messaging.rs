@@ -1359,7 +1359,7 @@ async fn the_signature_says_who_wrote_it_not_the_server() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "fails: five commits where four are expected, and too slow under load"]
 async fn fifty_people_change_a_group_without_a_storm() {
-    let server = Server::start_with(Rates {
+    let server = Server::start_limited(Rates {
         register: per_hour(1000),
         hello: per_minute(1000),
         ..Rates::default()

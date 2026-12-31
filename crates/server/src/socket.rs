@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{ConnectInfo, State};
+use axum::extract::{ConnectInfo, Extension, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -18,6 +18,7 @@ use tokio::time::{Instant, sleep_until};
 
 use crate::app::{App, Outbound, QUEUE};
 use crate::session::{self, Greeting, Session, SignedIn};
+use crate::tls::CertHash;
 use crate::{
     Error, Reply, calls, conversations, delivery, devices, files, history, invites,
     keys as key_packages, linking, mailbox, members, policy, reports,
@@ -30,6 +31,7 @@ pub fn routes() -> Router<Arc<App>> {
 async fn upgrade(
     State(app): State<Arc<App>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Extension(certificate): Extension<CertHash>,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
@@ -53,14 +55,14 @@ async fn upgrade(
     ws.max_message_size(MAX_FRAME)
         .max_frame_size(MAX_FRAME)
         .on_upgrade(move |socket| async move {
-            serve(app, socket, peer.ip(), web).await;
+            serve(app, socket, peer.ip(), web, certificate).await;
             drop(slot);
         })
 }
 
 /// The socket's lifecycle. A state that others can push to owns the receiving end.
 enum Conn {
-    New,
+    New(CertHash),
     Greeted(Greeting),
     Linking(Greeting, [u8; 16], mpsc::Receiver<Outbound>),
     SignedIn(Box<SignedIn>, u64, mpsc::Receiver<Outbound>),
@@ -70,7 +72,7 @@ impl Conn {
     /// How long the client may stay silent.
     fn patience(&self) -> Duration {
         Duration::from_secs(match self {
-            Self::New | Self::Greeted(_) => 30,
+            Self::New(_) | Self::Greeted(_) => 30,
             Self::Linking(..) => linking::TTL_MS as u64 / 1000,
             Self::SignedIn(..) => 300,
         })
@@ -79,13 +81,19 @@ impl Conn {
     async fn pushed(&mut self) -> Option<Outbound> {
         match self {
             Self::Linking(_, _, rx) | Self::SignedIn(_, _, rx) => rx.recv().await,
-            Self::New | Self::Greeted(_) => std::future::pending().await,
+            Self::New(_) | Self::Greeted(_) => std::future::pending().await,
         }
     }
 }
 
-async fn serve(app: Arc<App>, mut socket: WebSocket, address: IpAddr, web: bool) {
-    let mut conn = Conn::New;
+async fn serve(
+    app: Arc<App>,
+    mut socket: WebSocket,
+    address: IpAddr,
+    web: bool,
+    certificate: CertHash,
+) {
+    let mut conn = Conn::New(certificate);
     let mut deadline = Instant::now() + conn.patience();
     loop {
         let frame = tokio::select! {
@@ -138,7 +146,7 @@ async fn serve(app: Arc<App>, mut socket: WebSocket, address: IpAddr, web: bool)
 
 async fn close(app: &Arc<App>, conn: Conn) {
     match conn {
-        Conn::New | Conn::Greeted(_) => {}
+        Conn::New(_) | Conn::Greeted(_) => {}
         Conn::Linking(_, link, _) => app.links.close(&link),
         Conn::SignedIn(signed, id, _) => {
             let session = signed.session;
@@ -169,8 +177,8 @@ async fn handle(
         (_, B::Ping(_)) => Ok(server_frame::Body::Pong(protocol::Pong {
             server_time: app.now(),
         })),
-        (Conn::New, B::Hello(req)) => {
-            let (greeting, challenge) = session::hello(app, req, address, web).await?;
+        (&Conn::New(certificate), B::Hello(req)) => {
+            let (greeting, challenge) = session::hello(app, req, address, web, certificate).await?;
             *conn = Conn::Greeted(greeting);
             Ok(server_frame::Body::Challenge(challenge))
         }

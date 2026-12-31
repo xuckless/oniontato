@@ -28,6 +28,7 @@ use crate::{
     event::{Change, Emit},
     join::Facts,
     state::Connection,
+    trust,
 };
 
 const CONNECT: Duration = Duration::from_secs(10);
@@ -80,9 +81,14 @@ pub(crate) async fn greet(
         let attempt = async {
             // "https://" becomes "wss://" and "http://" becomes "ws://".
             let url = format!("{}{}", address.replacen("http", "ws", 1), protocol::WS_PATH);
-            let (ws, _) = tokio_tungstenite::connect_async(url)
-                .await
-                .map_err(offline)?;
+            let (ws, _) = tokio_tungstenite::connect_async_tls_with_config(
+                url,
+                None,
+                false,
+                trust::connector(),
+            )
+            .await
+            .map_err(offline)?;
             let certificate: Option<[u8; 32]> = match ws.get_ref() {
                 MaybeTlsStream::Rustls(tls) => tls
                     .get_ref()

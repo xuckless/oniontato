@@ -22,17 +22,19 @@ use oniontato_server::{
     limits::{Limits, Rates},
     reach, router,
 };
+use oniontato_tunnel::Options;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::runtime::Runtime;
 
-const PATIENCE: Duration = Duration::from_secs(10);
+pub const PATIENCE: Duration = Duration::from_secs(10);
 
 pub struct Server {
     pub app: Arc<App>,
     pub dir: TempDir,
     /// Its own, so that a crash ends everything it does.
     runtime: Option<Runtime>,
+    options: Options,
     http: reqwest::Client,
 }
 
@@ -44,10 +46,25 @@ impl Drop for Server {
 
 impl Server {
     pub async fn start() -> Self {
-        Self::start_with(Rates::default()).await
+        Self::start_with(|_, _| {}, Options::default()).await
     }
 
-    pub async fn start_with(rates: Rates) -> Self {
+    /// A server whose configuration `configure` may change (it gets the data folder), dialling its relay as `options`
+    /// say.
+    pub async fn start_with(configure: impl FnOnce(&mut Config, &Path), options: Options) -> Self {
+        Self::open(configure, options, Rates::default()).await
+    }
+
+    /// A server with its own rate limits.
+    pub async fn start_limited(rates: Rates) -> Self {
+        Self::open(|_, _| {}, Options::default(), rates).await
+    }
+
+    async fn open(
+        configure: impl FnOnce(&mut Config, &Path),
+        options: Options,
+        rates: Rates,
+    ) -> Self {
         // `RUST_LOG=warn` shows what both sides say; a second start keeps the first logger.
         let _ = env_logger::builder().is_test(true).try_init();
         let dir = tempfile::tempdir().unwrap();
@@ -60,18 +77,25 @@ impl Server {
         config.0.listen = format!("127.0.0.1:{port}");
         config.0.data_dir = dir.path().to_string_lossy().into_owned();
         config.0.max_orgs = 4;
-        let (app, runtime) = Self::run(config, dir.path(), rates).await;
+        configure(&mut config, dir.path());
+        let (app, runtime) = Self::run(config, dir.path(), rates, options.clone()).await;
         let server = Self {
             app,
             dir,
             runtime: Some(runtime),
+            options,
             http: reqwest::Client::new(),
         };
         server.answers().await;
         server
     }
 
-    async fn run(config: Config, dir: &Path, rates: Rates) -> (Arc<App>, Runtime) {
+    async fn run(
+        config: Config,
+        dir: &Path,
+        rates: Rates,
+        options: Options,
+    ) -> (Arc<App>, Runtime) {
         let runtime = Runtime::new().unwrap();
         let dir = dir.to_owned();
         let app = runtime
@@ -86,7 +110,7 @@ impl Server {
         let serving = app.clone();
         runtime.spawn(async move {
             // The port may still be held by the one before.
-            while reach::serve(serving.clone(), router(serving.clone()))
+            while reach::serve_with(serving.clone(), router(serving.clone()), options.clone())
                 .await
                 .is_err()
             {
@@ -117,7 +141,8 @@ impl Server {
     pub async fn restart(&mut self) {
         self.crash();
         let config = Config(self.app.cfg.0.clone());
-        let (app, runtime) = Self::run(config, self.dir.path(), self.app.limits.rates).await;
+        let rates = self.app.limits.rates;
+        let (app, runtime) = Self::run(config, self.dir.path(), rates, self.options.clone()).await;
         (self.app, self.runtime) = (app, Some(runtime));
         self.answers().await;
     }

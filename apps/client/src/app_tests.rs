@@ -15,7 +15,8 @@ use parallax::gpui::{self, TestAppContext};
 
 use crate::{
     action_tests::administered,
-    testing::{Core as _, NARROW, WIDE, open},
+    app::{Boot, Front},
+    testing::{Core as _, NARROW, WIDE, open, open_view},
 };
 
 type Condition = fn(&mut Account);
@@ -484,4 +485,32 @@ fn what_the_org_says_of_people_and_devices_shows(cx: &mut TestAppContext) {
     // The org's least level counts, whatever the person chose.
     screen.click("Privacy and retention");
     assert!(screen.says("don't see your IP address"));
+}
+
+/// macOS may ask the person before it hands out the key: there is a window that says what it waits for.
+#[gpui::test]
+fn the_window_is_there_before_the_app_has_started(cx: &mut TestAppContext) {
+    let waiting = "Waiting for the system's keychain";
+    // What starting came to, and what the window then says.
+    type Row<'a> = (fn() -> Boot, &'a str);
+    let rows: [Row; 3] = [
+        (|| Boot::Waiting, waiting),
+        (
+            || Boot::Failed("The keychain refused.".into()),
+            "Oniontato can't start",
+        ),
+        (|| Boot::Ready, "general"),
+    ];
+    for (came_to, says) in rows {
+        let mut screen = open_view(cx, at(OrgPage::Home, |_| {}), WIDE, |window, cx| {
+            cx.set_global(Boot::Waiting);
+            Front::new(window, cx)
+        });
+        assert!(screen.says(waiting), "{:#?}", screen.words());
+        screen.cx.update(|_, cx| cx.set_global(came_to()));
+        screen.frames(2);
+        assert!(screen.says(says), "{says}: {:#?}", screen.words());
+        assert_eq!(screen.says(waiting), says == waiting);
+        screen.close();
+    }
 }

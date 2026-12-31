@@ -72,7 +72,7 @@ struct Near {
     router: Ipv4Addr,
     search: u16,
     here: Ipv4Addr,
-    /// A stand-in has no internet side: its outside may be this computer.
+    /// A stand-in has no internet side: its outside may be this computer, and any other is dialled by nobody.
     standin: bool,
 }
 
@@ -366,6 +366,11 @@ impl Near {
     fn shares(self, address: Ipv4Addr, seen: Option<Ipv4Addr>) -> bool {
         !(self.standin && address.is_loopback()) && shared(address, seen)
     }
+
+    /// Whether `address` may be dialled, to see that it leads back.
+    fn dials(self, address: Ipv4Addr) -> bool {
+        !self.standin || address.is_loopback()
+    }
 }
 
 /// Both ports, open.
@@ -648,7 +653,7 @@ pub(crate) async fn run(app: Arc<App>, web: u16, quic: bool) {
             tokio::select! {
                 () = asked_to_stop(&mut stopping) => break true,
                 // Tried again after every check, until it passes once.
-                true = leads_back(&app, &outside), if !opened.checked => {
+                true = leads_back(&app, &outside), if !opened.checked && opened.near.dials(opened.address) => {
                     opened.checked = true;
                     announce(&app, opened.outcome(), home);
                     continue;

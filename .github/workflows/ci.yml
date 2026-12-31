@@ -45,6 +45,8 @@ jobs:
       - if: matrix.part == 'test'
         run: cargo nextest run --workspace --no-fail-fast
         env:
+          # Built with the server's own tests. The dashboard's test would compile it again.
+          ONIONTATO_SERVER: ${{ github.workspace }}/target/debug/oniontato-server${{ runner.os == 'Windows' && '.exe' || '' }}
           CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS: -Clink-arg=-Wl,-U,_parallax_notifications_call
       # nextest runs no examples in the documentation.
       - if: matrix.part == 'test' && !cancelled()

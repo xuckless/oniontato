@@ -330,10 +330,13 @@ fn stopping_keeps_the_window_working_and_quitting_waits(cx: &mut TestAppContext)
     }
 }
 
-/// The server, built by the cargo that built this test.
+/// The server: the one `ONIONTATO_SERVER` names, as in CI, or else built by the cargo that built this test.
 fn built_server() -> PathBuf {
+    if let Some(built) = std::env::var_os("ONIONTATO_SERVER") {
+        return built.into();
+    }
     // As a test of the server needs it, and among the whole workspace: built in any other way cargo picks other features
-    // for what it depends on, and compiles most of it again, for many minutes on a fresh computer.
+    // for what it depends on, and compiles most of it again.
     let built = Command::new(env!("CARGO"))
         .args(["test", "--workspace", "--no-run", "--test", "portmap"])
         .arg("--message-format=json")

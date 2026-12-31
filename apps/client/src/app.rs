@@ -3,7 +3,7 @@
 use oniontato_client_core::{
     AccountId, Action, Client, ClientConfig,
     action::OrgAction,
-    state::{Lock, OrgPage, Route},
+    state::{Connection, Lock, OrgPage, Route},
 };
 use oniontato_ui_kit::{empty_state, note, theme};
 use parallax::{
@@ -27,7 +27,7 @@ use crate::{
         self, Announcer, ListPane, OpenPalette, PinForm, Run, Welcome,
         pages::{
             AppSettingsPage, DevicesPage, InvitesPage, OrgSettingsPage, PeoplePage, ProfilePage,
-            confirmed_button,
+            confirmed_button, withdraw_button,
         },
     },
     store,
@@ -327,7 +327,7 @@ impl Render for Main {
             Some(_) if let Some(account) = gated => {
                 self.page = None;
                 let id = account.id;
-                let body = vec![
+                let mut body = vec![
                     note(format!(
                         "{} asks for a PIN on this app. Set one to see it.",
                         account.org_name
@@ -343,6 +343,9 @@ impl Render for Main {
                     )
                     .into_any_element(),
                 ];
+                if account.connection == Connection::Waiting {
+                    body.push(withdraw_button(id).into_any_element());
+                }
                 let gate = shell::centred("Set a PIN", body, window, cx);
                 (None, Some(div().flex_1().min_w_0().h_full().child(gate)))
             }

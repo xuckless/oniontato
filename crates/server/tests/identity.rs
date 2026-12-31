@@ -1611,6 +1611,72 @@ async fn a_newcomer_and_a_new_device_wait_for_an_admin() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_waiting_device_takes_back_only_its_own_request() {
+    let server = Server::start().await;
+    let home = server.org("home").await;
+    let [mut owner, mut bob] = server.people(&home, ["olga", "bob"]).await;
+    server
+        .set(
+            &home,
+            &[
+                (keys::JOINING_MODE, Value::Text("approval".into())),
+                (keys::SECURITY_DEVICE_APPROVAL, Value::Flag(true)),
+            ],
+        )
+        .await;
+    let withdraw = || Ask::WithdrawJoinRequest(Default::default());
+    // What the admins are told waits, once it is exactly these.
+    let waiting = |names: &'static [&'static str]| {
+        move |body: &Body| match body {
+            Body::JoinRequests(list)
+                if list
+                    .requests
+                    .iter()
+                    .map(|r| r.username.as_str())
+                    .eq(names.iter().copied()) =>
+            {
+                Some(())
+            }
+            _ => None,
+        }
+    };
+
+    let (eve, fay) = (Keys::new(), Keys::new());
+    let mut first = Sock::open(&server, &home).await;
+    first.register(&eve, "", "eve").await;
+    let mut second = Sock::open(&server, &home).await;
+    second.register(&fay, "", "fay").await;
+    owner.sock.push(waiting(&["eve", "fay"])).await;
+    // Nobody signed in has a request, and the frame names none, so there is no way to take back another's.
+    for user in [&mut owner, &mut bob] {
+        refused(&user.call(withdraw()).await, E::BadRequest);
+    }
+    refused(
+        &Sock::open(&server, &home).await.call(withdraw()).await,
+        E::Unauthenticated,
+    );
+    assert_eq!(server.count("approvals").await, 2);
+
+    done(first.call(withdraw()).await);
+    owner.sock.push(waiting(&["fay"])).await;
+    refused(&first.authenticate(&eve).await, E::Unauthenticated);
+    let again = first.register(&Keys::new(), "", "eve").await;
+    assert!(matches!(again, Body::JoinPending(_)), "{again:?}");
+    owner.sock.push(waiting(&["fay", "eve"])).await;
+
+    // A member's waiting device takes back its own request and no other.
+    let (phone, tablet) = (bob.keys.sibling(), bob.keys.sibling());
+    let mut held = link(&server, &home, &mut bob, &phone).await;
+    let _other = link(&server, &home, &mut bob, &tablet).await;
+    done(held.call(withdraw()).await);
+    let listed = devices(bob.call(list_devices()).await);
+    assert_eq!(listed.iter().filter(|d| d.pending).count(), 1);
+    assert_eq!(listed.len(), 2);
+    refused(&held.authenticate(&phone).await, E::Unauthenticated);
+    assert_eq!(server.count("approvals").await, 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn guests_are_taken_only_where_allowed_and_leave_on_time() {
     let server = Server::start().await;
     let home = server.org("home").await;

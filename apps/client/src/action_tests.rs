@@ -6,8 +6,8 @@ use oniontato_client_core::{
     Action, Id,
     action::OrgAction,
     state::{
-        AppState, Body, CallPhase, CustomRole, Delivery, Join, JoinRequest, Link, Lock, OrgPage,
-        Role, Route, Transfer,
+        AppState, Body, CallPhase, Connection, CustomRole, Delivery, Join, JoinRequest, Link, Lock,
+        OrgPage, Role, Route, Transfer,
     },
 };
 use oniontato_policy::{Kind, SETTINGS, Value, keys};
@@ -97,6 +97,7 @@ fn name(action: &Action) -> &'static str {
             O::CancelUpload { .. } => "CancelUpload",
             O::ExportAccount(_) => "ExportAccount",
             O::DeleteAccount => "DeleteAccount",
+            O::WithdrawRequest => "WithdrawRequest",
         },
     }
 }
@@ -145,7 +146,7 @@ const MESSAGES: [&str; 11] = [
     "Download",
     "CancelUpload",
 ];
-const ORG: [&str; 16] = [
+const ORG: [&str; 17] = [
     "UpdateProfile",
     "SetVerified",
     "SetRole",
@@ -162,6 +163,7 @@ const ORG: [&str; 16] = [
     "SaveCustomRole",
     "DeleteCustomRole",
     "SetOrgPicture",
+    "WithdrawRequest",
 ];
 const CALLS: [&str; 9] = [
     "StartCall",
@@ -181,7 +183,7 @@ const PIN: [&str; 3] = ["SetPin", "Lock", "Unlock"];
 fn no_action_is_left_out_of_every_area() {
     let areas: [&[&str]; 6] = [&JOINING, &CONVERSATIONS, &MESSAGES, &ORG, &CALLS, &PIN];
     let names: BTreeSet<_> = areas.into_iter().flatten().collect();
-    assert_eq!(names.len(), 64);
+    assert_eq!(names.len(), 65);
 }
 
 /// Acts out every row, each in a window of its own so that no view keeps what the last row did, and gives what they
@@ -485,6 +487,10 @@ fn people_invites_and_settings_have_controls(cx: &mut TestAppContext) {
         (
             administered(OrgPage::OrgSettings),
             vec![Click("Remove icon")],
+        ),
+        (
+            at(OrgPage::Home, |a| a.connection = Connection::Waiting),
+            vec![Click("Withdraw request"), Over("Withdraw request")],
         ),
     ];
     all_sent(&acted(cx, rows), &ORG);

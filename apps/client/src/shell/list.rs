@@ -20,7 +20,7 @@ use parallax::{
     },
 };
 
-use super::{Run, commands};
+use super::{Run, commands, pages::withdraw_button};
 use crate::store;
 
 const SECTIONS: [(&str, ConversationKind); 3] = [
@@ -240,6 +240,7 @@ impl Render for ListPane {
             )
             .child(Heading::h3(account.org_name.clone()))
             .children(status.map(Text::muted))
+            .children((account.connection == Connection::Waiting).then(|| withdraw_button(id)))
             .children(retry.then(|| {
                 Button::new("reconnect", "Reconnect")
                     .variant(Variant::Secondary)

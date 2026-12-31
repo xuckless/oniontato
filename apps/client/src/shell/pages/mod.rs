@@ -61,6 +61,18 @@ fn my_role(account: &Account) -> Role {
         .map_or(Role::Guest, |me| me.role)
 }
 
+/// Takes back what a waiting device asked for.
+pub fn withdraw_button(account: AccountId) -> Button {
+    explained_button(
+        "withdraw-request",
+        "Withdraw request",
+        "Withdraw your request?".into(),
+        "This org is removed from this computer.",
+        account,
+        OrgAction::WithdrawRequest,
+    )
+}
+
 /// A member's role, their custom one, and when a guest's time is over.
 fn standing(account: &Account, member: &Member) -> String {
     let custom = account

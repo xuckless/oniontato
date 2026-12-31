@@ -32,6 +32,7 @@ pub(crate) fn refusal(state: &AppState, action: &Action) -> Option<&'static str>
                 OrgAction::Open(_)
                 | OrgAction::SignOut
                 | OrgAction::DeleteAccount
+                | OrgAction::WithdrawRequest
                 | OrgAction::Reconnect,
             ),
         ) => None,

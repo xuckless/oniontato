@@ -41,7 +41,11 @@ pub(crate) async fn handle(ctx: Arc<Ctx>, action: OrgAction) -> Result<(), Error
         | A::EndCall
         | A::SetMicrophone(_)
         | A::SetCamera(_)
-        | A::SetScreen(_) => calls::handle(ctx, action).await,
+        | A::SetScreen(_)
+        | A::ReactInCall(_)
+        | A::RefreshCallDevices
+        | A::UseCallDevices
+        | A::CaptureCall { .. } => calls::handle(ctx, action).await,
         A::Open(OrgPage::Home | OrgPage::People | OrgPage::Profile(_))
         | A::UpdateProfile { .. }
         | A::SetVerified { .. }

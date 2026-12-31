@@ -161,9 +161,6 @@ async fn close(app: &Arc<App>, conn: Conn) {
         Conn::SignedIn(signed, id, _) => {
             let session = signed.session;
             app.registry.remove(id);
-            if !app.registry.device_online(&session.device) {
-                calls::device_left(app, &session.device).await;
-            }
             if !app.registry.online(&session.user)
                 && let Err(error) = members::announce(app, session.org, session.user).await
             {
@@ -256,12 +253,16 @@ async fn handle(
             let was_online = app.registry.online(&user);
             let (tx, rx) = mpsc::channel(QUEUE);
             let id = mailbox::connect(app, org, user, device, tx).await;
+            let session = signed.session.clone();
             *conn = Conn::SignedIn(signed, id, rx);
             // The sign-in has happened; what follows may fail without undoing it.
             if joined && let Err(error) = conversations::member_joined(app, org, user).await {
                 log::error!("{error}");
             }
             if !was_online && let Err(error) = members::announce(app, org, user).await {
+                log::error!("{error}");
+            }
+            if let Err(error) = calls::greet(app, &session).await {
                 log::error!("{error}");
             }
             Ok(server_frame::Body::Session(*reply))

@@ -2,6 +2,7 @@
 
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
+use oniontato_media::{Chosen, Devices};
 use oniontato_policy::keys;
 
 use crate::{AccountId, Id};
@@ -455,6 +456,19 @@ pub struct Call {
     pub camera: bool,
     pub screen: bool,
     pub peers: Vec<CallPeer>,
+    /// When it stops ringing or reaches the org's longest call; 0: never.
+    pub expires_at: i64,
+    /// Emoji to show now, oldest first; each goes by itself.
+    pub reactions: Vec<CallReaction>,
+    /// What there is to choose from, once `RefreshCallDevices` asked. What is chosen is in the settings.
+    pub devices: Devices,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CallReaction {
+    pub id: Id,
+    pub from: Id,
+    pub emoji: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -498,4 +512,6 @@ pub struct LocalSettings {
     pub notifications_show_text: bool,
     pub read_receipts: bool,
     pub device_name: String,
+    /// The camera, microphone, speaker and screen for calls, by name.
+    pub call_devices: Chosen,
 }

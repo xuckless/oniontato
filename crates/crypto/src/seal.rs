@@ -4,8 +4,6 @@ use chacha20poly1305::{
     XChaCha20Poly1305, XNonce,
     aead::{Aead, KeyInit, Payload},
 };
-use oniontato_protocol::CallSignalContent;
-use prost::Message as _;
 use zeroize::Zeroizing;
 
 use crate::{Error, Result, random};
@@ -97,16 +95,13 @@ impl CallKey {
         [self.call_id.as_slice(), from, to].concat()
     }
 
-    /// `from` and `to` are device ids.
-    pub fn seal(&self, from: &[u8], to: &[u8], content: &CallSignalContent) -> Result<Vec<u8>> {
-        Sealer::new(&self.key).seal(
-            &self.aad(from, to),
-            &Zeroizing::new(content.encode_to_vec()),
-        )
+    /// `from` and `to` are device ids. Every member of the group can do this: who a signal is from is told by the
+    /// signature inside, [`crate::Core::verify_call_signal`].
+    pub fn seal(&self, from: &[u8], to: &[u8], plain: &[u8]) -> Result<Vec<u8>> {
+        Sealer::new(&self.key).seal(&self.aad(from, to), plain)
     }
 
-    pub fn open(&self, from: &[u8], to: &[u8], sealed: &[u8]) -> Result<CallSignalContent> {
-        let plain = Sealer::new(&self.key).open(&self.aad(from, to), sealed)?;
-        CallSignalContent::decode(plain.as_slice()).map_err(|_| Error::InvalidInput("call signal"))
+    pub fn open(&self, from: &[u8], to: &[u8], sealed: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+        Sealer::new(&self.key).open(&self.aad(from, to), sealed)
     }
 }

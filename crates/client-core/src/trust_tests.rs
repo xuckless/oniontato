@@ -172,6 +172,9 @@ impl Scene {
             states: seen,
             sending: tokio::sync::Mutex::default(),
             call: tokio::sync::Mutex::default(),
+            call_keys: std::sync::Mutex::default(),
+            call_numbers: std::sync::Mutex::default(),
+            new_call_key: Arc::default(),
         });
         let mut ben = core(BEN);
         let scene = Self {
@@ -385,6 +388,9 @@ async fn block_stops_saying_anything_to_a_member_whose_key_is_in_doubt() {
                 camera: false,
                 screen: false,
                 peers: Vec::new(),
+                expires_at: 0,
+                reactions: Vec::new(),
+                devices: oniontato_media::Devices::default(),
             });
         });
         let (conversation, message) = (ROOM, Id([5; 16]));

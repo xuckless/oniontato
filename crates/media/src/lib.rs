@@ -5,10 +5,18 @@
 
 mod capture;
 mod engine;
+mod save;
+#[cfg(any(test, feature = "synthetic"))]
+mod synthetic;
+#[cfg(test)]
+mod tests;
 
 use std::sync::Arc;
 
 pub use engine::engine;
+#[cfg(any(test, feature = "synthetic"))]
+pub use engine::synthetic;
+pub use save::{Saved, save};
 
 /// BGRA, premultiplied, rows top down: what `LiveImageFrame::bgra8` takes.
 #[derive(Clone, Debug)]
@@ -37,6 +45,46 @@ pub enum Signal {
         sdp_mid: String,
         sdp_m_line_index: i32,
     },
+    /// Asks the side that offers for a new offer: the path between the two was lost.
+    Restart,
+}
+
+/// The cameras, microphones, speakers and screens of this computer, by names that are each used once.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Devices {
+    pub cameras: Vec<String>,
+    pub microphones: Vec<String>,
+    pub speakers: Vec<String>,
+    /// Empty where the system asks which screen to share, as on Wayland.
+    pub screens: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceKind {
+    Camera,
+    Microphone,
+    Speaker,
+    Screen,
+}
+
+/// What to use, by the names in [`Devices`]. None, or one that isn't there any more: the system's default.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Chosen {
+    pub camera: Option<String>,
+    pub microphone: Option<String>,
+    pub speaker: Option<String>,
+    pub screen: Option<String>,
+}
+
+impl Chosen {
+    pub fn of(&mut self, kind: DeviceKind) -> &mut Option<String> {
+        match kind {
+            DeviceKind::Camera => &mut self.camera,
+            DeviceKind::Microphone => &mut self.microphone,
+            DeviceKind::Speaker => &mut self.speaker,
+            DeviceKind::Screen => &mut self.screen,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -49,8 +97,17 @@ pub enum MediaEvent {
     Connected {
         peer: Vec<u8>,
     },
+    /// The path was lost. The engine looks for another; [`MediaEvent::Connected`] or [`MediaEvent::Lost`] follows.
     Disconnected {
         peer: Vec<u8>,
+    },
+    /// No way to the peer was found. The engine has let go of it.
+    Lost {
+        peer: Vec<u8>,
+    },
+    /// Our camera or screen stopped by itself: no permission, unplugged, or ended in the system's own dialog.
+    Stopped {
+        source: Source,
     },
     /// 0 to 1.
     Level {
@@ -76,6 +133,7 @@ pub struct MediaConfig {
     pub relay_only: bool,
     pub max_height: u32,
     pub max_fps: u32,
+    pub chosen: Chosen,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -107,6 +165,10 @@ pub trait CallMedia: Send + Sync {
     fn set_microphone(&self, on: bool) -> Result<(), Error>;
     fn set_camera(&self, on: bool) -> Result<(), Error>;
     fn set_screen(&self, on: bool) -> Result<(), Error>;
+    /// Asks the system, which can take a moment.
+    fn devices(&self) -> Devices;
+    /// Switches at once if the device is in use. None: the system's default.
+    fn choose(&self, kind: DeviceKind, name: Option<String>) -> Result<(), Error>;
     /// The newest frame goes to `show`, on a thread of the media engine. Dropping the guard ends it.
     fn watch(&self, source: Source, show: Box<dyn Fn(VideoFrame) + Send + Sync>) -> Watch;
     fn hang_up(&self);

@@ -310,7 +310,7 @@ settings! {
         "Calls at once",
         "The most calls running at the same time.",
         Kind::Number { min: 1, max: 100, unit: Unit::Count }, DefaultValue::Number(4);
-    CALLS_MAX_DURATION_MS = "calls.max_duration_ms", Calls, Server, false,
+    CALLS_MAX_DURATION_MS = "calls.max_duration_ms", Calls, Server, true,
         "Longest call",
         "Calls end after this long; 0 means no limit.",
         Kind::Number { min: 0, max: 7 * DAY_MS, unit: Unit::Milliseconds }, DefaultValue::Number(0);
@@ -334,13 +334,13 @@ settings! {
         "Screen audio",
         "Lets shared screens carry their sound.",
         Kind::Flag, DefaultValue::Flag(true);
-    CALLS_CAPTURE = "calls.capture", Calls, Client, false,
+    CALLS_CAPTURE = "calls.capture", Calls, Client, true,
         "In-call capture",
         "Lets people take a picture or short clip during a call.",
         Kind::Flag, DefaultValue::Flag(true);
-    CALLS_CAPTURE_NOTICE = "calls.capture_notice", Calls, Client, false,
+    CALLS_CAPTURE_NOTICE = "calls.capture_notice", Calls, Client, true,
         "Tell the person captured",
-        "Apps tell people when someone captures them.",
+        "The app tells people when someone captures them. A modified app may not.",
         Kind::Flag, DefaultValue::Flag(true);
     SECURITY_READABLE_CHANNELS = "security.readable_channels", Security, Server, true,
         "Server-readable channels",

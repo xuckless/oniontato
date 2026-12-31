@@ -11,7 +11,13 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# `synthetic()`: a test pattern and a tone in place of the camera, the screen and the microphone, for tests.
+synthetic = []
+
 [dependencies]
+image.workspace = true
+log.workspace = true
 thiserror.workspace = true
 futures.workspace = true
 libwebrtc.workspace = true
@@ -21,3 +27,6 @@ tokio.workspace = true
 # Screen capture on Wayland goes through a portal that needs a GLib main loop.
 [target.'cfg(target_os = "linux")'.dependencies]
 libwebrtc = { workspace = true, features = ["glib-main-loop"] }
+
+[dev-dependencies]
+tempfile.workspace = true

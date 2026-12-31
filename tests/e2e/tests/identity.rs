@@ -27,10 +27,14 @@ async fn direct(a: (&Person, AccountId), b: (&Person, AccountId)) -> Id {
             c.kind == ConversationKind::Direct
         })
         .await;
-    b.0.conversation(b.1, "the other's keys", |c| {
-        c.id == chat && c.membership == Membership::Joined
-    })
-    .await;
+    // Both: the other side can be welcomed before this one has heard that its own commit was taken.
+    for who in [a, b] {
+        who.0
+            .conversation(who.1, "both sides' keys", |c| {
+                c.id == chat && c.membership == Membership::Joined
+            })
+            .await;
+    }
     chat
 }
 

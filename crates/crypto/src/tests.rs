@@ -3,8 +3,7 @@ use std::collections::BTreeMap;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::{Signer as _, SigningKey};
 use oniontato_protocol::{
-    CallSignalContent, Challenge, Content, DeviceCert, KnownKey, LinkOffered, LinkPayload, Text,
-    content, context,
+    Challenge, Content, DeviceCert, KnownKey, LinkOffered, LinkPayload, Text, content, context,
 };
 use openmls::prelude::{
     HpkeAeadType, HpkeCiphertext, HpkeConfig, HpkeKdfType, HpkeKemType, OpenMlsCrypto as _,
@@ -826,11 +825,11 @@ fn call_signals_are_bound_to_the_call_and_both_ends() {
     let (mut a, mut b, mut c) = (account("alice", 1), account("bob", 2), account("carol", 3));
     let mut list = group(&mut [&mut a, &mut b]);
     let [from, to, other] = [&a, &b, &c].map(device_id);
-    let signal = CallSignalContent::default();
+    let signal = b"signal";
     let key = a.call_key(ROOM, [1; 16]).unwrap();
-    let sealed = key.seal(&from, &to, &signal).unwrap();
+    let sealed = key.seal(&from, &to, signal).unwrap();
     let key = b.call_key(ROOM, [1; 16]).unwrap();
-    assert_eq!(key.open(&from, &to, &sealed).unwrap(), signal);
+    assert_eq!(key.open(&from, &to, &sealed).unwrap().as_slice(), signal);
     let another_call = b.call_key(ROOM, [2; 16]).unwrap();
     list.push(listed(&c));
     let pending = commit(&mut a, &list, &mut [&mut c]);

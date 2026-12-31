@@ -28,7 +28,11 @@ pub fn open(account: AccountId, window: &mut Window, cx: &mut App) {
                     .flex()
                     .flex_col()
                     .gap(Space::Inline.px(window, cx));
-                for (heading, lines) in privacy_panel(&account.address, relayed, &account.policy) {
+                let keeps = account.keeps;
+                let hours = (keeps.backup_hours, keeps.unfinished_upload_hours);
+                for (heading, lines) in
+                    privacy_panel(&account.address, relayed, &account.policy, hours)
+                {
                     body = body
                         .child(section_label(heading, window, cx))
                         .children(lines.into_iter().map(note));

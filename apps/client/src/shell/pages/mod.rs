@@ -109,12 +109,25 @@ pub fn confirmed_button(
     account: AccountId,
     action: OrgAction,
 ) -> Button {
+    let detail = "This can't be undone.";
+    explained_button(id, label, question, detail, account, action)
+}
+
+/// The same, with more said of what it does and doesn't.
+pub fn explained_button(
+    id: impl Into<ElementId>,
+    label: &'static str,
+    question: String,
+    detail: &'static str,
+    account: AccountId,
+    action: OrgAction,
+) -> Button {
     Button::new(id, label).on_click(move |_, window, cx| {
         let answer = alert(
             window,
             cx,
             Alert::new(question.clone())
-                .message("This can't be undone.")
+                .message(detail)
                 .button(AlertButton::cancel("Cancel"))
                 .button(AlertButton::destructive(label)),
         );

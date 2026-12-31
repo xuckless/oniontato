@@ -149,11 +149,37 @@ fn retention(policy: &Policy) -> Vec<String> {
         .collect()
 }
 
+/// What deleting an account does, and what it leaves.
+pub const DELETE_ACCOUNT: &str = "The org's server erases your profile, your files, your messages in server-readable channels and what waits for your devices, and this device deletes what it holds of the org. Your username stays taken, the org's record of changes may still name you, what others received stays with them, and the server's backups may hold your data for a while. This can't be undone.";
+
+/// What no org setting governs, in the hours the server gives; both 0 until it has said.
+fn server_keeps(backup_hours: u32, unfinished_upload_hours: u32) -> Vec<String> {
+    if (backup_hours, unfinished_upload_hours) == (0, 0) {
+        return Vec::new();
+    }
+    let backups = match backup_hours.div_ceil(24) {
+        0 => "Deleted messages and files can remain in this server's backups until the server's owner removes them."
+            .to_owned(),
+        days => format!(
+            "Deleted messages and files can remain in this server's backups for about {days} {} while the server is running.",
+            if days == 1 { "day" } else { "days" },
+        ),
+    };
+    let uploads = (unfinished_upload_hours > 0).then(|| {
+        format!(
+            "Uploads that are never finished are removed after {unfinished_upload_hours} hours."
+        )
+    });
+    [Some(backups), uploads].into_iter().flatten().collect()
+}
+
 /// The panel about one org: each part's heading and lines. `relayed`: this device's calls always go through the server.
+/// The hours are what the server says it keeps outside the org's settings.
 pub fn privacy_panel(
     address: &str,
     relayed: bool,
     policy: &Policy,
+    (backup_hours, unfinished_upload_hours): (u32, u32),
 ) -> [(&'static str, Vec<String>); 6] {
     let calls = if relayed {
         "Calls go through the server, so other members don't see your IP address."
@@ -195,7 +221,14 @@ pub fn privacy_panel(
                 "A contact whose safety number you never compared.",
             ]),
         ),
-        ("How long this org keeps things", retention(policy)),
+        (
+            "How long this org keeps things",
+            [
+                retention(policy),
+                server_keeps(backup_hours, unfinished_upload_hours),
+            ]
+            .concat(),
+        ),
     ]
 }
 
@@ -251,6 +284,41 @@ mod tests {
         let lines = safety_lines("123456789012345678901234567890123456789012345678901234567890");
         assert_eq!(lines.len(), 3);
         assert_eq!(lines[0], "12345 67890 12345 67890");
+    }
+
+    #[test]
+    fn what_the_server_says_it_keeps() {
+        let backups = |how_long: &str| {
+            format!("Deleted messages and files can remain in this server's backups {how_long}.")
+        };
+        let uploads =
+            |hours| format!("Uploads that are never finished are removed after {hours} hours.");
+        for (hours, lines) in [
+            ((0, 0), vec![]),
+            (
+                (0, 24),
+                vec![
+                    backups("until the server's owner removes them"),
+                    uploads(24),
+                ],
+            ),
+            (
+                (24, 24),
+                vec![
+                    backups("for about 1 day while the server is running"),
+                    uploads(24),
+                ],
+            ),
+            (
+                (169, 6),
+                vec![
+                    backups("for about 8 days while the server is running"),
+                    uploads(6),
+                ],
+            ),
+        ] {
+            assert_eq!(server_keeps(hours.0, hours.1), lines, "{hours:?}");
+        }
     }
 
     #[test]

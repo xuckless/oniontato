@@ -5,8 +5,8 @@ use std::sync::Arc;
 use oniontato_client_core::{
     AccountId, Action, Id, fixtures,
     state::{
-        Account, AppState, Connection, ConversationKind, Join, Link, Member, Membership, OrgPage,
-        Privacy, Role, Route,
+        Account, AppState, Connection, ConversationKind, Join, Keeps, Link, Member, Membership,
+        OrgPage, Privacy, Role, Route,
     },
 };
 use oniontato_policy::{Value, keys};
@@ -318,4 +318,49 @@ fn linking_can_be_refused_and_says_why(cx: &mut TestAppContext) {
     // A code another org is being asked about can't be approved here.
     let mut screen = open(cx, devices(&asked(away)), WIDE);
     assert!(!screen.says("Approve"), "{:#?}", screen.words());
+}
+
+/// What is offered only where it can work, and the hours the server itself gives.
+#[gpui::test]
+fn the_server_s_own_answers_show(cx: &mut TestAppContext) {
+    // Saving and deleting are the org's to allow.
+    let settings = |allowed: bool| {
+        let mut state = at(OrgPage::Home, |_| {});
+        for account in &mut state.accounts {
+            let policy = Arc::make_mut(&mut Arc::make_mut(account).policy);
+            for key in [keys::RETENTION_MEMBER_EXPORT, keys::RETENTION_MEMBER_DELETE] {
+                policy.set(key, Value::Flag(allowed)).expect("a flag");
+            }
+        }
+        state.route = Route::AppSettings;
+        state
+    };
+    let mut screen = open(cx, settings(true), WIDE);
+    for allowed in [true, false] {
+        screen.show(settings(allowed));
+        screen.draw();
+        for control in ["Save a copy of my data", "Delete account"] {
+            assert_eq!(screen.says(control), allowed, "{control}");
+        }
+    }
+
+    // Only an upload still on its way can be cancelled: the demo's is of a message already sent.
+    screen.show(at(OrgPage::Conversation(Id([10; 16])), |_| {}));
+    screen.draw();
+    assert!(!screen.says("Cancel upload"));
+
+    screen.show(at(OrgPage::Conversation(Id([10; 16])), |a| {
+        a.keeps = Keeps {
+            backup_hours: 168,
+            unfinished_upload_hours: 24,
+        };
+    }));
+    screen.draw();
+    screen.click("Privacy and retention");
+    for line in [
+        "in this server's backups for about 7 days while the server is running",
+        "Uploads that are never finished are removed after 24 hours.",
+    ] {
+        assert!(screen.says(line), "{line}: {:#?}", screen.words());
+    }
 }

@@ -152,6 +152,12 @@ fn file(
         .child(state)
 }
 
+/// Whether files of an unsent message are still on their way up.
+fn uploading(body: &Body) -> bool {
+    matches!(body, Body::Text { files, .. }
+        if files.iter().any(|file| matches!(file.transfer, Transfer::Running(_))))
+}
+
 /// What the message's menu offers this person.
 fn menu(
     account: &Account,
@@ -333,7 +339,25 @@ impl ConversationPane {
         let failed = match &message.delivery {
             Delivery::Sending => {
                 marks.push("Sending…");
-                None
+                uploading(&message.body).then(|| {
+                    div().child(
+                        Button::new(
+                            SharedString::from(format!("cancel-{:?}", key.0)),
+                            "Cancel upload",
+                        )
+                        .variant(Variant::Ghost)
+                        .on_click(move |_, _, cx| {
+                            send(
+                                id,
+                                OrgAction::CancelUpload {
+                                    conversation: c,
+                                    message: key,
+                                },
+                                cx,
+                            )
+                        }),
+                    )
+                })
             }
             Delivery::Read if message.sender == account.me => {
                 marks.push("Read");

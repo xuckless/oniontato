@@ -1,11 +1,11 @@
 //! Every `Action` the core takes has a control that sends it. Each row acts on a screen as a person would.
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::Arc};
 
 use oniontato_client_core::{
     Action, Id,
     action::OrgAction,
-    state::{AppState, CallPhase, Join, Link, OrgPage, Route},
+    state::{AppState, Body, CallPhase, Delivery, Join, Link, OrgPage, Route, Transfer},
 };
 use oniontato_policy::{Kind, SETTINGS};
 use parallax::gpui::{self, TestAppContext};
@@ -82,7 +82,6 @@ fn name(action: &Action) -> &'static str {
             O::CaptureCall { .. } => "CaptureCall",
             // The core sends it itself for small files: it has no control.
             O::AutoDownload { .. } => "AutoDownload",
-            // TODO: these three have no control yet; each joins `ALL` with the one that sends it.
             O::CancelUpload { .. } => "CancelUpload",
             O::ExportAccount(_) => "ExportAccount",
             O::DeleteAccount => "DeleteAccount",
@@ -92,7 +91,7 @@ fn name(action: &Action) -> &'static str {
 
 /// What each test's rows must send: together, every name `name` can give that a control sends. One table is split so
 /// that the tests run side by side.
-const JOINING: [&str; 13] = [
+const JOINING: [&str; 15] = [
     "Go",
     "DismissNotice",
     "ChangeSettings",
@@ -106,6 +105,8 @@ const JOINING: [&str; 13] = [
     "RevokeDevice",
     "Reconnect",
     "SignOut",
+    "ExportAccount",
+    "DeleteAccount",
 ];
 const CONVERSATIONS: [&str; 10] = [
     "Open",
@@ -119,7 +120,7 @@ const CONVERSATIONS: [&str; 10] = [
     "DeleteConversation",
     "Mute",
 ];
-const MESSAGES: [&str; 10] = [
+const MESSAGES: [&str; 11] = [
     "SetDraft",
     "Send",
     "Retry",
@@ -130,6 +131,7 @@ const MESSAGES: [&str; 10] = [
     "LoadOlder",
     "MarkRead",
     "Download",
+    "CancelUpload",
 ];
 const ORG: [&str; 10] = [
     "UpdateProfile",
@@ -159,7 +161,7 @@ const CALLS: [&str; 9] = [
 fn no_action_is_left_out_of_every_area() {
     let areas: [&[&str]; 5] = [&JOINING, &CONVERSATIONS, &MESSAGES, &ORG, &CALLS];
     let names: BTreeSet<_> = areas.into_iter().flatten().collect();
-    assert_eq!(names.len(), 52);
+    assert_eq!(names.len(), 55);
 }
 
 /// Acts out every row, each in a window of its own so that no view keeps what the last row did, and gives what they
@@ -192,6 +194,24 @@ fn welcome() -> AppState {
 
 fn chat() -> AppState {
     at(OrgPage::Conversation(Id([10; 16])), |_| {})
+}
+
+/// The chat with the message that carries files still on its way.
+fn uploading() -> AppState {
+    let mut state = chat();
+    let account = Arc::make_mut(&mut state.accounts[0]);
+    let timeline = Arc::make_mut(
+        account
+            .timelines
+            .get_mut(&Id([10; 16]))
+            .expect("the chat's messages"),
+    );
+    let sending = timeline.messages.iter_mut().find(|message| {
+        matches!(&message.body, Body::Text { files, .. }
+            if files.iter().any(|file| matches!(file.transfer, Transfer::Running(_))))
+    });
+    sending.expect("a file on its way").delivery = Delivery::Sending;
+    state
 }
 
 #[gpui::test]
@@ -271,6 +291,14 @@ fn joining_and_devices_have_controls(cx: &mut TestAppContext) {
             vec![Click("Reconnect")],
         ),
         (settings(), vec![Click("Sign out"), Over("Sign out")]),
+        (
+            settings(),
+            vec![Click("Save a copy of my data"), Save("/tmp/copy.pb")],
+        ),
+        (
+            settings(),
+            vec![Click("Delete account"), Over("Delete account")],
+        ),
     ];
     all_sent(&acted(cx, rows), &JOINING);
 }
@@ -327,6 +355,7 @@ fn messages_have_controls(cx: &mut TestAppContext) {
         ),
         (at(OrgPage::Conversation(Id([11; 16])), |_| {}), vec![]),
         (chat(), vec![Click("Download")]),
+        (uploading(), vec![Click("Cancel upload")]),
     ];
     all_sent(&acted(cx, rows), &MESSAGES);
 }

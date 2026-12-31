@@ -31,6 +31,8 @@ pub enum Step {
     Wheel(&'static str, f32),
     /// The topmost so named: in a dialog.
     Over(&'static str),
+    /// Answers the system's question of where to save.
+    Save(&'static str),
 }
 
 pub struct Screen {
@@ -208,6 +210,12 @@ impl Screen {
             Step::Press(keys) => self.press(keys),
             Step::Over(on) => self.click_over(on),
             Step::Wheel(on, by) => self.wheel(on, by),
+            Step::Save(path) => {
+                self.cx
+                    .platform()
+                    .simulate_new_path_selection(|_| Some(path.into()));
+                self.draw();
+            }
         }
     }
 }

@@ -4,13 +4,16 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use axum::Router;
-use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::body::{Body, to_bytes};
+use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use oniontato_policy::{DAY_MS, Policy, keys};
-use oniontato_protocol::{self as protocol, ErrorCode, FILE_CHUNK, FILES_PATH, server_frame};
+use oniontato_protocol::prost::Message as _;
+use oniontato_protocol::{
+    self as protocol, ErrorCode, FILE_CHUNK, FILES_PATH, content, server_frame,
+};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::app::{App, hex, random, unhex};
@@ -145,6 +148,62 @@ fn make_room(
     Ok(())
 }
 
+/// Refuses a message in a server-readable channel whose files the org doesn't accept, judged by their names. What an
+/// end-to-end encrypted message carries the server never sees.
+pub(crate) fn check_types(policy: &Policy, plaintext: &[u8]) -> Result<(), Error> {
+    let Some(content::Body::Text(text)) = protocol::Content::decode(plaintext)?.body else {
+        return Ok(());
+    };
+    for attachment in text.attachments {
+        // As it lands on disk: trailing dots and spaces are dropped.
+        let name = attachment.name.trim_end_matches(['.', ' ']).to_lowercase();
+        let extension = name.rsplit_once('.').map_or("", |(_, extension)| extension);
+        let listed = |key| {
+            policy
+                .text(key)
+                .split(',')
+                .map(|item| item.trim().trim_start_matches('.').to_lowercase())
+                .filter(|item| !item.is_empty())
+                .collect::<Vec<_>>()
+        };
+        let allowed = listed(keys::FILES_ALLOWED_TYPES);
+        if !allowed.is_empty() && !allowed.iter().any(|item| item == extension) {
+            return Err(Error::policy(
+                keys::FILES_ALLOWED_TYPES,
+                "This org does not accept this type of file here.",
+            ));
+        }
+        if listed(keys::FILES_BLOCKED_TYPES)
+            .iter()
+            .any(|item| item == extension)
+        {
+            return Err(Error::policy(
+                keys::FILES_BLOCKED_TYPES,
+                "This org does not accept this type of file here.",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Refuses a file that would leave less disk free than the owner wants kept. Unfinished uploads still have to
+/// arrive, so their missing parts count as taken.
+fn disk_room(c: &Connection, app: &App, size: u64) -> Result<(), Error> {
+    let awaited: i64 = c.query_row(
+        "SELECT coalesce(sum(size - (SELECT coalesce(sum(size), 0) FROM file_chunks WHERE file_id = id)), 0)
+         FROM files WHERE ready = 0",
+        [],
+        |row| row.get(0),
+    )?;
+    let free = fs2::available_space(&app.blobs)?;
+    if free.saturating_sub(awaited.cast_unsigned().saturating_add(size)) < app.cfg.keep_disk_free {
+        return Err(Error::quota(
+            "The server's disk is almost full. Ask its owner to free some space.",
+        ));
+    }
+    Ok(())
+}
+
 pub async fn create_file(app: &Arc<App>, s: &Session, req: protocol::CreateFile) -> Reply {
     policy::require_on(app, s.org, keys::FILES_ENABLED).await?;
     app.rate("uploads", &s.user, app.limits.rates.uploads)?;
@@ -181,6 +240,7 @@ pub async fn create_file(app: &Arc<App>, s: &Session, req: protocol::CreateFile)
             )
         });
     let (org, user, role) = (s.org, s.user, s.role);
+    let server = app.clone();
     app.db
         .write(move |c| {
             if !joined(c, conversation, user)?.may_post(user, role) {
@@ -188,6 +248,7 @@ pub async fn create_file(app: &Arc<App>, s: &Session, req: protocol::CreateFile)
             }
             spend(c, &policy, keys::FILES_UPLOAD_PER_DAY_BYTES, user, size, now)?;
             make_room(c, &policy, org, user, size)?;
+            disk_room(c, &server, size.cast_unsigned())?;
             c.execute(
                 "INSERT INTO files (id, org_id, conversation_id, user_id, size, chunks, created_at, expires_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -230,6 +291,31 @@ pub async fn finish_file(app: &Arc<App>, s: &Session, req: protocol::FinishFile)
     Ok(server_frame::Body::Ack(protocol::Ack {}))
 }
 
+/// Gives up an upload that will not be finished, and gives back what it took of the day's allowance.
+pub async fn abandon_file(app: &Arc<App>, s: &Session, req: protocol::AbandonFile) -> Reply {
+    let id = id16(&req.file_id)?;
+    let user = s.user;
+    app.db
+        .write(move |c| {
+            let taken: Option<(i64, i64)> = c
+                .query_row(
+                    "DELETE FROM files WHERE id = ?1 AND user_id = ?2 AND ready = 0 RETURNING size, created_at",
+                    params![id, user],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            if let Some((size, created_at)) = taken {
+                c.execute(
+                    "UPDATE file_usage SET bytes = max(bytes - ?4, 0) WHERE user_id = ?1 AND day = ?2 AND kind = ?3",
+                    params![user, created_at / DAY_MS, keys::FILES_UPLOAD_PER_DAY_BYTES, size],
+                )?;
+            }
+            Ok(())
+        })
+        .await?;
+    Ok(server_frame::Body::Ack(protocol::Ack {}))
+}
+
 /// Removes the chunks of files that no longer have a row.
 pub(crate) async fn sweep(app: &App) -> Result<(), Error> {
     // Listed before the rows are read: a file made meanwhile has no folder yet.
@@ -257,12 +343,10 @@ pub(crate) async fn sweep(app: &App) -> Result<(), Error> {
 }
 
 pub fn routes() -> Router<Arc<App>> {
-    Router::new()
-        .route(
-            &format!("{FILES_PATH}/{{file}}/{{index}}"),
-            get(download).put(upload),
-        )
-        .layer(DefaultBodyLimit::max(CHUNK_MAX))
+    Router::new().route(
+        &format!("{FILES_PATH}/{{file}}/{{index}}"),
+        get(download).put(upload),
+    )
 }
 
 const STATUS: [(ErrorCode, StatusCode); 10] = [
@@ -317,10 +401,23 @@ async fn upload(
     State(app): State<Arc<App>>,
     Path((file, index)): Path<(String, u32)>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Result<StatusCode, Failed> {
     let (s, id) = caller(&app, &headers, &file).await?;
     let (user, now) = (s.user, app.now());
+    let too_large = || Error::too_large("This part does not fit the file.");
+    let announced = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok()?.parse().ok())
+        .unwrap_or(CHUNK_MAX);
+    if announced > CHUNK_MAX {
+        return Err(too_large().into());
+    }
+    // Waiting before the body is read slows the sender down, not only the answer.
+    let speed = keys::FILES_UPLOAD_SPEED_BPS;
+    let bps = policy::of(&app, s.org).await?.number(speed).cast_unsigned();
+    app.pacer.wait(user, speed, announced, bps).await;
+    let body = to_bytes(body, CHUNK_MAX).await.map_err(|_| too_large())?;
     let size = i64::try_from(body.len()).map_err(Error::internal)?;
     // Whether this member may still write this chunk; asked before the bytes are stored and again when recorded.
     let check = move |c: &Connection| {
@@ -348,19 +445,25 @@ async fn upload(
     tokio::fs::write(&partial, &body)
         .await
         .map_err(Error::from)?;
-    tokio::fs::rename(&partial, folder.join(index.to_string()))
-        .await
-        .map_err(Error::from)?;
-    app.db
+    // Put in place within the transaction: a file finished meanwhile keeps the parts it was finished with.
+    let (from, to) = (partial.clone(), folder.join(index.to_string()));
+    let recorded = app
+        .db
         .write(move |c| {
             check(c)?;
             c.execute(
                 "INSERT OR REPLACE INTO file_chunks (file_id, idx, size) VALUES (?1, ?2, ?3)",
                 params![id, index, size],
             )?;
+            std::fs::rename(from, to)?;
             Ok(())
         })
-        .await?;
+        .await;
+    if let Err(error) = recorded {
+        // It may be gone already, with the file.
+        let _ = tokio::fs::remove_file(partial).await;
+        return Err(error.into());
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -372,6 +475,8 @@ async fn download(
     let (s, id) = caller(&app, &headers, &file).await?;
     let policy = policy::of(&app, s.org).await?;
     let (user, now) = (s.user, app.now());
+    let speed = keys::FILES_DOWNLOAD_SPEED_BPS;
+    let bps = policy.number(speed).cast_unsigned();
     app.db
         .write(move |c| {
             find(c, id, user, now)?.state.on(Step::Get)?;
@@ -396,5 +501,6 @@ async fn download(
     let bytes = tokio::fs::read(app.blobs.join(hex(&id)).join(index.to_string()))
         .await
         .map_err(Error::from)?;
+    app.pacer.wait(user, speed, bytes.len(), bps).await;
     Ok(([(header::CONTENT_TYPE, "application/octet-stream")], bytes).into_response())
 }

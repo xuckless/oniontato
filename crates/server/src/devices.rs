@@ -46,6 +46,14 @@ pub(crate) fn insert(
 }
 
 pub(crate) fn seen(c: &Connection, device: &[u8; 32], now: i64) -> Result<(), Error> {
+    let org = c.query_row(
+        "SELECT org_id FROM devices WHERE id = ?1",
+        [device],
+        |row| row.get(0),
+    )?;
+    if !policy::load(c, org)?.flag(keys::RETENTION_LAST_SEEN) {
+        return Ok(());
+    }
     c.execute(
         "UPDATE devices SET last_seen_at = ?2 WHERE id = ?1",
         params![device, now],

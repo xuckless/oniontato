@@ -1,13 +1,13 @@
-//! The admin API of `oniontato-admin-api`, for the dashboard: from this computer only, and with the admin token.
+//! The admin API of `oniontato-admin-api`, for the dashboard: from this computer unless the owner opened it to the
+//! network, and with the admin token.
 
-use std::io::Write as _;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 
 use axum::extract::{ConnectInfo, FromRequestParts, Path as UrlPath, Query, Request, State};
 use axum::http::request::Parts;
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -15,14 +15,14 @@ use axum::{Json, Router};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use oniontato_admin_api::{
-    ApiError, AuditRow, BackupRow, ChannelRow, CreatedInvite, CreatedOrg, InviteRow, MemberChange,
-    MemberRow, NewChannel, NewInvite, NewOrg, OrgPatch, OrgSummary, PATH, PolicyValues,
-    ServerConfig, Status,
+    ApiError, AuditRow, BackupKey, BackupRow, Certificate, ChannelRow, CreatedInvite, CreatedOrg,
+    DashboardAccess, InviteRow, MemberChange, MemberRow, NewChannel, NewInvite, NewOrg, OrgPatch,
+    OrgSummary, PATH, PolicyValues, ServerConfig, Status,
 };
 use oniontato_protocol::prost::Message as _;
 use oniontato_protocol::{self as protocol, ErrorCode};
 
-use crate::app::{App, hex, random};
+use crate::app::{App, hex, secret_file};
 use crate::config::Config;
 use crate::limits::per_minute;
 use crate::session::ct_eq;
@@ -71,21 +71,21 @@ type Answer<T> = Result<Json<T>, Failure>;
 
 /// The admin token, made on first use in a file only its owner may read.
 pub fn token(data_dir: &Path) -> Result<String, Error> {
-    let path = data_dir.join(TOKEN_FILE);
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    match options.open(&path) {
-        Ok(mut file) => {
-            let token = hex(&random::<32>()?);
-            file.write_all(token.as_bytes())?;
-            Ok(token)
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            Ok(std::fs::read_to_string(path)?.trim().to_owned())
-        }
-        Err(e) => Err(e.into()),
+    secret_file(&data_dir.join(TOKEN_FILE))
+}
+
+fn holds_token(app: &App, headers: &HeaderMap) -> Result<(), Error> {
+    let given = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "));
+    let expected = token(Path::new(&app.cfg.data_dir))?;
+    if given.is_some_and(|given| ct_eq(given.as_bytes(), expected.as_bytes())) {
+        Ok(())
+    } else {
+        Err(Error::unauthenticated(
+            "The admin token is missing or wrong.",
+        ))
     }
 }
 
@@ -96,36 +96,40 @@ impl FromRequestParts<Arc<App>> for Owner {
     type Rejection = Failure;
 
     async fn from_request_parts(parts: &mut Parts, app: &Arc<App>) -> Result<Self, Failure> {
-        let given = parts
-            .headers
-            .get(header::AUTHORIZATION)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.strip_prefix("Bearer "));
-        let expected = token(Path::new(&app.cfg.data_dir))?;
-        if given.is_some_and(|given| ct_eq(given.as_bytes(), expected.as_bytes())) {
-            Ok(Self)
-        } else {
-            Err(Error::unauthenticated("The admin token is missing or wrong.").into())
-        }
+        holds_token(app, &parts.headers)?;
+        Ok(Self)
     }
 }
 
-async fn local_only(request: Request, next: Next) -> Response {
-    let local = request
+/// This computer may ask. Another one only when the owner opened the dashboard to the network, the server has a
+/// certificate (so it speaks TLS to every other computer) and it shows the token, whatever it asks.
+fn admitted(app: &App, request: &Request) -> Result<(), Error> {
+    let peer = request
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
-        .is_some_and(|peer| peer.0.ip().is_loopback());
-    if local {
-        next.run(request).await
-    } else {
-        Failure::from(Error::forbidden(
+        .map(|peer| peer.0.ip().to_canonical());
+    if peer.is_some_and(|ip| ip.is_loopback()) {
+        return Ok(());
+    }
+    let open = app.cfg.dashboard_access == DashboardAccess::Network
+        && app.cfg.certificate != Certificate::None;
+    let Some(peer) = peer.filter(|_| open) else {
+        return Err(Error::forbidden(
             "The admin API answers this computer only.",
-        ))
-        .into_response()
+        ));
+    };
+    app.rate("admin-remote", peer.to_string().as_bytes(), per_minute(120))?;
+    holds_token(app, request.headers())
+}
+
+async fn guard(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
+    match admitted(&app, &request) {
+        Ok(()) => next.run(request).await,
+        Err(error) => Failure::from(error).into_response(),
     }
 }
 
-pub fn routes() -> Router<Arc<App>> {
+pub fn routes(app: &Arc<App>) -> Router<Arc<App>> {
     let api = Router::new()
         .route("/status", get(status))
         .route("/config", get(get_config).put(put_config))
@@ -148,7 +152,8 @@ pub fn routes() -> Router<Arc<App>> {
         )
         .route("/orgs/{slug}/audit", get(list_audit))
         .route("/backups", get(list_backups).post(create_backup))
-        .route_layer(middleware::from_fn(local_only));
+        .route("/backup-key", get(backup_key))
+        .route_layer(middleware::from_fn_with_state(app.clone(), guard));
     Router::new().nest(PATH, api)
 }
 
@@ -383,6 +388,11 @@ async fn list_audit(
 
 async fn list_backups(_: Owner, State(app): State<Arc<App>>) -> Answer<Vec<BackupRow>> {
     Ok(Json(backup::list(&app).await?))
+}
+
+async fn backup_key(_: Owner, State(app): State<Arc<App>>) -> Answer<BackupKey> {
+    let key = backup::key(Path::new(&app.cfg.data_dir))?;
+    Ok(Json(BackupKey { key: hex(&key) }))
 }
 
 async fn create_backup(_: Owner, State(app): State<Arc<App>>) -> Answer<BackupRow> {

@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, Row, ToSql, params};
 
 use crate::app::App;
 use crate::session::Session;
-use crate::{Error, Reply, audit, conversations, devices, files, policy};
+use crate::{Error, Reply, account, audit, conversations, devices, files, policy};
 
 const ROLES: [(Role, &str); 5] = [
     (Role::Guest, "guest"),
@@ -73,6 +73,8 @@ enum Change {
     Restore,
     Kick,
     Ban(String),
+    /// The member's own wish.
+    Delete,
 }
 
 impl Standing {
@@ -80,9 +82,8 @@ impl Standing {
     fn after(self, change: &Change) -> Option<Self> {
         use Standing::{Active, Removed, Suspended};
         match (self, change) {
-            (Active | Suspended, Change::Kick | Change::Ban(_)) | (Removed, Change::Ban(_)) => {
-                Some(Removed)
-            }
+            (Active | Suspended, Change::Kick | Change::Ban(_) | Change::Delete)
+            | (Removed, Change::Ban(_)) => Some(Removed),
             (Active | Suspended, Change::Suspend) => Some(Suspended),
             (Active | Suspended, Change::Restore) => Some(Active),
             (state @ (Active | Suspended), Change::Role(_)) => Some(state),
@@ -346,6 +347,7 @@ fn permit(
         Change::Role(role) => {
             actor.role >= Role::Admin && *role <= actor.role && (owner || target.role < actor.role)
         }
+        Change::Delete => target.id == actor.user,
         _ if !policy.flag(keys::MODERATION_ACTIONS) => {
             return Err(Error::policy(
                 keys::MODERATION_ACTIONS,
@@ -359,6 +361,11 @@ fn permit(
     } else {
         Err(Error::forbidden("Your role does not allow this."))
     }
+}
+
+/// Leaves the org for good, at the member's own wish.
+pub(crate) async fn delete_self(app: &Arc<App>, s: &Session) -> Result<(), Error> {
+    apply(app, s.org, Some(s), s.user, Change::Delete).await
 }
 
 /// Every change of a role or a standing, from a member or the dashboard.
@@ -392,6 +399,7 @@ async fn apply(
                 Change::Suspend => format!("suspended {}", row.username),
                 Change::Restore => format!("restored {}", row.username),
                 Change::Kick => format!("removed {}", row.username),
+                Change::Delete => format!("{} deleted their account", row.username),
                 Change::Ban(reason) => {
                     c.execute(
                         "INSERT OR REPLACE INTO bans (org_id, account_key, reason, created_at) VALUES (?1, ?2, ?3, ?4)",
@@ -406,6 +414,9 @@ async fn apply(
             )?;
             if next == Standing::Removed {
                 devices::revoke(c, target, None, now)?;
+                if matches!(change, Change::Delete) || policy::load(c, org)?.text(keys::RETENTION_ON_LEAVE) == "erase" {
+                    account::erase(c, target)?;
+                }
             }
             let who = actor.as_ref().map_or("", |actor| actor.username.as_str());
             audit::record(c, org, who, &done, now)?;

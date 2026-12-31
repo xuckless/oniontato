@@ -117,6 +117,7 @@ message Typing { bytes conversation_id = 1; bytes user_id = 2; }  // client: no 
 message CreateFile { bytes conversation_id = 1; uint64 size = 2; uint32 chunks = 3; }  // size: stored bytes. Reply: FileCreated
 message FileCreated { bytes file_id = 1; int64 expires_at = 2; }
 message FinishFile { bytes file_id = 1; }                                              // reply: Ack, once every chunk is there
+message AbandonFile { bytes file_id = 1; }                                             // an unfinished one of one's own. Reply: Ack
 
 // Calls. Signals are opaque: SDP and ICE sealed with a key exported from the conversation's MLS group.
 message StartCall { bytes conversation_id = 1; bool video = 2; }  // reply: Call; an active call is returned as it is

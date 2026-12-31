@@ -144,3 +144,27 @@ message ClaimedKeyPackages {
   message One { bytes device_id = 1; bytes key_package = 2; }
   repeated One packages = 1;  // a device with none left is missing
 }
+
+// One's own account. Export answers with what the server holds about it, as JSON. Delete leaves the org for good and
+// erases that data; the username stays taken.
+message ExportAccount {}                  // reply: AccountData
+message AccountData {
+  message Device { string name = 1; int64 created_at = 2; int64 last_seen_at = 3; int64 revoked_at = 4; }
+  message Conversation { bytes id = 1; string name = 2; }
+  message File { bytes conversation_id = 1; uint64 stored_bytes = 2; int64 created_at = 3; int64 expires_at = 4; }
+  message Message { bytes conversation_id = 1; int64 sent_at = 2; bytes content = 3; }  // content: a Content
+  message Access { int64 at = 1; string address = 2; }
+  string org = 1;
+  string username = 2;
+  string display_name = 3;
+  Role role = 4;
+  int64 joined_at = 5;
+  int64 last_seen_at = 6;
+  bytes avatar = 7;
+  repeated Device devices = 8;
+  repeated Conversation conversations = 9;
+  repeated File files = 10;
+  repeated Message readable_messages = 11;  // only of server-readable channels: the server can read no others
+  repeated Access access_log = 12;
+}
+message DeleteAccount {}                  // reply: Ack; the socket then closes

@@ -17,6 +17,7 @@
 //! | POST orgs/{slug}/channels | [`NewChannel`] | [`ChannelRow`] |
 //! | GET orgs/{slug}/audit?before={id} | | `Vec<`[`AuditRow`]`>` |
 //! | GET, POST backups | | `Vec<`[`BackupRow`]`>`, [`BackupRow`] |
+//! | GET backup-key | | [`BackupKey`] |
 //!
 //! Errors are [`ApiError`] with a 4xx or 5xx status.
 
@@ -73,6 +74,17 @@ pub struct ServerConfig {
     pub max_orgs: u32,
     pub data_dir: String,
     pub keep_disk_free: u64,
+    /// The most the server sends and receives each second, all connections and calls together; 0 means no limit.
+    #[serde(default)]
+    pub bandwidth_bps: u64,
+    /// Stops the computer from sleeping while the server runs. The dashboard's process acts on it.
+    #[serde(default)]
+    pub keep_awake: bool,
+    #[serde(default)]
+    pub dashboard_access: DashboardAccess,
+    /// Lets other computers speak plain HTTP to a server without a certificate: only behind a proxy that does TLS.
+    #[serde(default)]
+    pub plain_http_for_others: bool,
     pub backups: BackupConfig,
     pub start_at_login: bool,
     pub log_level: String,
@@ -98,6 +110,27 @@ pub struct BackupConfig {
     pub folder: Option<String>,
     pub every_hours: u32,
     pub keep: u32,
+    #[serde(default = "yes")]
+    pub encrypted: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DashboardAccess {
+    #[default]
+    ThisComputer,
+    /// Over HTTPS only: a server without a certificate still answers this computer alone.
+    Network,
+}
+
+/// The key that opens encrypted backups, as `oniontato-server restore` takes it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupKey {
+    pub key: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

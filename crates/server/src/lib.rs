@@ -1,9 +1,11 @@
 //! See `description` in Cargo.toml.
 
+pub mod account;
 pub mod admin;
 pub mod app;
 pub mod audit;
 pub mod backup;
+pub mod bandwidth;
 pub mod calls;
 pub mod config;
 pub mod conversations;
@@ -42,6 +44,6 @@ pub type Reply = Result<oniontato_protocol::server_frame::Body, Error>;
 pub fn router(app: Arc<App>) -> axum::Router {
     socket::routes()
         .merge(files::routes())
-        .merge(admin::routes())
+        .merge(admin::routes(&app))
         .with_state(app)
 }

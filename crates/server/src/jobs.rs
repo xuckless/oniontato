@@ -41,6 +41,13 @@ pub async fn once(app: &App) -> Result<(), Error> {
                 for (key, delete) in RETENTION {
                     c.execute(delete, params![org, now - policy.number(key) * DAY_MS])?;
                 }
+                if !policy.flag(keys::RETENTION_LAST_SEEN) {
+                    for table in ["users", "devices"] {
+                        let forget =
+                            format!("UPDATE {table} SET last_seen_at = 0 WHERE org_id = ?1");
+                        c.execute(&forget, [org])?;
+                    }
+                }
             }
             // An upload that was never finished is given up after a day.
             c.execute(

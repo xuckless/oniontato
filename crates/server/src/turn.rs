@@ -56,11 +56,21 @@ struct Relay {
     app: Arc<App>,
     /// Which call each signed-in address belongs to.
     sources: Arc<Mutex<HashMap<SocketAddr, Weak<Mutex<Bucket>>>>>,
+    /// The server's total bandwidth cap, if it has one.
+    total: Option<Arc<Mutex<Bucket>>>,
 }
 
 impl Relay {
     /// Whether a datagram from or to `peer` may pass. Addresses without a call get only a trickle, to sign in with.
     fn admits(&self, peer: SocketAddr, bytes: usize) -> bool {
+        if let Some(total) = &self.total
+            && !total
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take(bytes)
+        {
+            return false;
+        }
         let bucket = self
             .sources
             .lock()
@@ -184,6 +194,10 @@ pub async fn start(app: &Arc<App>) -> std::result::Result<Server, Error> {
                 socket,
                 app: Arc::clone(app),
                 sources: Arc::clone(&sources),
+                total: i64::try_from(app.cfg.bandwidth_bps)
+                    .ok()
+                    .filter(|bps| *bps > 0)
+                    .map(Bucket::new),
             }),
             relay_addr_generator: Box::new(RelayAddressGeneratorStatic {
                 relay_address,

@@ -18,8 +18,8 @@ use tokio::time::{Instant, sleep_until};
 use crate::app::{App, Outbound, QUEUE};
 use crate::session::{self, Greeting, Session, SignedIn};
 use crate::{
-    Error, Reply, calls, conversations, delivery, devices, files, history, invites, keys, linking,
-    mailbox, members, policy,
+    Error, Reply, account, calls, conversations, delivery, devices, files, history, invites, keys,
+    linking, mailbox, members, policy,
 };
 
 pub fn routes() -> Router<Arc<App>> {
@@ -244,6 +244,9 @@ async fn handle(
                 B::AckEvents(r) => mailbox::ack_events(app, &s, r).await,
                 B::CreateFile(r) => files::create_file(app, &s, r).await,
                 B::FinishFile(r) => files::finish_file(app, &s, r).await,
+                B::AbandonFile(r) => files::abandon_file(app, &s, r).await,
+                B::ExportAccount(r) => account::export_account(app, &s, r).await,
+                B::DeleteAccount(r) => account::delete_account(app, &s, r).await,
                 B::StartCall(r) => calls::start_call(app, &s, r).await,
                 B::JoinCall(r) => calls::join_call(app, &s, r).await,
                 B::LeaveCall(r) => calls::leave_call(app, &s, r).await,

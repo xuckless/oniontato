@@ -18,6 +18,7 @@ use tokio::time::{sleep, timeout};
 use tokio_rustls::TlsAcceptor;
 
 use crate::app::App;
+use crate::bandwidth::{Pace, Paced};
 use crate::{Error, tls};
 
 const HANDSHAKE: Duration = Duration::from_secs(10);
@@ -98,6 +99,9 @@ type Sender = mpsc::Sender<(Io, SocketAddr)>;
 struct Incoming {
     accepted: mpsc::Receiver<(Io, SocketAddr)>,
     local: SocketAddr,
+    /// The total bandwidth cap, shared by every connection.
+    cap: Arc<Pace>,
+    bps: u64,
 }
 
 impl Listener for Incoming {
@@ -106,7 +110,10 @@ impl Listener for Incoming {
 
     async fn accept(&mut self) -> (Io, SocketAddr) {
         match self.accepted.recv().await {
-            Some(connection) => connection,
+            Some((io, address)) => (
+                Box::new(Paced::new(io, self.cap.clone(), self.bps)),
+                address,
+            ),
             None => std::future::pending().await,
         }
     }
@@ -132,7 +139,7 @@ fn hand_over(
     });
 }
 
-/// With a certificate, only this computer may speak plain HTTP: the dashboard does.
+/// Only this computer may speak plain HTTP (the dashboard does), unless the owner said others may.
 async fn listen(
     listener: TcpListener,
     tls: Option<TlsAcceptor>,
@@ -250,7 +257,7 @@ pub async fn serve(app: Arc<App>, router: Router<()>) -> Result<(), Error> {
     }
     let (to, accepted) = mpsc::channel(64);
     let slots = Arc::new(Semaphore::new(HANDSHAKES));
-    let plain_for_all = app.cfg.certificate == Certificate::None;
+    let plain_for_all = app.cfg.certificate == Certificate::None && app.cfg.plain_http_for_others;
     tokio::spawn(listen(
         listener,
         tls,
@@ -263,7 +270,13 @@ pub async fn serve(app: Arc<App>, router: Router<()>) -> Result<(), Error> {
     }
     log::info!("listening on {local}");
     // `tap_io` is what lets a listener of our own carry the visitor's address into `ConnectInfo`.
-    let incoming = Incoming { accepted, local }.tap_io(|_| {});
+    let incoming = Incoming {
+        accepted,
+        local,
+        cap: Arc::default(),
+        bps: app.cfg.bandwidth_bps,
+    }
+    .tap_io(|_| {});
     axum::serve(
         incoming,
         router.into_make_service_with_connect_info::<SocketAddr>(),

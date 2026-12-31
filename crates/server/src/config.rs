@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 use std::ops::Deref;
 use std::path::Path;
 
-use oniontato_admin_api::{BackupConfig, Certificate, ServerConfig};
+use oniontato_admin_api::{BackupConfig, Certificate, DashboardAccess, ServerConfig};
 
 use crate::Error;
 
@@ -32,10 +32,15 @@ impl Default for Config {
             max_orgs: 1,
             data_dir: String::new(),
             keep_disk_free: 5 * 1024 * 1024 * 1024,
+            bandwidth_bps: 0,
+            keep_awake: false,
+            dashboard_access: DashboardAccess::ThisComputer,
+            plain_http_for_others: false,
             backups: BackupConfig {
                 folder: None,
                 every_hours: 24,
                 keep: 7,
+                encrypted: true,
             },
             start_at_login: false,
             log_level: "info".into(),

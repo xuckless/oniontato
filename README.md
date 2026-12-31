@@ -18,7 +18,7 @@ and Windows are planned from the start but untested. No outside security review 
 - **For hosts:** a dashboard for everything, automatic certificates, encrypted backups, and hosting behind your own
   Cloudflare Tunnel, Tailscale, ngrok or reverse proxy ([what works through each](docs/architecture-v2.md#behind-your-own-tunnel-or-proxy)).
 
-Being built now: threads, pins, reports and forwarding.
+Threads, pins, reports and forwarding work underneath; their screens are being built.
 What comes after is in the [roadmap](docs/roadmap.md).
 
 ## What the encryption covers

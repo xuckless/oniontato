@@ -1,11 +1,11 @@
 //! Looking a server up in the public directory (the BitTorrent DHT), which only happens when every address it was
 //! known by has failed. What is found is only where to ask next: the server's own key decides who answers.
 
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use mainline::Dht;
 use oniontato_protocol::{self as protocol, directory::open};
-use tokio::time::{Instant, timeout};
+use tokio::time::timeout;
 
 use crate::ctx::now;
 
@@ -13,31 +13,35 @@ const LOOK: Duration = Duration::from_secs(15);
 const FIRST_PAUSE: Duration = Duration::from_secs(30);
 const LONGEST_PAUSE: Duration = Duration::from_secs(30 * 60);
 
-/// When the directory may be asked again: at once the first time, then after pauses that double.
+/// When the directory may be asked again: at once the first time, then after pauses that double. By the wall clock,
+/// so that time asleep counts.
 pub(crate) struct Looks {
-    next: Instant,
+    looked: Option<SystemTime>,
+    /// How long after `looked` the next look waits.
     pause: Duration,
 }
 
 impl Default for Looks {
     fn default() -> Self {
         Self {
-            next: Instant::now(),
+            looked: None,
             pause: FIRST_PAUSE,
         }
     }
 }
 
 impl Looks {
-    /// Whether to look now; if so, the next time moves on.
-    pub(crate) fn due(&mut self) -> bool {
-        let now = Instant::now();
-        let due = now >= self.next;
-        if due {
-            self.next = now + self.pause;
-            self.pause = (self.pause * 2).min(LONGEST_PAUSE);
+    /// Whether to look at `now`; if so, the next pause starts.
+    pub(crate) fn due(&mut self, now: SystemTime) -> bool {
+        match self.looked.map(|at| now.duration_since(at)) {
+            None => {}
+            Some(Ok(waited)) if waited < self.pause => return false,
+            Some(Ok(_)) => self.pause = (self.pause * 2).min(LONGEST_PAUSE),
+            // The clock was set back, which must not stretch the pause.
+            Some(Err(_)) => {}
         }
-        due
+        self.looked = Some(now);
+        true
     }
 }
 
@@ -99,30 +103,33 @@ pub(crate) async fn look(directory: &protocol::Directory) -> Vec<String> {
 mod tests {
     use super::*;
 
-    #[tokio::test(start_paused = true)]
-    async fn the_directory_is_asked_at_once_and_then_ever_more_rarely() {
+    #[test]
+    fn the_directory_is_asked_at_once_and_then_ever_more_rarely() {
         let mut looks = Looks::default();
-        // Seconds since the start, and whether it is asked then.
+        // The wall clock, in seconds, and whether the directory is asked then.
         let rows = [
-            (0, true),
-            (1, false),
-            (29, false),
-            (30, true),
-            (31, false),
-            (89, false),
-            (90, true),
-            (209, false),
-            (210, true),
+            ("the first time", 1000, true),
+            ("right after", 1001, false),
+            ("just before the pause ends", 1029, false),
+            ("after 30 s", 1030, true),
+            ("then it waits 60 s", 1089, false),
+            ("after 60 s", 1090, true),
+            ("then 120 s", 1209, false),
+            ("after 120 s", 1210, true),
+            ("asleep for an hour", 4810, true),
+            ("right after waking", 4811, false),
+            ("the clock set back", 100, true),
+            ("and it goes on from there", 101, false),
         ];
-        let start = Instant::now();
-        for (at, asked) in rows {
-            tokio::time::advance(start + Duration::from_secs(at) - Instant::now()).await;
-            assert_eq!(looks.due(), asked, "{at} s");
+        for (name, at, asked) in rows {
+            let now = SystemTime::UNIX_EPOCH + Duration::from_secs(at);
+            assert_eq!(looks.due(now), asked, "{name}");
         }
         // The pause stops growing.
+        let mut now = SystemTime::UNIX_EPOCH + Duration::from_secs(10_000);
         for _ in 0..10 {
-            tokio::time::advance(LONGEST_PAUSE).await;
-            assert!(looks.due());
+            assert!(looks.due(now));
+            now += LONGEST_PAUSE;
         }
     }
 }

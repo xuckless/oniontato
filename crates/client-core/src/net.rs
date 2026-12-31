@@ -3,7 +3,7 @@
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, PoisonError},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use futures::{SinkExt, StreamExt};
@@ -163,7 +163,7 @@ pub(crate) async fn find(
         *looks = Looks::default();
         return Err(failed);
     }
-    let Some(directory) = directory.filter(|_| looks.due()) else {
+    let Some(directory) = directory.filter(|_| looks.due(SystemTime::now())) else {
         return Err(failed);
     };
     let mut found = directory::look(directory).await;

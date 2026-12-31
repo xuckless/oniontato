@@ -47,8 +47,9 @@ pub fn theme(appearance: Appearance, behaviour: &Behaviour, sizing: &Sizing) -> 
     theme
 }
 
-/// Sets the light theme at once, for tests and before the first window.
+/// Sets the light theme at once, for tests and before the first window, and binds the shared widgets' keys.
 pub fn install(cx: &mut App) {
+    crate::widgets::bind_choice_keys(cx);
     match device_behaviour() {
         Ok(behaviour) => theme(Appearance::Light, &behaviour, &Sizing::of(&behaviour)).set(cx),
         Err(error) => log::error!("no behaviour row, so no theme: {error}"),

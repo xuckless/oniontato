@@ -9,7 +9,8 @@ use crate::{
     AccountId, Action, Id,
     features::FeatureEvent,
     state::{
-        Account, Aside, Connection, Conversation, Join, Link, LocalSettings, Member, Message, Older,
+        Account, Aside, Connection, Conversation, Join, Keeps, Link, LocalSettings, Member,
+        Message, Older,
     },
 };
 
@@ -47,6 +48,7 @@ pub(crate) enum Change {
         me: Id,
     },
     Policy(Arc<Policy>),
+    Keeps(Keeps),
     Members(Vec<Member>),
     MemberRemoved(Id),
     Conversation(Box<Conversation>),

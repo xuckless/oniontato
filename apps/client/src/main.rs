@@ -1,8 +1,20 @@
+#[cfg(test)]
+mod action_tests;
 mod app;
+#[cfg(test)]
+mod app_tests;
 mod call;
 mod conversation;
+#[cfg(test)]
+mod form_tests;
+#[cfg(test)]
+mod keyboard_tests;
 mod shell;
 mod store;
+#[cfg(test)]
+mod testing;
+#[cfg(test)]
+mod timeline_tests;
 
 fn main() -> Result<(), parallax::Error> {
     let logger = env_logger::Builder::from_default_env().build();

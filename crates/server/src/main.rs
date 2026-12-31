@@ -1,4 +1,4 @@
-//! `oniontato-server`: serve, show the admin token, or make a backup.
+//! `oniontato-server`: serve, show the admin token or the backup key, make a backup or restore one.
 
 use std::path::PathBuf;
 
@@ -21,14 +21,41 @@ struct Cli {
     command: Option<Command>,
 }
 
-#[derive(Clone, Copy, Subcommand)]
+#[derive(Clone, Subcommand)]
 enum Command {
     /// Run the server (the default).
-    Serve,
+    Serve {
+        /// Stop when standard input closes: for whoever keeps this server as a child process, so that it never
+        /// outlives them.
+        #[arg(long)]
+        until_stdin_closes: bool,
+    },
     /// Print the token the dashboard signs in with.
     AdminToken,
     /// Make a backup now.
     Backup,
+    /// Print the key that opens encrypted backups. Keep a copy away from this computer.
+    BackupKey,
+    /// Put a backup into an empty data folder (--data-dir).
+    Restore {
+        /// The backup file.
+        backup: PathBuf,
+        /// A file holding the backup key, if the backup is encrypted.
+        #[arg(long)]
+        key: Option<PathBuf>,
+    },
+}
+
+/// Completes when standard input has closed.
+fn stdin_closed() -> tokio::sync::oneshot::Receiver<()> {
+    let (done, closed) = tokio::sync::oneshot::channel();
+    // A thread of its own: a read on the runtime's threads would hold up the shutdown it causes.
+    std::thread::spawn(move || {
+        // What is written means nothing; an error reads as closed.
+        let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+        let _ = done.send(());
+    });
+    closed
 }
 
 /// Until the process is asked to stop.
@@ -51,6 +78,16 @@ async fn stopped() -> Result<(), Error> {
 async fn main() -> Result<(), Error> {
     let cli = Cli::parse();
     std::fs::create_dir_all(&cli.data_dir)?;
+    // Before anything is written into the folder: it has to be empty.
+    if let Some(Command::Restore { backup, key }) = &cli.command {
+        let key = key
+            .as_ref()
+            .map(|file| backup::read_key(&std::fs::read_to_string(file)?))
+            .transpose()?;
+        backup::restore(backup, key, &cli.data_dir)?;
+        println!("Restored. Start the server with the same --data-dir.");
+        return Ok(());
+    }
     let config = Config::load(&cli.data_dir)?;
     env_logger::Builder::new()
         .filter_level(
@@ -61,13 +98,22 @@ async fn main() -> Result<(), Error> {
         )
         .parse_default_env()
         .init();
-    match cli.command.unwrap_or(Command::Serve) {
+    let serve = Command::Serve {
+        until_stdin_closes: false,
+    };
+    match cli.command.unwrap_or(serve) {
         Command::AdminToken => println!("{}", admin::token(&cli.data_dir)?),
+        Command::BackupKey => {
+            let key = backup::key(&cli.data_dir)?;
+            println!("{}", oniontato_server::app::hex(&key));
+        }
+        // Done above.
+        Command::Restore { .. } => {}
         Command::Backup => {
             let app = App::open(config, &cli.data_dir).await?;
             println!("{}", backup::run(&app).await?.file);
         }
-        Command::Serve => {
+        Command::Serve { until_stdin_closes } => {
             let app = App::open(config, &cli.data_dir).await?;
             admin::token(&cli.data_dir)?;
             // Chat works without calls through the server, so a taken port does not stop it.
@@ -77,7 +123,15 @@ async fn main() -> Result<(), Error> {
                 .ok();
             tokio::spawn(jobs::run(app.clone()));
             tokio::spawn(calls::run(app.clone()));
+            let closed = until_stdin_closes.then(stdin_closed);
+            let abandoned = async {
+                match closed {
+                    Some(closed) => drop(closed.await),
+                    None => std::future::pending().await,
+                }
+            };
             tokio::select! {
+                () = abandoned => {}
                 served = reach::serve(app.clone(), oniontato_server::router(app)) => served?,
                 stop = stopped() => stop?,
             }

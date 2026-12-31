@@ -1,27 +1,64 @@
 //! The call's own window: everyone's picture as a grid or around whoever speaks, and the controls.
 
-use std::{
-    collections::HashMap,
-    sync::PoisonError,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{collections::HashMap, sync::PoisonError, time::Duration};
 
-use oniontato_client_core::{AccountId, Action, action::OrgAction, state::CallPhase};
-use oniontato_media::{Source, VideoFrame, Watch};
-use oniontato_ui_kit::{avatar, empty_state, page_header, text::encryption_words, theme};
+use oniontato_client_core::{
+    AccountId, Action, Id,
+    action::OrgAction,
+    state::{Account, Call, CallPhase},
+};
+use oniontato_media::{Chosen, DeviceKind, Devices, Source, VideoFrame, Watch};
+use oniontato_policy::keys;
+use oniontato_ui_kit::{
+    avatar, choice, empty_state, note, page_header, section_label,
+    text::{SCREEN_SILENT, encryption_words, now_ms},
+    theme,
+};
 use parallax::{
     gpui::{
-        Bounds, DevicePixels, LiveImage, LiveImageFrame, ObjectFit, Role, Task, TitlebarOptions,
-        WindowBounds, WindowHandle, live_image,
+        Bounds, DevicePixels, DismissEvent, LiveImage, LiveImageFrame, ObjectFit, Role, Task,
+        TitlebarOptions, WindowBounds, WindowHandle, live_image,
     },
     prelude::*,
-    widgets::{AvatarSize, Space, Text, button::elastic::Variant, generic::Button},
+    widgets::{
+        AvatarSize, Space, Text,
+        button::elastic::Variant,
+        generic::{Button, Select},
+    },
 };
 
-use super::Engine;
-use crate::store;
+use super::{Engine, captures, deadline};
+use crate::{
+    conversation::{ConversationPane, REACTIONS},
+    shell::pages::action_button,
+    store,
+};
 
 const STRIP_HEIGHT: f32 = 120.;
+const PANEL_WIDTH: f32 = 340.;
+
+/// The devices that can be chosen: what each is, its name in the list, and where the choice is kept.
+type Choosable = (DeviceKind, &'static str, fn(&Devices) -> &[String]);
+
+const DEVICES: [Choosable; 4] = [
+    (DeviceKind::Camera, "Camera", |d| &d.cameras),
+    (DeviceKind::Microphone, "Microphone", |d| &d.microphones),
+    (DeviceKind::Speaker, "Speaker", |d| &d.speakers),
+    (DeviceKind::Screen, "Screen", |d| &d.screens),
+];
+
+/// What stands beside the pictures.
+#[derive(Default)]
+enum Panel {
+    #[default]
+    None,
+    Devices,
+    /// The conversation the call is in, which is the call's chat.
+    Chat {
+        pane: Entity<ConversationPane>,
+        _closed: Subscription,
+    },
+}
 
 pub fn open(engine: Engine, cx: &mut App) -> Task<parallax::gpui::Result<WindowHandle<Root>>> {
     let options = WindowOptions {
@@ -66,11 +103,19 @@ struct Tile {
     own: bool,
     speaking: bool,
     muted: bool,
+    /// Its media is still looking for the way to it.
+    connecting: bool,
+    /// Takes a picture of it, where the org allows that and there is a picture to take.
+    capture: Option<OrgAction>,
 }
 
-struct CallWindow {
+pub(super) struct CallWindow {
     engine: Engine,
     layout: Layout,
+    panel: Panel,
+    /// The newest notice there was when the window opened: later ones are about this call, and are shown here too,
+    /// where the person is looking.
+    told_before: u64,
     /// What is being watched; dropping an entry stops it.
     videos: HashMap<Source, (LiveImage, Watch)>,
     _subscriptions: Vec<Subscription>,
@@ -79,7 +124,7 @@ struct CallWindow {
 }
 
 impl CallWindow {
-    fn new(engine: Engine, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(super) fn new(engine: Engine, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut subscriptions = vec![store::observe(window, cx, |_: &mut Self, _, cx| {
             cx.notify()
         })];
@@ -95,24 +140,41 @@ impl CallWindow {
         Self {
             engine,
             layout: Layout::default(),
+            panel: Panel::default(),
+            told_before: store::state(cx)
+                .notices
+                .iter()
+                .map(|notice| notice.id)
+                .max()
+                .unwrap_or(0),
             videos: HashMap::new(),
             _subscriptions: subscriptions,
             _clock: clock,
         }
     }
 
-    fn tile(&self, index: usize, tile: &Tile, window: &Window, cx: &App) -> Stateful<Div> {
+    fn tile(
+        &self,
+        index: usize,
+        account: AccountId,
+        tile: &Tile,
+        window: &Window,
+        cx: &App,
+    ) -> Stateful<Div> {
         let theme = cx.theme();
         let video = tile
             .video
             .as_ref()
             .and_then(|source| self.videos.get(source));
-        let label = format!(
-            "{}{}{}",
-            tile.name,
-            if tile.screen { " · screen" } else { "" },
-            if tile.muted { " · muted" } else { "" },
-        );
+        let marks = [
+            (tile.screen, " · screen"),
+            (tile.muted, " · muted"),
+            (tile.connecting, " · connecting"),
+        ];
+        let label = marks
+            .iter()
+            .filter(|(is, _)| *is)
+            .fold(tile.name.to_string(), |label, (_, mark)| label + mark);
         div()
             .id(("tile", index))
             .role(Role::Group)
@@ -160,10 +222,105 @@ impl CallWindow {
             .child(
                 div()
                     .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_between()
                     .px(Space::Related.px(window, cx))
-                    .child(Text::caption(label)),
+                    .child(Text::caption(label))
+                    .children(tile.capture.clone().map(|capture| {
+                        action_button(("capture", index), "Capture", account, capture)
+                            .variant(Variant::Ghost)
+                    })),
             )
     }
+
+    /// The lists of cameras, microphones, speakers and screens. A choice is kept in the settings, which the call
+    /// follows by itself.
+    fn devices(&self, call: &Call, window: &Window, cx: &App) -> Div {
+        let chosen = &store::state(cx).settings.call_devices;
+        let lists = DEVICES.iter().filter_map(|&(kind, label, names)| {
+            let names = names(&call.devices);
+            if names.is_empty() {
+                return None;
+            }
+            let mut held = chosen.clone();
+            let picked = held
+                .of(kind)
+                .as_ref()
+                .and_then(|name| names.iter().position(|n| n == name))
+                .map_or(0, |at| at + 1);
+            let options = std::iter::once("System default".to_owned()).chain(names.iter().cloned());
+            // The list reads its options when first shown, so other devices must be another list.
+            let id = SharedString::from(format!("{label}-{}", names.join("\n")));
+            let offered = names.to_vec();
+            let select = Select::new(id, Some(picked), options.map(SharedString::from))
+                .label(label)
+                .on_change(move |at, _, cx| {
+                    let Some(at) = *at else { return };
+                    let mut settings = store::state(cx).settings.clone();
+                    let name = at.checked_sub(1).and_then(|at| offered.get(at)).cloned();
+                    *Chosen::of(&mut settings.call_devices, kind) = name;
+                    store::send(Action::ChangeSettings(settings), cx);
+                });
+            Some(choice(select))
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap(Space::Related.px(window, cx))
+            .p(Space::Related.px(window, cx))
+            .child(section_label("Devices", window, cx))
+            .children(lists)
+    }
+
+    fn toggle_devices(&mut self, account: AccountId, cx: &mut Context<Self>) {
+        self.panel = match self.panel {
+            Panel::Devices => Panel::None,
+            _ => {
+                store::send(Action::Org(account, OrgAction::RefreshCallDevices), cx);
+                Panel::Devices
+            }
+        };
+        cx.notify();
+    }
+
+    fn toggle_chat(&mut self, call: (AccountId, Id), window: &mut Window, cx: &mut Context<Self>) {
+        let (account, conversation) = call;
+        self.panel = match self.panel {
+            Panel::Chat { .. } => Panel::None,
+            _ => {
+                let pane =
+                    cx.new(|cx| ConversationPane::new(account, conversation, window, cx).in_call());
+                let closed = cx.subscribe(&pane, |this, _, _: &DismissEvent, cx| {
+                    this.panel = Panel::None;
+                    cx.notify();
+                });
+                Panel::Chat {
+                    pane,
+                    _closed: closed,
+                }
+            }
+        };
+        cx.notify();
+    }
+}
+
+/// The emoji being shown, each with who sent it.
+fn reactions(call: &Call, account: Option<&Account>) -> String {
+    call.reactions
+        .iter()
+        .map(|reaction| {
+            let from = account.map_or("Someone", |a| match reaction.from == a.me {
+                true => "You",
+                false => a
+                    .members
+                    .get(&reaction.from)
+                    .map_or("Someone", |m| m.display_name.as_str()),
+            });
+            format!("{from} {}", reaction.emoji)
+        })
+        .collect::<Vec<_>>()
+        .join("   ")
 }
 
 impl Render for CallWindow {
@@ -192,6 +349,8 @@ impl Render for CallWindow {
             own: true,
             speaking: false,
             muted: !screen && !call.microphone,
+            connecting: false,
+            capture: None,
         };
         let mut tiles = vec![own(false, call.camera.then_some(Source::OwnCamera))];
         if call.screen {
@@ -207,6 +366,8 @@ impl Render for CallWindow {
                 own: false,
                 speaking: !screen && peer.speaking,
                 muted: !screen && !peer.microphone,
+                connecting: !screen && !peer.connected,
+                capture: None,
             };
             tiles.push(tile(
                 false,
@@ -215,6 +376,15 @@ impl Render for CallWindow {
             if peer.screen {
                 tiles.push(tile(true, Some(Source::PeerScreen(peer.device.clone()))));
             }
+        }
+        let folder =
+            captures().filter(|_| account.is_some_and(|a| a.policy.flag(keys::CALLS_CAPTURE)));
+        for tile in &mut tiles {
+            tile.capture = tile
+                .video
+                .clone()
+                .zip(folder.clone())
+                .map(|(source, folder)| OrgAction::CaptureCall { source, folder });
         }
         // Watch exactly the pictures that are shown.
         self.videos
@@ -249,15 +419,13 @@ impl Render for CallWindow {
             CallPhase::RingingOut => "Calling…".to_owned(),
             CallPhase::Connecting => "Connecting…".to_owned(),
             CallPhase::Active { since } => {
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_or(0, |d| d.as_millis() as i64);
-                let seconds = now.saturating_sub(*since).max(0) / 1000;
+                let seconds = now_ms().saturating_sub(*since).max(0) / 1000;
                 format!("{:02}:{:02}", seconds / 60, seconds % 60)
             }
             CallPhase::Failed(message) => message.clone(),
         };
 
+        let owner = call.account;
         let gap = Space::Related.px(window, cx);
         let stage = div().flex_1().min_h_0().flex().flex_col().gap(gap).p(gap);
         let stage = match self.layout {
@@ -265,10 +433,9 @@ impl Render for CallWindow {
                 let columns = (1..).find(|c| c * c >= tiles.len()).unwrap_or(1);
                 stage.children(tiles.chunks(columns).enumerate().map(|(row, chunk)| {
                     div().flex_1().min_h_0().flex().gap(gap).children(
-                        chunk
-                            .iter()
-                            .enumerate()
-                            .map(|(at, tile)| self.tile(row * columns + at, tile, window, cx)),
+                        chunk.iter().enumerate().map(|(at, tile)| {
+                            self.tile(row * columns + at, owner, tile, window, cx)
+                        }),
                     )
                 }))
             }
@@ -286,7 +453,7 @@ impl Render for CallWindow {
                             .flex_1()
                             .min_h_0()
                             .flex()
-                            .child(self.tile(main, tile, window, cx))
+                            .child(self.tile(main, owner, tile, window, cx))
                     }))
                     .child(
                         div()
@@ -299,19 +466,21 @@ impl Render for CallWindow {
                                     .iter()
                                     .enumerate()
                                     .filter(|(at, _)| *at != main)
-                                    .map(|(at, tile)| self.tile(at, tile, window, cx)),
+                                    .map(|(at, tile)| self.tile(at, owner, tile, window, cx)),
                             ),
                     )
             }
         };
 
-        let account: AccountId = call.account;
-        let send =
-            move |id: &'static str, label: &'static str, variant: Variant, action: OrgAction| {
-                Button::new(id, label)
-                    .variant(variant)
-                    .on_click(move |_, _, cx| store::send(Action::Org(account, action.clone()), cx))
-            };
+        let account_id: AccountId = call.account;
+        let send = move |id: &'static str,
+                         label: &'static str,
+                         variant: Variant,
+                         action: OrgAction| {
+            Button::new(id, label)
+                .variant(variant)
+                .on_click(move |_, _, cx| store::send(Action::Org(account_id, action.clone()), cx))
+        };
         let row = div()
             .flex()
             .flex_none()
@@ -345,8 +514,31 @@ impl Render for CallWindow {
             Layout::Grid => (Layout::Speaker, "Speaker view"),
             Layout::Speaker => (Layout::Grid, "Grid view"),
         };
-        let this = cx.weak_entity();
-        let controls = if matches!(call.phase, CallPhase::Failed(_)) {
+        let failed = matches!(call.phase, CallPhase::Failed(_));
+        let (this, talk) = (cx.weak_entity(), (call.account, call.conversation));
+        let (devices, chat) = match self.panel {
+            Panel::None => ("Devices", "Chat"),
+            Panel::Devices => ("Hide devices", "Chat"),
+            Panel::Chat { .. } => ("Devices", "Hide chat"),
+        };
+        let panels = [("devices-panel", devices), ("chat-panel", chat)].map(|(id, words)| {
+            Button::new(id, words).variant(Variant::Ghost).on_click({
+                let this = this.clone();
+                move |_, window, cx| {
+                    // The window may be closing.
+                    this.update(cx, |this, cx| match id {
+                        "chat-panel" => this.toggle_chat(talk, window, cx),
+                        _ => this.toggle_devices(talk.0, cx),
+                    })
+                    .ok();
+                }
+            })
+        });
+        let react = REACTIONS.map(|emoji| {
+            let action = OrgAction::ReactInCall(emoji.to_owned());
+            action_button(emoji, emoji, account_id, action).variant(Variant::Ghost)
+        });
+        let controls = if failed {
             row.child(send("close", "Close", Variant::Primary, OrgAction::EndCall))
         } else {
             row.children(switches.map(|(id, on, [stop, start], ask)| {
@@ -369,15 +561,77 @@ impl Render for CallWindow {
                         .ok();
                     }),
             )
+            .children(panels)
             .child(send("leave", "Leave", Variant::Primary, OrgAction::EndCall))
         };
+        let panel = (!failed).then_some(()).and_then(|()| match &self.panel {
+            Panel::None => None,
+            Panel::Devices => Some(self.devices(call, window, cx).into_any_element()),
+            Panel::Chat { pane, .. } => Some(pane.clone().into_any_element()),
+        });
+        let panel = panel.map(|panel| {
+            div()
+                .flex_none()
+                .w(px(PANEL_WIDTH))
+                .h_full()
+                .border_l_1()
+                .border_color(cx.theme().colors.border)
+                .child(panel)
+        });
+        let shown = reactions(call, account.map(|a| &**a));
+        let notice = state
+            .notices
+            .iter()
+            .rfind(|notice| notice.id > self.told_before)
+            .map(|notice| {
+                let id = notice.id;
+                div()
+                    .flex()
+                    .justify_center()
+                    .items_center()
+                    .gap(gap)
+                    .child(note(notice.text.clone()))
+                    .child(
+                        Button::new("dismiss", "Dismiss")
+                            .variant(Variant::Ghost)
+                            .on_click(move |_, _, cx| store::send(Action::DismissNotice(id), cx)),
+                    )
+            });
 
         base.child(
             page_header(title, window, cx)
                 .child(Text::caption(encryption_words(false)))
-                .child(Text::muted(status)),
+                .children(deadline(call).map(note))
+                .child(note(status)),
         )
-        .child(stage)
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .flex()
+                        .flex_col()
+                        .child(stage),
+                )
+                .children(panel),
+        )
+        .children(notice)
+        .children((!shown.is_empty()).then(|| div().flex().justify_center().child(note(shown))))
+        .children((!failed).then(|| {
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_center()
+                .gap(Space::Inline.px(window, cx))
+                .children(react)
+                .child(note(SCREEN_SILENT))
+        }))
         .child(controls)
     }
 }

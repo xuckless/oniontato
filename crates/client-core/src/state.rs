@@ -102,6 +102,7 @@ pub struct Account {
     pub new_invite_link: Option<String>,
     /// Values by `oniontato-policy` key.
     pub policy: Arc<oniontato_policy::Policy>,
+    pub keeps: Keeps,
     pub search: Search,
     /// The list beside the conversation, when one is open.
     pub aside: Option<Aside>,
@@ -137,6 +138,16 @@ pub struct Report {
     /// Empty when the reporter didn't send it.
     pub text: String,
     pub created_at: i64,
+}
+
+/// How long the server keeps what no org setting governs, in hours. Both are 0 until the server has said.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Keeps {
+    /// Backups may still hold deleted data this long; 0 with `unfinished_upload_hours` set means until the server's
+    /// owner removes them.
+    pub backup_hours: u32,
+    /// An upload that was never finished is dropped after this long.
+    pub unfinished_upload_hours: u32,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

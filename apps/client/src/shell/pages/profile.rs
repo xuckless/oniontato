@@ -5,7 +5,7 @@ use oniontato_client_core::{
     action::OrgAction,
     state::{Role, Trust},
 };
-use oniontato_ui_kit::{avatar, empty_state, section_label, text::safety_lines};
+use oniontato_ui_kit::{avatar, choice, empty_state, section_label, text::safety_lines};
 use parallax::{
     prelude::*,
     widgets::{
@@ -180,26 +180,28 @@ impl Render for ProfilePage {
                 if mine >= Role::Admin {
                     let roles = ROLES[..mine as usize].iter().map(|(_, name)| *name);
                     body.push(
-                        Select::new(
-                            SharedString::from(format!("role-{:?}", who.0)),
-                            Some(member.role as usize),
-                            roles,
+                        choice(
+                            Select::new(
+                                SharedString::from(format!("role-{:?}", who.0)),
+                                Some(member.role as usize),
+                                roles,
+                            )
+                            .label("Role")
+                            .on_change(move |chosen, _, cx| {
+                                if let Some((role, _)) = chosen.and_then(|at| ROLES.get(at)) {
+                                    store::send(
+                                        Action::Org(
+                                            id,
+                                            OrgAction::SetRole {
+                                                member: who,
+                                                role: *role,
+                                            },
+                                        ),
+                                        cx,
+                                    );
+                                }
+                            }),
                         )
-                        .label("Role")
-                        .on_change(move |chosen, _, cx| {
-                            if let Some((role, _)) = chosen.and_then(|at| ROLES.get(at)) {
-                                store::send(
-                                    Action::Org(
-                                        id,
-                                        OrgAction::SetRole {
-                                            member: who,
-                                            role: *role,
-                                        },
-                                    ),
-                                    cx,
-                                );
-                            }
-                        })
                         .into_any_element(),
                     );
                 }

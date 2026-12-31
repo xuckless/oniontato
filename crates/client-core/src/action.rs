@@ -150,6 +150,21 @@ pub enum OrgAction {
         message: Id,
         file: Id,
     },
+    /// `Download` that nobody asked for: a failure shows on the file and raises no notice. The core sends it itself.
+    AutoDownload {
+        conversation: Id,
+        message: Id,
+        file: Id,
+    },
+    /// Stops the upload of an unsent message's files; `Retry` takes it up again, `Delete` drops the message.
+    CancelUpload {
+        conversation: Id,
+        message: Id,
+    },
+    /// Saves a copy of what the server holds about one's account.
+    ExportAccount(PathBuf),
+    /// Leaves the org for good: the server erases one's data, this device wipes its own.
+    DeleteAccount,
 
     // Reports
     /// `include_text`: the person agreed to send the message's text along, readable by the server.

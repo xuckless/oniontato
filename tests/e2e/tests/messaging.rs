@@ -15,7 +15,7 @@ use common::{
 use oniontato_client_core::{
     Id,
     action::OrgAction,
-    state::{Account, AsideKind, Body, Connection, Delivery, Membership, OrgPage, Role},
+    state::{Account, AsideKind, Body, Connection, Delivery, Membership, Message, OrgPage, Role},
 };
 use oniontato_policy::{DAY_MS, HOUR_MS, MINUTE_MS, Value, keys};
 use oniontato_protocol::{ErrorCode, Event, event, server_frame};
@@ -57,6 +57,7 @@ async fn session_of(server: &Server, user: Id, role: oniontato_protocol::Role) -
         device,
         role,
         username,
+        token_hash: [0; 32],
     }
 }
 
@@ -1073,6 +1074,7 @@ async fn announcements_mentions_typing_presence_pins_threads_and_forwarding() {
                     )?,
                     role: oniontato_protocol::Role::Member,
                     username: "cat".into(),
+                    token_hash: [0; 32],
                 })
             })
             .await
@@ -2431,5 +2433,197 @@ async fn deleted_text_leaves_the_servers_files() {
             !on_disk(server.dir.path(), needle),
             "{needle} is still there"
         );
+    }
+}
+
+fn files(message: &Message) -> usize {
+    match &message.body {
+        Body::Text { files, .. } => files.len(),
+        _ => 0,
+    }
+}
+
+/// What is attached goes the same way as what is typed: once accepted it outlives the app, goes out when there is a
+/// server again, and waits until somebody else can read it.
+#[tokio::test(flavor = "multi_thread")]
+async fn files_are_kept_and_wait_like_any_message() {
+    let mut server = Server::start().await;
+    let [mut ann, mut ben] = Seat::org(&server, ["ann", "ben"]).await;
+    let group = ann.makes("pair", None, &["ben"]).await;
+    ben.enters(group).await;
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("recipe.txt");
+    std::fs::write(&file, "boil, then mash").unwrap();
+    let send = |conversation, text: &str| OrgAction::Send {
+        conversation,
+        text: text.into(),
+        reply_to: None,
+        files: vec![file.clone()],
+    };
+    let sent = |text: &'static str| {
+        move |m: &Message| said(m) == Some(text) && m.delivery == Delivery::Sent
+    };
+
+    server.crash();
+    ann.act(send(group, "while away"));
+    ann.person.stop();
+    server.restart().await;
+    ann.person.start();
+    ann.enters(group).await;
+    ann.finds(group, "the file to go", sent("while away")).await;
+    assert_eq!(files(&ben.reads(group, "while away").await), 1);
+
+    // Nobody else in it can be added yet.
+    ben.person.stop();
+    let id = ann.id("ben").await.0;
+    let take = move |c: &rusqlite::Connection| {
+        c.execute(
+            "DELETE FROM key_packages WHERE device_id IN (SELECT id FROM devices WHERE user_id = ?1)",
+            [id],
+        )?;
+        Ok(())
+    };
+    server.app.db.write(take).await.unwrap();
+    let lonely = ann.makes("lonely", None, &["ben"]).await;
+    ann.act(send(lonely, "for later"));
+    ann.finds(lonely, "the message", |m| said(m) == Some("for later"))
+        .await;
+    // Said after it, where it can go: the other one has had its turn.
+    ann.says(group, "meanwhile").await;
+    let waiting = ann.finds(lonely, "the message", |m| said(m) == Some("for later"));
+    assert_eq!(waiting.await.delivery, Delivery::Sending);
+    ben.person.start();
+    ann.finds(lonely, "the file to go", sent("for later")).await;
+    ben.enters(lonely).await;
+    assert_eq!(files(&ben.reads(lonely, "for later").await), 1);
+}
+
+/// Who leaves for good takes what they wrote: messages, their thread answers, reactions, pins on them and reports.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_takes_their_things_along() {
+    let server = Server::start().await;
+    let [ann, ben] = Seat::org(&server, ["ann", "ben"]).await;
+    ann.set(&[
+        on(keys::SECURITY_READABLE_CHANNELS),
+        on(keys::MESSAGES_THREADS),
+        on(keys::RETENTION_MEMBER_EXPORT),
+        on(keys::RETENTION_MEMBER_DELETE),
+    ])
+    .await;
+    ben.has(&[
+        on(keys::RETENTION_MEMBER_DELETE),
+        on(keys::MESSAGES_THREADS),
+    ])
+    .await;
+    let open = ann.makes("open", Some(true), &["ben"]).await;
+    ben.enters(open).await;
+    let anns = ann.says(open, "from ann").await;
+    let his = ben.reads(open, "from ann").await;
+    ben.act(OrgAction::React {
+        conversation: open,
+        message: his.key,
+        emoji: "+".into(),
+    });
+    ben.act(OrgAction::SendInThread {
+        conversation: open,
+        thread: anns.seq,
+        text: "in the thread".into(),
+    });
+    ben.act(OrgAction::Report {
+        conversation: open,
+        message: his.key,
+        reason: "ben says".into(),
+        include_text: true,
+    });
+    let bens = ben.says(open, "from ben").await;
+    let seen = ann.reads(open, "from ben").await;
+    ann.act(OrgAction::Pin {
+        conversation: open,
+        message: seen.key,
+        pinned: true,
+    });
+    ann.act(OrgAction::Report {
+        conversation: open,
+        message: seen.key,
+        reason: "ann says".into(),
+        include_text: true,
+    });
+    ann.sees("both reports and the pin", |a| {
+        let pinned = &a.conversations.iter().find(|c| c.id == open)?.pinned;
+        (a.reports.len() == 2 && *pinned == [bens.seq]).then_some(())
+    })
+    .await;
+
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("account");
+    ben.act(OrgAction::ExportAccount(path.clone()));
+    ben.told("was saved").await;
+    use oniontato_protocol::prost::Message as _;
+    let all =
+        oniontato_protocol::AccountData::decode(std::fs::read(path).unwrap().as_slice()).unwrap();
+    assert_eq!(
+        (
+            all.readable_messages.len(),
+            all.reactions.len(),
+            all.reports.len()
+        ),
+        (2, 1, 1)
+    );
+    assert_eq!(all.reports[0].reason, "ben says");
+
+    ben.act(OrgAction::DeleteAccount);
+    ben.person
+        .until("the account is gone", |s| {
+            s.accounts.is_empty().then_some(())
+        })
+        .await;
+    let rows = [
+        ("SELECT count(*) FROM history", 1),
+        ("SELECT count(*) FROM history_reactions", 0),
+        ("SELECT count(*) FROM pins", 0),
+        ("SELECT count(*) FROM reports", 1),
+        ("SELECT count(*) FROM reports WHERE text != ''", 0),
+    ];
+    for (sql, left) in rows {
+        assert_eq!(stored(&server, sql).await, left, "{sql}");
+    }
+}
+
+/// A server restored from a backup jumps its numbers far ahead. Messages keep their order, and who was away catches up.
+#[tokio::test(flavor = "multi_thread")]
+async fn numbers_that_jump_ahead_change_nothing() {
+    let server = Server::start().await;
+    let [ann, mut ben] = Seat::org(&server, ["ann", "ben"]).await;
+    ann.set(&[on(keys::SECURITY_READABLE_CHANNELS)]).await;
+    let open = ann.makes("open", Some(true), &["ben"]).await;
+    let group = ann.makes("group", None, &["ben"]).await;
+    for chat in [open, group] {
+        ben.enters(chat).await;
+        ann.says(chat, "before").await;
+        ben.reads(chat, "before").await;
+    }
+    ben.person.stop();
+    let jump = |c: &rusqlite::Connection| {
+        for numbers in [
+            "UPDATE sqlite_sequence SET seq = seq + (1 << 32) WHERE name = 'mailbox'",
+            "UPDATE conversations SET last_seq = last_seq + (1 << 32)",
+        ] {
+            c.execute(numbers, [])?;
+        }
+        Ok(())
+    };
+    server.app.db.write(jump).await.unwrap();
+    for chat in [open, group] {
+        assert!(ann.says(chat, "after").await.seq > 1 << 32);
+    }
+    ben.person.start();
+    for chat in [open, group] {
+        ben.enters(chat).await;
+        ben.reads(chat, "after").await;
+        let texts = ["before", "after"].map(|t| Some(t.to_owned()));
+        assert_eq!(ben.timeline(chat), texts);
+        assert_eq!(ann.timeline(chat), texts);
+        ben.says(chat, "back").await;
+        ann.reads(chat, "back").await;
     }
 }

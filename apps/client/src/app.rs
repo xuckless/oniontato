@@ -47,6 +47,8 @@ struct Instance(#[allow(dead_code, reason = "dropping it gives up the claim")] S
 impl Global for Instance {}
 
 pub fn launch(cx: &mut App) {
+    // Without an identity the system drops notifications; only `cargo parallax` builds are given one by themselves.
+    cx.set_app_identity(APP_ID, NAME);
     parallax::widgets::init(cx);
     parallax_command_palette::init(cx);
     theme::install(cx);
@@ -171,7 +173,16 @@ fn open_window(failure: Option<SharedString>, cx: &mut App) {
     cx.open_window(options, move |window, cx| {
         let view: AnyView = match failure {
             Some(message) => cx.new(|_| Failed(message)).into(),
-            None => cx.new(|cx| Main::new(window, cx)).into(),
+            None => cx
+                .new(|cx| {
+                    let mut main = Main::new(window, cx);
+                    match remember_window_bounds(APP_ID, "main", window, cx) {
+                        Ok(subscription) => main._subscriptions.push(subscription),
+                        Err(error) => log::warn!("the window's place won't be remembered: {error}"),
+                    }
+                    main
+                })
+                .into(),
         };
         cx.new(|cx| Root::new(view, window, cx))
     })
@@ -187,7 +198,7 @@ impl Render for Failed {
     }
 }
 
-struct Main {
+pub struct Main {
     focus: FocusHandle,
     announcer: Announcer,
     welcome: Entity<Welcome>,
@@ -199,18 +210,18 @@ struct Main {
 }
 
 impl Main {
-    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut subscriptions = vec![store::observe(window, cx, |this: &mut Self, window, cx| {
             this.announcer.on_change(window, cx);
             cx.notify();
         })];
         subscriptions.extend(theme::follow(window, cx));
-        match remember_window_bounds(APP_ID, "main", window, cx) {
-            Ok(subscription) => subscriptions.push(subscription),
-            Err(error) => log::warn!("the window's place won't be remembered: {error}"),
-        }
         let focus = cx.focus_handle();
         focus.focus(window, cx);
+        // What was already there when the window opened is said too, once the window has its `Root` for toasts.
+        cx.defer_in(window, |this, window, cx| {
+            this.announcer.on_change(window, cx)
+        });
         Self {
             focus,
             announcer: Announcer::default(),
@@ -320,8 +331,9 @@ impl Render for Main {
                 (None, Some(div().flex_1().min_w_0().h_full().child(shown)))
             }
         };
-        // In one pane the band goes with the list.
-        let band = (!state.accounts.is_empty() && (!narrow || content.is_none() || org.is_none()))
+        // In one pane the band goes with the list. It is there before any org too: it is the way to the settings
+        // and back.
+        let band = (!narrow || content.is_none() || org.is_none())
             .then(|| shell::band(&state, window, cx));
         div()
             .size_full()

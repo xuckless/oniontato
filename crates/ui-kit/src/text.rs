@@ -1,6 +1,14 @@
 //! Small pieces of wording shared by the screens.
 
-/// "now", "5 m", "3 h", "2 d", else the date (UTC). Both times in milliseconds since 1970.
+use jiff::{Timestamp, tz::TimeZone};
+use oniontato_policy::{Policy, keys};
+
+/// Now, in milliseconds since 1970: what every time in the app is in.
+pub fn now_ms() -> i64 {
+    Timestamp::now().as_millisecond()
+}
+
+/// "now", "5 m", "3 h", "2 d", else the date. Both times in milliseconds since 1970.
 pub fn ago(then_ms: i64, now_ms: i64) -> String {
     let seconds = now_ms.saturating_sub(then_ms).max(0) / 1000;
     match seconds {
@@ -12,30 +20,23 @@ pub fn ago(then_ms: i64, now_ms: i64) -> String {
     }
 }
 
-/// `2026-12-30`, in UTC.
-pub fn date(ms: i64) -> String {
-    // Howard Hinnant's civil-from-days.
-    let days = ms.div_euclid(86_400_000) + 719_468;
-    let era = days.div_euclid(146_097);
-    let day_of_era = days.rem_euclid(146_097);
-    let year_of_era =
-        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let month_index = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * month_index + 2) / 5 + 1;
-    let month = if month_index < 10 {
-        month_index + 3
-    } else {
-        month_index - 9
-    };
-    let year = year_of_era + era * 400 + i64::from(month <= 2);
-    format!("{year:04}-{month:02}-{day:02}")
+/// A moment as `format` writes it on a clock in `zone`. A time out of range reads as 1970.
+fn written(ms: i64, format: &str, zone: TimeZone) -> String {
+    let moment = Timestamp::from_millisecond(ms).unwrap_or_default();
+    moment.to_zoned_datetime(zone).strftime(format).to_string()
 }
 
-/// `HH:MM`, in UTC.
+const DATE: &str = "%Y-%m-%d";
+const CLOCK: &str = "%H:%M";
+
+/// `2026-12-30`, where this computer is.
+pub fn date(ms: i64) -> String {
+    written(ms, DATE, TimeZone::system())
+}
+
+/// `14:05`, where this computer is.
 pub fn clock(ms: i64) -> String {
-    let seconds = ms.div_euclid(1000).rem_euclid(86_400);
-    format!("{:02}:{:02}", seconds / 3600, seconds / 60 % 60)
+    written(ms, CLOCK, TimeZone::system())
 }
 
 /// "512 B", "1.5 KB", "20 MB".
@@ -64,13 +65,138 @@ pub fn safety_lines(number: &str) -> Vec<String> {
     groups.chunks(4).map(|line| line.join(" ")).collect()
 }
 
+// What Oniontato answers for and what it doesn't. Every screen takes these words from here; the line they must not
+// cross is the first table of "What Oniontato answers for" in docs/architecture-v2.md.
+
 /// What the header says about who can read a conversation.
 pub fn encryption_words(server_readable: bool) -> &'static str {
     if server_readable {
         "Server-readable"
     } else {
-        "Encrypted"
+        "End-to-end encrypted"
     }
+}
+
+const SEALED: &str =
+    "The server, the relay and the network can't read messages, files, reactions or calls here.";
+
+/// Said where a screen can be shared.
+pub const SCREEN_SILENT: &str = "A shared screen has no sound.";
+
+/// Said before the first message of a server-readable channel, and when one is made.
+pub const READABLE_WARNING: &str = "The org that runs this server can read everything in a server-readable channel, files included.";
+
+/// What a conversation's mode means.
+pub fn meaning(server_readable: bool) -> &'static str {
+    if server_readable {
+        READABLE_WARNING
+    } else {
+        SEALED
+    }
+}
+
+/// Said beside a downloaded file.
+pub const SAVED_FILE: &str = "Saved on this device as an ordinary file that other apps can open.";
+
+/// A retention setting in days; `kept` says whether the server records it at all.
+struct Retention {
+    what: &'static str,
+    days: &'static str,
+    kept: Option<&'static str>,
+}
+
+const RETENTION: [Retention; 5] = [
+    Retention {
+        what: "Messages waiting for an offline device",
+        days: keys::RETENTION_UNDELIVERED_DAYS,
+        kept: None,
+    },
+    Retention {
+        what: "Server-readable channel history",
+        days: keys::RETENTION_READABLE_HISTORY_DAYS,
+        kept: None,
+    },
+    Retention {
+        what: "Files on the server",
+        days: keys::FILES_EXPIRE_DAYS,
+        kept: None,
+    },
+    Retention {
+        what: "Log of admin changes",
+        days: keys::RETENTION_AUDIT_LOG_DAYS,
+        kept: Some(keys::RETENTION_AUDIT_LOG),
+    },
+    Retention {
+        what: "Access log with IP addresses",
+        days: keys::RETENTION_ACCESS_LOG_DAYS,
+        kept: Some(keys::RETENTION_ACCESS_LOG),
+    },
+];
+
+/// How long this org keeps each thing, from its settings.
+fn retention(policy: &Policy) -> Vec<String> {
+    RETENTION
+        .iter()
+        .map(|row| {
+            let how_long = match policy.number(row.days) {
+                _ if row.kept.is_some_and(|key| !policy.flag(key)) => "not recorded".to_owned(),
+                0 => "kept until deleted".to_owned(),
+                1 => "1 day".to_owned(),
+                days => format!("{days} days"),
+            };
+            format!("{}: {how_long}", row.what)
+        })
+        .collect()
+}
+
+/// The panel about one org: each part's heading and lines. `relayed`: this device's calls always go through the server.
+pub fn privacy_panel(
+    address: &str,
+    relayed: bool,
+    policy: &Policy,
+) -> [(&'static str, Vec<String>); 6] {
+    let calls = if relayed {
+        "Calls go through the server, so other members don't see your IP address."
+    } else {
+        "Calls may connect you directly to other members, who then see your IP address."
+    };
+    let lines = |lines: &[&str]| lines.iter().map(|line| (*line).to_owned()).collect();
+    [
+        (
+            "How you're connected",
+            lines(&[
+                &format!("To this org's server at {address}, which sees your IP address."),
+                calls,
+            ]),
+        ),
+        (
+            "End-to-end encrypted conversations",
+            lines(&[
+                "The server, the relay and the network can't read messages, files, reactions or calls.",
+                "A message's author is the device that signed it.",
+            ]),
+        ),
+        (
+            "Server-readable channels",
+            lines(&[READABLE_WARNING, "Each one says so in its header."]),
+        ),
+        (
+            "What the org's server knows",
+            lines(&[
+                "Who is in the org and in which conversation, names, topics and profiles, who writes when, sizes, call times and IP addresses.",
+            ]),
+        ),
+        (
+            "Not covered",
+            lines(&[
+                "The server's disk, copies of its backups, and who can use that computer: that is the org's to look after.",
+                "A downloaded file is an ordinary file that other apps can open.",
+                "An unlocked, stolen or infected device, screenshots, what members copy or pass on, and modified apps.",
+                "A contact whose safety number you never compared.",
+            ]),
+        ),
+        ("How long this org keeps things", retention(policy)),
+    ]
 }
 
 #[cfg(test)]
@@ -78,19 +204,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dates_and_clocks() {
-        assert_eq!(date(0), "1970-01-01");
-        assert_eq!(date(1_798_588_800_000), "2026-12-30");
-        assert_eq!(clock(3_660_000), "01:01");
+    fn dates_and_clocks_follow_the_zone() {
+        const DAY_END: i64 = 1_798_675_199_000; // 2026-12-30 23:59:59 UTC
+        for (name, ms, hours, date, clock) in [
+            ("utc", 0, 0, "1970-01-01", "00:00"),
+            ("late in the day", DAY_END, 0, "2026-12-30", "23:59"),
+            (
+                "east of Greenwich is tomorrow",
+                DAY_END,
+                2,
+                "2026-12-31",
+                "01:59",
+            ),
+            ("west of Greenwich", 0, -5, "1969-12-31", "19:00"),
+            ("out of range", i64::MAX, 0, "1970-01-01", "00:00"),
+        ] {
+            let zone = || TimeZone::fixed(jiff::tz::offset(hours));
+            assert_eq!(written(ms, DATE, zone()), date, "{name}");
+            assert_eq!(written(ms, CLOCK, zone()), clock, "{name}");
+        }
     }
 
     #[test]
     fn ages() {
         let now = 1_798_588_800_000;
-        assert_eq!(ago(now - 5_000, now), "now");
-        assert_eq!(ago(now - 120_000, now), "2 m");
-        assert_eq!(ago(now - 7_200_000, now), "2 h");
-        assert_eq!(ago(now + 5_000, now), "now");
+        for (before, words) in [
+            (5_000, "now"),
+            (120_000, "2 m"),
+            (7_200_000, "2 h"),
+            (-5_000, "now"),
+            (3 * 86_400_000, "3 d"),
+        ] {
+            assert_eq!(ago(now - before, now), words, "{before}");
+        }
     }
 
     #[test]
@@ -105,5 +251,43 @@ mod tests {
         let lines = safety_lines("123456789012345678901234567890123456789012345678901234567890");
         assert_eq!(lines.len(), 3);
         assert_eq!(lines[0], "12345 67890 12345 67890");
+    }
+
+    #[test]
+    fn retention_is_the_org_s() {
+        use oniontato_policy::Value::{Flag, Number};
+        for (name, changes, line) in [
+            ("the default", vec![], "Files on the server: 30 days"),
+            (
+                "files never expire",
+                vec![(keys::FILES_EXPIRE_DAYS, Number(0))],
+                "Files on the server: kept until deleted",
+            ),
+            (
+                "one day",
+                vec![(keys::RETENTION_UNDELIVERED_DAYS, Number(1))],
+                "Messages waiting for an offline device: 1 day",
+            ),
+            (
+                "no access log by default",
+                vec![],
+                "Access log with IP addresses: not recorded",
+            ),
+            (
+                "an access log",
+                vec![(keys::RETENTION_ACCESS_LOG, Flag(true))],
+                "Access log with IP addresses: 7 days",
+            ),
+        ] {
+            let mut policy = Policy::default();
+            for (key, value) in changes {
+                assert!(policy.set(key, value).is_ok(), "{name}");
+            }
+            assert!(
+                retention(&policy).iter().any(|l| l == line),
+                "{name}: {:?}",
+                retention(&policy)
+            );
+        }
     }
 }

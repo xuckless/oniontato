@@ -14,7 +14,7 @@ use crate::{
     ctx::{Ctx, Due, Error, now, random, reply},
     db::{Row, Table},
     event::Change,
-    features,
+    features::files,
     state::{Aside, AsideKind, Body, CallOutcome, Delivery, File, Message, Older, Transfer},
 };
 
@@ -192,7 +192,10 @@ fn file(ctx: &Ctx, attachment: &protocol::Attachment) -> Option<File> {
         size: attachment.size,
         width: attachment.width,
         height: attachment.height,
-        thumbnail: (!attachment.thumbnail.is_empty()).then(|| attachment.thumbnail.to_vec().into()),
+        // The sender chose it: one past the protocol's limit is not shown.
+        thumbnail: (1..=files::picture::THUMBNAIL_MAX)
+            .contains(&attachment.thumbnail.len())
+            .then(|| attachment.thumbnail.to_vec().into()),
         transfer: local.map_or(Transfer::Remote, |path| {
             Transfer::Local(PathBuf::from(path))
         }),
@@ -343,12 +346,16 @@ pub(crate) fn forget_files(ctx: &Ctx, conversation: Id) -> Result<(), Error> {
     let (rows, _) = ctx
         .db
         .page(Table::Messages, &conversation.0, i64::MAX, ALL)?;
-    decoded(rows).try_for_each(|(_, message)| drop_files(ctx, &message))
+    decoded(rows).try_for_each(|(key, message)| {
+        files::forget(ctx, key)?;
+        drop_files(ctx, &message)
+    })
 }
 
 fn erase(ctx: &Ctx, conversation: Id, key: Id) -> Result<(), Error> {
     let row = place(conversation, key);
     if ctx.db.read(Table::Messages, &row)?.is_some() {
+        files::forget(ctx, key)?;
         drop_files(ctx, &read(ctx, conversation, key)?)?;
     }
     ctx.db.remove(Table::Messages, &row)?;
@@ -528,6 +535,9 @@ fn absorb(
         chat.last = Some((sender.0, shown, message.sent_at));
     }
     if source == Source::Live && sender != me {
+        if let Some(content::Body::Text(text)) = &content.body {
+            files::auto_download(ctx, conversation, key, &text.attachments);
+        }
         chat.unread += 1;
         chat.mentions += u32::from(mentioned);
     }
@@ -587,40 +597,99 @@ pub(crate) async fn send_content(
     flush(ctx).await
 }
 
-/// Shows what is said and puts it in the outbox. Doing this again for the same `key` changes nothing.
-fn write_down(
+/// Sends a composed message with what it says now, unless it was deleted meanwhile.
+pub(crate) async fn post(
     ctx: &Ctx,
     conversation: Id,
     key: Id,
     mut content: protocol::Content,
 ) -> Result<(), Error> {
-    let chat = Chat::load(&ctx.db, conversation)?;
+    let Ok(mut message) = read(ctx, conversation, key) else {
+        return Ok(());
+    };
+    // The files it was shown with until now.
+    drop_files(ctx, &message)?;
+    time(ctx, &Chat::load(&ctx.db, conversation)?, &mut content);
+    message.content = content.encode_to_vec();
+    message.status = Status::Sending;
+    message.put(ctx, conversation, key)?;
+    let outgoing = Outgoing {
+        conversation: conversation.0,
+        content: message.content,
+        before: None,
+    };
+    queue(ctx, key, &outgoing)?;
+    flush(ctx).await
+}
+
+pub(crate) fn sending(ctx: &Ctx, conversation: Id, key: Id) -> bool {
+    matches!(read(ctx, conversation, key), Ok(m) if matches!(m.status, Status::Sending))
+}
+
+/// Shows an unsent message as being sent, or as failed for the reason given.
+pub(crate) fn mark(
+    ctx: &Ctx,
+    conversation: Id,
+    key: Id,
+    failed: Option<String>,
+) -> Result<(), Error> {
+    let Ok(mut message) = read(ctx, conversation, key) else {
+        return Ok(());
+    };
+    message.status = failed.map_or(Status::Sending, Status::Failed);
+    message.put(ctx, conversation, key)
+}
+
+/// Shows what is said and puts it in the outbox. Doing this again for the same `key` changes nothing.
+fn write_down(
+    ctx: &Ctx,
+    conversation: Id,
+    key: Id,
+    content: protocol::Content,
+) -> Result<(), Error> {
+    let before = match target(&content) {
+        Some(seq) => by_seq(ctx, conversation, seq)?.map(|(key, message)| (key.0, message)),
+        None => None,
+    };
+    let content = compose(ctx, conversation, key, content)?;
+    queue(
+        ctx,
+        key,
+        &Outgoing {
+            conversation: conversation.0,
+            content,
+            before,
+        },
+    )
+}
+
+/// How long it stays, as the conversation and the org have it now.
+fn time(ctx: &Ctx, chat: &Chat, content: &mut protocol::Content) {
     if matches!(
         content.body,
         Some(content::Body::Text(_) | content::Body::Call(_))
     ) {
         content.disappear_after_ms = policy(ctx).timer(chat.wire().disappear_after_ms);
     }
+}
+
+/// Shows what is said as being sent, if the org allows it, and returns its bytes.
+pub(crate) fn compose(
+    ctx: &Ctx,
+    conversation: Id,
+    key: Id,
+    mut content: protocol::Content,
+) -> Result<Vec<u8>, Error> {
+    let chat = Chat::load(&ctx.db, conversation)?;
+    time(ctx, &chat, &mut content);
     if !matches!(content.body, Some(content::Body::Receipt(_))) {
         check(ctx, &chat, conversation, &content)?;
     }
-    let before = match target(&content) {
-        Some(seq) => by_seq(ctx, conversation, seq)?.map(|(key, message)| (key.0, message)),
-        None => None,
-    };
     let bytes = content.encode_to_vec();
     let mut message = Stored::new(me(ctx), 0, ctx.server_now(), bytes.clone());
     message.status = Status::Sending;
     absorb(ctx, conversation, key, message, Source::Live)?;
-    queue(
-        ctx,
-        key,
-        &Outgoing {
-            conversation: conversation.0,
-            content: bytes,
-            before,
-        },
-    )
+    Ok(bytes)
 }
 
 fn queue(ctx: &Ctx, key: Id, outgoing: &Outgoing) -> Result<(), Error> {
@@ -1259,6 +1328,15 @@ fn keep(ctx: &Ctx, key: Id, action: OrgAction) -> Result<bool, Error> {
     match action {
         OrgAction::Send {
             conversation,
+            text,
+            reply_to,
+            files: paths,
+        } if !paths.is_empty() => {
+            files::keep(ctx, key, conversation, text, reply_to, false, paths)?;
+            return Ok(false);
+        }
+        OrgAction::Send {
+            conversation,
             text: written,
             reply_to,
             ..
@@ -1332,73 +1410,29 @@ fn settle_action(ctx: &Ctx, key: Id, action: OrgAction) -> Result<bool, Error> {
     kept
 }
 
-/// Uploads the files of a message, then sends it. Without a server, the action waits for the next start.
-fn upload_and_send(ctx: &Arc<Ctx>, key: Id, action: OrgAction) {
-    let OrgAction::Send {
-        conversation,
-        text: written,
-        reply_to,
-        files,
-    } = action
-    else {
-        return;
-    };
-    let ctx = ctx.clone();
-    tokio::spawn(async move {
-        let sent = async {
-            let mut attachments = Vec::with_capacity(files.len());
-            for path in files {
-                attachments.push(features::files::upload(&ctx, conversation, &path).await?);
-            }
-            let content = text(&ctx, conversation, written, reply_to, attachments)?;
-            write_down(&ctx, conversation, key, content)?;
-            done(&ctx, key)?;
-            flush(&ctx).await
-        };
-        if let Err(error) = sent.await {
-            if !matches!(error, Error::Offline | Error::Http(_) | Error::Storage(_))
-                && let Err(error) = done(&ctx, key)
-            {
-                ctx.emit.problem(error);
-            }
-            ctx.emit.problem(error);
-        }
-    });
-}
-
-fn has_files(action: &OrgAction) -> bool {
-    matches!(action, OrgAction::Send { files, .. } if !files.is_empty())
-}
-
 /// Carries out an action that [`accept`] wrote down.
 pub(crate) async fn carry_out(ctx: &Arc<Ctx>, key: Id, action: OrgAction) -> Result<(), Error> {
-    if has_files(&action) {
-        upload_and_send(ctx, key, action);
-    } else if settle_action(ctx, key, action)? {
+    if settle_action(ctx, key, action)? {
         flush(ctx).await?;
+    } else if files::pending(ctx, key) {
+        files::start(ctx, key);
     }
     Ok(())
 }
 
 /// Carries out what was accepted and not done when the app last ended, telling `taken` about each action in order.
-/// Uploads are returned, to be carried out once there is a connection.
-pub(crate) fn resume(
-    ctx: &Ctx,
-    mut taken: impl FnMut(&OrgAction),
-) -> Result<Vec<(Id, OrgAction)>, Error> {
-    let mut uploads = Vec::new();
+/// What has files to upload starts once there is a connection.
+pub(crate) fn resume(ctx: &Ctx, mut taken: impl FnMut(&OrgAction)) -> Result<(), Error> {
     for row in ctx.db.scan(Table::Accepted)? {
         let key = Id::from_slice(&row.key).ok_or(Error::Protocol)?;
         let action: OrgAction =
             serde_json::from_slice(&row.value).map_err(|e| Error::Storage(e.to_string()))?;
         taken(&action);
-        if has_files(&action) {
-            uploads.push((key, action));
-        } else if let Err(error) = settle_action(ctx, key, action) {
+        if let Err(error) = settle_action(ctx, key, action) {
             ctx.emit.problem(error);
         }
     }
-    Ok(uploads)
+    Ok(())
 }
 
 pub(crate) async fn handle(ctx: &Ctx, action: OrgAction) -> Result<(), Error> {
@@ -1473,36 +1507,38 @@ pub(crate) async fn handle(ctx: &Ctx, action: OrgAction) -> Result<(), Error> {
 
 /// Sends a copy of a message to another conversation. Its files are uploaded again, since they belong to the
 /// conversation they were sent in.
-pub(crate) async fn forward(ctx: &Ctx, from: Id, message: Id, to: Id) -> Result<(), Error> {
+pub(crate) async fn forward(ctx: &Arc<Ctx>, from: Id, message: Id, to: Id) -> Result<(), Error> {
     let Some(content::Body::Text(original)) = read(ctx, from, message)?.content().body else {
         return Err(Error::Invalid("This message can't be forwarded."));
     };
-    let chat = Chat::load(&ctx.db, to)?;
-    let mut copy = protocol::Content {
+    let downloaded = |attachment: &protocol::Attachment| {
+        ctx.db
+            .read(Table::LocalFiles, &attachment.file_id)?
+            .and_then(|path| String::from_utf8(path).ok())
+            .map(PathBuf::from)
+            .ok_or(Error::Invalid(
+                "Download the message's files before you forward it.",
+            ))
+    };
+    let paths = original
+        .attachments
+        .iter()
+        .map(downloaded)
+        .collect::<Result<Vec<_>, _>>()?;
+    if !paths.is_empty() {
+        let key = Id(random()?);
+        files::keep(ctx, key, to, original.text, None, true, paths)?;
+        files::start(ctx, key);
+        return Ok(());
+    }
+    let copy = protocol::Content {
         body: Some(content::Body::Text(protocol::Text {
-            text: original.text.clone(),
+            text: original.text,
             forwarded: true,
             ..Default::default()
         })),
-        disappear_after_ms: policy(ctx).timer(chat.wire().disappear_after_ms),
         ..Default::default()
     };
-    // Before anything is uploaded.
-    check(ctx, &chat, to, &copy)?;
-    let mut attachments = Vec::with_capacity(original.attachments.len());
-    for attachment in &original.attachments {
-        let path = ctx
-            .db
-            .read(Table::LocalFiles, &attachment.file_id)?
-            .and_then(|path| String::from_utf8(path).ok())
-            .ok_or(Error::Invalid(
-                "Download the message's files before you forward it.",
-            ))?;
-        attachments.push(features::files::upload(ctx, to, path.as_ref()).await?);
-    }
-    if let Some(content::Body::Text(text)) = &mut copy.body {
-        text.attachments = attachments;
-    }
     send_content(ctx, to, copy).await
 }
 
@@ -1559,6 +1595,7 @@ mod tests {
             call_keys: Default::default(),
             call_numbers: Default::default(),
             new_call_key: Default::default(),
+            transfers: Default::default(),
         };
         let [ann, cat, conversation] = [Id([1; 16]), Id([2; 16]), Id([3; 16])];
         let content = |body| protocol::Content {

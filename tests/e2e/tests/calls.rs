@@ -78,7 +78,7 @@ impl Host {
         let free = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let call_port = free.local_addr().unwrap().port();
         drop(free);
-        Self::boot(move |config, _| config.0.call_port = call_port).await
+        Self::boot(move |config, _| config.0.call_port = call_port.into()).await
     }
 
     async fn boot(

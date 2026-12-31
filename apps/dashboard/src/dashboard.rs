@@ -1,11 +1,12 @@
 //! The dashboard's state: the link to the server, the page shown, what was loaded for it and what is typed.
 
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use oniontato_admin_api::{
-    AuditRow, BackupRow, ChannelRow, InviteRow, MemberRow, OrgSummary, PolicyValues, ServerConfig,
+    AuditLog, AuditRow, BackupRow, Backups, ChannelRow, Channels, InviteRow, Invites, MemberRow,
+    Members, OrgSummary, Orgs, PolicyValues, ServerConfig,
 };
-use oniontato_policy::{Policy, Value};
+use oniontato_policy::Policy;
 use oniontato_ui_kit::policy_form::PolicyForm;
 use parallax::{gpui::Task, prelude::*};
 use parallax_app_storage::app_folders;
@@ -14,7 +15,7 @@ use parallax_desktop_app_lifecycle::set_start_at_login;
 use crate::{
     APP_ID, NAME,
     api::{Answer, Api},
-    server::{self, Host, Link, LinkEvent},
+    server::{self, Here, Host, Link, LinkEvent},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -31,6 +32,8 @@ pub enum Page {
 }
 
 /// What a page was loaded with.
+// One value for the whole window: its size doesn't matter.
+#[allow(clippy::large_enum_variant)]
 pub enum Data {
     /// The page draws from the link alone.
     Live,
@@ -44,6 +47,8 @@ pub enum Data {
     Config(ServerConfig),
 }
 
+// One value for the whole window: its size doesn't matter.
+#[allow(clippy::large_enum_variant)]
 pub enum Load {
     Loading,
     Failed(String),
@@ -77,19 +82,28 @@ pub static PAGES: [PageRow; 9] = [
         page: Page::Members,
         title: "Members",
         of_org: true,
-        load: |api, org, _| api.get(&format!("orgs/{org}/members")).map(Data::Members),
+        load: |api, org, _| {
+            api.get(&format!("orgs/{org}/members"))
+                .map(|list: Members| Data::Members(list.members))
+        },
     },
     PageRow {
         page: Page::Invites,
         title: "Invites",
         of_org: true,
-        load: |api, org, _| api.get(&format!("orgs/{org}/invites")).map(Data::Invites),
+        load: |api, org, _| {
+            api.get(&format!("orgs/{org}/invites"))
+                .map(|list: Invites| Data::Invites(list.invites))
+        },
     },
     PageRow {
         page: Page::Channels,
         title: "Channels",
         of_org: true,
-        load: |api, org, _| api.get(&format!("orgs/{org}/channels")).map(Data::Channels),
+        load: |api, org, _| {
+            api.get(&format!("orgs/{org}/channels"))
+                .map(|list: Channels| Data::Channels(list.channels))
+        },
     },
     PageRow {
         page: Page::Settings,
@@ -104,14 +118,17 @@ pub static PAGES: [PageRow; 9] = [
         load: |api, org, before| {
             let query = before.map_or(String::new(), |id| format!("?before={id}"));
             api.get(&format!("orgs/{org}/audit{query}"))
-                .map(Data::Audit)
+                .map(|log: AuditLog| Data::Audit(log.entries))
         },
     },
     PageRow {
         page: Page::Backups,
         title: "Backups",
         of_org: false,
-        load: |api, _, _| api.get("backups").map(Data::Backups),
+        load: |api, _, _| {
+            api.get("backups")
+                .map(|list: Backups| Data::Backups(list.backups))
+        },
     },
     PageRow {
         page: Page::Server,
@@ -125,6 +142,8 @@ pub static PAGES: [PageRow; 9] = [
 pub type Job = Arc<dyn Fn(&Api) -> Answer<Option<String>> + Send + Sync>;
 
 pub struct Dashboard {
+    /// Where a server of this computer's own lives, or why there is nowhere.
+    here: Answer<Here>,
     pub link: Link,
     pub page: Page,
     slug: Option<String>,
@@ -137,25 +156,33 @@ pub struct Dashboard {
     pub notice: Option<String>,
     pub form: Option<Entity<PolicyForm>>,
     /// Org settings changed and not yet saved.
-    pub changes: PolicyValues,
+    pub changes: Policy,
     heartbeat: Task<()>,
     loader: Task<()>,
 }
 
-fn data_dir() -> Answer<PathBuf> {
-    app_folders(APP_ID)
+/// The server this computer would run: the program found beside this one, its data in the app's folder.
+pub fn installed() -> Answer<Here> {
+    let data = app_folders(APP_ID)
         .map(|folders| folders.data.join("server"))
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+    let program = server::program(std::env::current_exe().ok().as_deref());
+    Ok(Here { program, data })
 }
 
 impl Dashboard {
-    pub fn new(cx: &mut Context<Self>) -> Self {
+    pub fn new(here: Answer<Here>, cx: &mut Context<Self>) -> Self {
         cx.on_app_quit(|this: &mut Self, cx| {
             this.send(LinkEvent::Stop, cx);
             async {}
         })
         .detach();
+        // A server that was set up here before starts with the dashboard.
+        let set_up = here
+            .as_ref()
+            .is_ok_and(|here| here.data.join("oniontato.db").exists());
         let mut this = Self {
+            here,
             link: Link::default(),
             page: Page::Overview,
             slug: None,
@@ -166,19 +193,18 @@ impl Dashboard {
             invite_link: None,
             notice: None,
             form: None,
-            changes: PolicyValues::new(),
+            changes: Policy::default(),
             heartbeat: Task::ready(()),
             loader: Task::ready(()),
         };
-        // A server that was set up here before starts with the dashboard.
-        if data_dir().is_ok_and(|dir| dir.join("oniontato.db").exists()) {
+        if set_up {
             this.run_here(cx);
         }
         this
     }
 
     pub fn run_here(&mut self, cx: &mut Context<Self>) {
-        match data_dir().and_then(server::start) {
+        match self.here.clone().and_then(server::start) {
             Ok(host) => self.connect(host, cx),
             Err(problem) => {
                 self.link = Link::Off {
@@ -261,7 +287,7 @@ impl Dashboard {
     pub fn reset(&mut self, cx: &mut Context<Self>) {
         self.drafts.clear();
         self.picks.clear();
-        self.changes.clear();
+        self.changes.values.clear();
         self.reload(cx);
     }
 
@@ -287,18 +313,14 @@ impl Dashboard {
             // Fails only when the dashboard is gone.
             let _ = this.update(cx, |this, cx| {
                 if let Ok(Data::Policy(values)) = &data {
-                    let values = values
-                        .iter()
-                        .filter_map(|(key, value)| {
-                            Some((key.clone(), Value::try_from(value).ok()?))
-                        })
-                        .collect();
+                    let values: &PolicyValues = values;
+                    let shown = Policy::from_wire(&values.settings);
                     let dashboard = cx.weak_entity();
                     this.form = Some(cx.new(|_| {
-                        PolicyForm::new(Policy { values }, move |key, value, _, cx| {
+                        PolicyForm::new(shown, move |key, value, _, cx| {
                             // Fails only when the dashboard is gone.
                             let _ = dashboard.update(cx, |this, cx| {
-                                this.changes.insert(key.to_owned(), value.into());
+                                this.changes.values.insert(key.to_owned(), value);
                                 cx.notify();
                             });
                         })
@@ -319,7 +341,7 @@ impl Dashboard {
         let work = cx.background_executor().spawn(async move {
             let done = job(&api)?;
             // So the org list is right at once, not at the next heartbeat.
-            Ok::<_, String>((done, api.get::<Vec<OrgSummary>>("orgs")?))
+            Ok::<_, String>((done, api.get::<Orgs>("orgs")?.orgs))
         });
         cx.spawn(async move |this, cx| {
             let done = work.await;

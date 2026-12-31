@@ -11,7 +11,7 @@ use std::{
 
 use futures::{Stream, StreamExt};
 use oniontato_media::{CallMedia, MediaConfig, MediaEvent};
-use oniontato_protocol::{self as protocol, server_frame};
+use oniontato_protocol::{self as protocol, client_frame, server_frame};
 use tokio::{
     sync::{mpsc, watch},
     task::AbortHandle,
@@ -299,14 +299,16 @@ impl Engine {
             sending: tokio::sync::Mutex::default(),
             due: watch::Sender::default(),
             call: tokio::sync::Mutex::default(),
+            transfers: features::files::Transfers::default(),
             call_keys: Mutex::default(),
             call_numbers: Mutex::default(),
             new_call_key: Arc::default(),
         });
         let loaded = join::load(&ctx, &facts)?;
         self.apply(Event::Account(Box::new(loaded)));
+        features::files::interrupted(&ctx)?;
         // What was accepted last time, before anything new is.
-        let uploads = messages::resume(&ctx, |action| {
+        messages::resume(&ctx, |action| {
             let action = Action::Org(account, action.clone());
             self.publish
                 .send_modify(|s| reducer::act(Arc::make_mut(s), &action));
@@ -321,7 +323,7 @@ impl Engine {
         };
         let tasks = [
             tokio::spawn(link.run(wire)).abort_handle(),
-            tokio::spawn(work(ctx.clone(), queue, uploads)).abort_handle(),
+            tokio::spawn(work(ctx.clone(), queue)).abort_handle(),
         ];
         self.accounts.insert(account, Running { ctx, jobs, tasks });
         Ok(())
@@ -424,7 +426,8 @@ impl Engine {
             }
             Action::Go(Route::Org { account, page }) => self.job(account, OrgAction::Open(page)),
             Action::Go(_) | Action::DismissNotice(_) => {}
-            Action::Org(account, OrgAction::SignOut) => self.sign_out(account)?,
+            Action::Org(account, OrgAction::SignOut) => self.sign_out(account).await?,
+            Action::Org(account, OrgAction::DeleteAccount) => self.delete_account(account),
             Action::Org(account, OrgAction::Reconnect) => {
                 if let Some(running) = self.accounts.get(&account) {
                     running.ctx.conn.reconnect();
@@ -451,8 +454,28 @@ impl Engine {
         }
     }
 
+    /// Has the server erase the account, then wipes this device's copy. A refusal changes nothing. The engine does
+    /// not wait for the server: offline, the answer is long in coming.
+    fn delete_account(&self, account: AccountId) {
+        let Some(running) = self.accounts.get(&account) else {
+            return;
+        };
+        let ctx = running.ctx.clone();
+        tokio::spawn(async move {
+            let body = client_frame::Body::DeleteAccount(protocol::DeleteAccount {});
+            match ctx.conn.request(body).await {
+                Ok(_) => {
+                    let wipe = Action::Org(account, OrgAction::SignOut);
+                    // Fails only when the client is shutting down.
+                    let _ = ctx.emit.0.send(Input::Action(wipe));
+                }
+                Err(error) => ctx.emit.problem(error),
+            }
+        });
+    }
+
     /// Wipes this device's copy, and tells the server now or once it can be reached.
-    fn sign_out(&mut self, account: AccountId) -> Result<(), Error> {
+    async fn sign_out(&mut self, account: AccountId) -> Result<(), Error> {
         let Some(running) = self.accounts.remove(&account) else {
             return Ok(());
         };
@@ -466,6 +489,8 @@ impl Engine {
             // The wipe goes on.
             Err(error) => self.emit.problem(error),
         }
+        // Nothing may write a download again once its folder is gone.
+        running.ctx.transfers.stop_all().await;
         drop(running);
         join::remove(&self.config.data_dir, account);
         self.order.retain(|a| *a != account);
@@ -483,11 +508,7 @@ enum Intake {
 }
 
 /// Takes one account's jobs in order, does what is due, and removes messages whose time is up.
-async fn work(
-    ctx: Arc<Ctx>,
-    mut jobs: mpsc::UnboundedReceiver<Job>,
-    mut uploads: Vec<(Id, OrgAction)>,
-) {
+async fn work(ctx: Arc<Ctx>, mut jobs: mpsc::UnboundedReceiver<Job>) {
     let mut intake = Intake::Open;
     loop {
         // `asked`: the person did this, so they hear how it failed.
@@ -505,9 +526,7 @@ async fn work(
                 let catches_up = events || connects;
                 let mut result = do_job(&ctx, job).await;
                 if connects && result.is_ok() {
-                    for (key, action) in uploads.drain(..) {
-                        result = messages::carry_out(&ctx, key, action).await;
-                    }
+                    result = features::files::resume(&ctx);
                 }
                 if catches_up && matches!(result, Err(Error::Offline | Error::Storage(_))) {
                     intake = Intake::Held;
@@ -561,6 +580,12 @@ async fn do_job(ctx: &Arc<Ctx>, job: Job) -> Result<(), Error> {
             | A::DeleteConversation(_)
             | A::Pin { .. }
             | A::Mute { .. } => conversations::handle(ctx, action).await,
+            A::Retry {
+                conversation,
+                message,
+            } if features::files::pending(ctx, message) => {
+                features::files::retry(ctx, conversation, message)
+            }
             A::Retry { .. }
             | A::Remove { .. }
             | A::React { .. }

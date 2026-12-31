@@ -18,6 +18,7 @@ use webrtc_util::{Conn, Result};
 
 use crate::Error;
 use crate::app::{App, hex, random};
+use crate::bandwidth::Pace;
 use crate::limits::per_minute;
 
 const REALM: &str = "oniontato";
@@ -112,8 +113,16 @@ struct Open {
     asking: Option<Asking>,
 }
 
+/// The server's total bandwidth cap as the calls see it. What they hand over is booked on the clock the connections
+/// wait by, so that those make way; a call never waits, and what is over the cap is dropped.
+struct Total {
+    bucket: Arc<Mutex<Bucket>>,
+    pace: Arc<Pace>,
+    bps: u64,
+}
+
 #[derive(Clone, Default)]
-struct Hub(Arc<Mutex<Open>>);
+struct Hub(Arc<Mutex<Open>>, Option<Arc<Total>>);
 
 impl Hub {
     fn open(&self) -> MutexGuard<'_, Open> {
@@ -244,18 +253,27 @@ impl Conn for Relayed {
                     .map(|way| way.to.clone())
             })
             .flatten();
-        if let Some(to) = to
-            && self
-                .bucket
+        let fits = |bucket: &Mutex<Bucket>, bytes| {
+            bucket
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .take(buf.len())
+                .take(bytes)
+        };
+        // The server received it and now sends it: both count against its total.
+        let moved = 2 * buf.len();
+        let total = self.hub.1.as_deref();
+        if let Some(to) = to
+            && fits(&self.bucket, buf.len())
+            && total.is_none_or(|total| fits(&total.bucket, moved))
         {
-            // A full queue drops it.
-            let _ = to.try_send(Datagram {
+            // A full queue drops it, and then nothing was handed over.
+            let sent = to.try_send(Datagram {
                 from: self.address,
                 bytes: buf.to_vec(),
             });
+            if let (Ok(()), Some(total)) = (sent, total) {
+                total.pace.book(moved, total.bps);
+            }
         }
         Ok(buf.len())
     }
@@ -373,9 +391,17 @@ impl AuthHandler for Auth {
 
 /// Runs until the returned server is dropped.
 pub async fn start(app: &Arc<App>) -> std::result::Result<Server, Error> {
-    let port = app.cfg.call_port;
+    let port = u16::try_from(app.cfg.call_port).map_err(Error::internal)?;
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).await?;
-    let hub = Hub::default();
+    let bps = app.cfg.bandwidth_bps;
+    let total = i64::try_from(bps).ok().filter(|bps| *bps > 0).map(|bits| {
+        Arc::new(Total {
+            bucket: Bucket::new(bits),
+            pace: Arc::clone(&app.total),
+            bps,
+        })
+    });
+    let hub = Hub(Arc::default(), total);
     let server = Server::new(ServerConfig {
         conn_configs: vec![ConnConfig {
             conn: Arc::new(Listening {
@@ -421,10 +447,16 @@ mod tests {
 
     impl Relay {
         async fn start() -> Self {
+            Self::capped(0).await
+        }
+
+        /// A relay whose server has a total bandwidth cap; 0 means none.
+        async fn capped(bandwidth_bps: u64) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let free = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
             let mut config = Config::default();
-            config.0.call_port = free.local_addr().unwrap().port();
+            config.0.call_port = free.local_addr().unwrap().port().into();
+            config.0.bandwidth_bps = bandwidth_bps;
             drop(free);
             let app = App::open(config, dir.path()).await.unwrap();
             let server = start(&app).await.unwrap();
@@ -509,7 +541,7 @@ mod tests {
         let refused = [
             loopback.local_addr().unwrap(),
             SocketAddr::new(network, port),
-            SocketAddr::new(network, relay.app.cfg.call_port),
+            SocketAddr::new(network, relay.app.cfg.call_port as u16),
             "169.254.169.254:80".parse().unwrap(),
             "203.0.113.7:53".parse().unwrap(),
             ways[2].local_addr().unwrap(),
@@ -584,6 +616,64 @@ mod tests {
         }
         relay.until_open(0).await;
         assert!(relay.client(good).await.allocate().await.is_ok());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn calls_keep_to_the_total_cap_and_connections_make_way_for_them() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        // 100 kB a second.
+        let relay = Relay::capped(800_000).await;
+        let mut ways = Vec::new();
+        let mut clients = Vec::new();
+        for credentials in relay.app.calls.with([1; 16], PLENTY, &[[1; 32], [2; 32]]) {
+            let client = relay.client(credentials).await;
+            ways.push(client.allocate().await.unwrap());
+            clients.push(client);
+        }
+        introduce(&ways[0], &ways[1]).await;
+        let to = ways[1].local_addr().unwrap();
+        // 200 kB to receive and send again, where the cap lets about 50 kB of datagrams through at once.
+        for _ in 0..100 {
+            ways[0].send_to(&[7; 1000], to).await.unwrap();
+        }
+        // What is sent once there is room again arrives after all that got through before it.
+        let mut arrived = 0;
+        let marked = async {
+            let mut buf = [0; 1500];
+            loop {
+                ways[0].send_to(b"end", to).await.unwrap();
+                let wait = Duration::from_millis(50);
+                while let Ok(heard) = tokio::time::timeout(wait, ways[1].recv_from(&mut buf)).await
+                {
+                    match heard.unwrap().0 {
+                        1000 => arrived += 1,
+                        // The mark. A greeting from before may still be on its way, too.
+                        3 => return,
+                        _ => {}
+                    }
+                }
+            }
+        };
+        tokio::time::timeout(PATIENCE, marked)
+            .await
+            .expect("the mark");
+        assert!((30..80).contains(&arrived), "{arrived} of 100");
+
+        // A connection under the same cap waits for the time the call has used.
+        let (near, mut far) = tokio::io::duplex(1024);
+        let bps = relay.app.cfg.bandwidth_bps;
+        let mut connection = crate::bandwidth::Paced::new(near, Arc::clone(&relay.app.total), bps);
+        let started = Instant::now();
+        for _ in 0..2 {
+            connection.write_all(b"hello").await.unwrap();
+        }
+        far.read_exact(&mut [0; 10]).await.unwrap();
+        assert!(
+            started.elapsed() > Duration::from_millis(300),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

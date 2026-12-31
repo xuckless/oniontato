@@ -18,7 +18,7 @@ use crate::conversations::{
 use crate::limits::per_minute;
 use crate::mailbox::{self, Post};
 use crate::session::Session;
-use crate::{Error, Reply, history, keys as key_packages, policy};
+use crate::{Error, Reply, files, history, keys as key_packages, policy};
 
 /// What an encrypted message may hold beyond its text: MLS, padding and thumbnails.
 const ENVELOPE_MAX: usize = 200 * 1024;
@@ -235,6 +235,7 @@ pub async fn send_message(app: &Arc<App>, s: &Session, req: protocol::SendMessag
                 if req.plaintext.len() > most.saturating_add(ENVELOPE_MAX) {
                     return Err(too_large());
                 }
+                files::check_types(&policy, &req.plaintext)?;
                 let content = Content::decode(req.plaintext.clone())?;
                 let says = !matches!(
                     content.body,

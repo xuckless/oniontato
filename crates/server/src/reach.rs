@@ -12,7 +12,9 @@ use axum::extract::{ConnectInfo, Request};
 use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::serve::{IncomingStream, Listener};
-use oniontato_admin_api::{Certificate, Reach};
+use oniontato_admin_api::server_config::Certificate;
+use oniontato_admin_api::status::Reach;
+use oniontato_protocol::Ack;
 use oniontato_tunnel::{Client, Options, Status, TunnelConfig};
 use rusqlite::OptionalExtension;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -24,6 +26,7 @@ use tokio_rustls::TlsAcceptor;
 
 use crate::Error;
 use crate::app::App;
+use crate::bandwidth::{Pace, Paced};
 use crate::tls::{self, CertHash};
 
 const HANDSHAKE: Duration = Duration::from_secs(10);
@@ -71,7 +74,7 @@ pub struct Reachability {
 impl Default for Reachability {
     fn default() -> Self {
         Self {
-            ways: std::array::from_fn(|_| Reach::LocalOnly),
+            ways: std::array::from_fn(|_| Reach::LocalOnly(Ack {})),
             relay: None,
         }
     }
@@ -87,10 +90,10 @@ pub(crate) fn set(app: &App, way: Way, state: Reach) {
 /// What one way says matters more than another's: a fault more than anything, being reachable more than not trying.
 fn weight(reach: &Reach) -> u8 {
     match reach {
-        Reach::LocalOnly => 0,
-        Reach::Online => 1,
-        Reach::Connecting => 2,
-        Reach::Problem { .. } => 3,
+        Reach::LocalOnly(_) => 0,
+        Reach::Online(_) => 1,
+        Reach::Connecting(_) => 2,
+        Reach::Problem(_) => 3,
     }
 }
 
@@ -101,7 +104,7 @@ pub fn state(app: &App) -> Reach {
         .iter()
         .max_by_key(|way| weight(way))
         .cloned()
-        .unwrap_or(Reach::LocalOnly)
+        .unwrap_or(Reach::LocalOnly(Ack {}))
 }
 
 /// The origins to put in an invite, best first.
@@ -117,7 +120,7 @@ pub fn addresses(app: &App) -> Vec<String> {
         .as_ref()
         .map(|domain| match app.cfg.certificate {
             // Only a certificate of the owner's own says the public port is the one listened on.
-            Certificate::Files { .. } if port != 443 => format!("https://{domain}:{port}"),
+            Some(Certificate::Files(_)) if port != 443 => format!("https://{domain}:{port}"),
             _ => format!("https://{domain}"),
         });
     let relay = app
@@ -155,7 +158,13 @@ type Io = Box<dyn Stream>;
 struct Peer {
     address: SocketAddr,
     certificate: CertHash,
+    /// Came through the relay's tunnel rather than to this server's own port.
+    relayed: bool,
 }
+
+/// Marks a request that came through the relay.
+#[derive(Clone, Copy)]
+pub struct Relayed;
 
 type Sender = mpsc::Sender<(Io, Peer)>;
 
@@ -163,6 +172,9 @@ type Sender = mpsc::Sender<(Io, Peer)>;
 struct Incoming {
     accepted: mpsc::Receiver<(Io, Peer)>,
     local: Peer,
+    /// The total bandwidth cap, shared by every connection.
+    cap: Arc<Pace>,
+    bps: u64,
 }
 
 impl Listener for Incoming {
@@ -171,7 +183,7 @@ impl Listener for Incoming {
 
     async fn accept(&mut self) -> (Io, Peer) {
         match self.accepted.recv().await {
-            Some(connection) => connection,
+            Some((io, peer)) => (Box::new(Paced::new(io, self.cap.clone(), self.bps)), peer),
             None => std::future::pending().await,
         }
     }
@@ -195,6 +207,9 @@ async fn arrived(
 ) -> Response {
     request.extensions_mut().insert(ConnectInfo(peer.address));
     request.extensions_mut().insert(peer.certificate);
+    if peer.relayed {
+        request.extensions_mut().insert(Relayed);
+    }
     next.run(request).await
 }
 
@@ -203,6 +218,7 @@ fn hand_over(
     permit: OwnedSemaphorePermit,
     to: Sender,
     address: SocketAddr,
+    relayed: bool,
     handshake: impl Future<Output = io::Result<(Io, CertHash)>> + Send + 'static,
 ) {
     tokio::spawn(async move {
@@ -211,6 +227,7 @@ fn hand_over(
             let peer = Peer {
                 address,
                 certificate,
+                relayed,
             };
             // Fails only when the server is stopping.
             let _ = to.send((stream, peer)).await;
@@ -218,7 +235,7 @@ fn hand_over(
     });
 }
 
-/// With a certificate, only this computer may speak plain HTTP: the dashboard does.
+/// Only this computer may speak plain HTTP (the dashboard does), unless the owner said others may.
 async fn listen(
     listener: TcpListener,
     tls: Option<TlsAcceptor>,
@@ -236,7 +253,7 @@ async fn listen(
             }
         };
         let tls = tls.clone();
-        hand_over(permit, to.clone(), address, async move {
+        hand_over(permit, to.clone(), address, false, async move {
             let mut first = [0];
             let plain = plain_for_all
                 || (address.ip().is_loopback()
@@ -253,7 +270,7 @@ async fn listen(
     }
 }
 
-/// The address a relay reports, in its plain form and never one that means this computer: the admin API trusts that.
+/// The address a relay reports, in its plain form and never one that means this computer: limits go by it.
 fn visitor_address(reported: SocketAddr) -> SocketAddr {
     let ip = reported.ip().to_canonical();
     let ip = if ip.is_loopback() {
@@ -296,25 +313,25 @@ async fn relayed(app: &Arc<App>, client: &Client, name: &str, slots: &Arc<Semaph
                 }
                 let status = changes.borrow_and_update().clone();
                 match status {
-                    Status::Connecting => set(app, Way::Relay, Reach::Connecting),
+                    Status::Connecting => set(app, Way::Relay, Reach::Connecting(Ack {})),
                     Status::Problem { message } => {
                         let message = format!(
                             "The relay is not reachable: {message}. Check the relay address and this computer's \
                              internet connection; the server keeps trying."
                         );
-                        set(app, Way::Relay, Reach::Problem { message });
+                        set(app, Way::Relay, Reach::Problem(message));
                     }
                     Status::Refused { message } => {
                         let message = format!("The relay refused the name “{name}”: {message}.");
                         app.reach.write().unwrap_or_else(PoisonError::into_inner).relay = None;
-                        set(app, Way::Relay, Reach::Problem { message });
+                        set(app, Way::Relay, Reach::Problem(message));
                     }
                     Status::Online { host, port } => {
                         if tls.is_none() {
                             match tls::acceptor(app, Some(&host), Way::RelayCertificate) {
                                 Ok(acceptor) => tls = acceptor,
                                 Err(error) => {
-                                    set(app, Way::Relay, Reach::Problem { message: error.to_string() });
+                                    set(app, Way::Relay, Reach::Problem(error.to_string()));
                                     continue;
                                 }
                             }
@@ -324,14 +341,14 @@ async fn relayed(app: &Arc<App>, client: &Client, name: &str, slots: &Arc<Semaph
                             port => format!("https://{host}:{port}"),
                         };
                         app.reach.write().unwrap_or_else(PoisonError::into_inner).relay = Some(origin);
-                        set(app, Way::Relay, Reach::Online);
+                        set(app, Way::Relay, Reach::Online(Ack {}));
                     }
                 }
             }
             accepted = client.accept() => {
                 let Ok((stream, address)) = accepted else { return };
                 let (Some(tls), Ok(permit)) = (tls.clone(), Arc::clone(slots).try_acquire_owned()) else { continue };
-                hand_over(permit, to.clone(), visitor_address(address), async move {
+                hand_over(permit, to.clone(), visitor_address(address), true, async move {
                     let (stream, certificate) = tls::accept(&tls, stream).await?;
                     Ok((Box::new(stream) as Io, certificate))
                 });
@@ -347,11 +364,11 @@ async fn tunnel(app: Arc<App>, relay: String, options: Options, slots: Arc<Semap
             let message =
                 "The relay address is named after your first org. Make an org to get one."
                     .to_owned();
-            set(&app, Way::Relay, Reach::Problem { message });
+            set(&app, Way::Relay, Reach::Problem(message));
             sleep(ORG_POLL).await;
             continue;
         };
-        set(&app, Way::Relay, Reach::Connecting);
+        set(&app, Way::Relay, Reach::Connecting(Ack {}));
         let config = TunnelConfig {
             relay: relay.clone(),
             server_key: app.key.signing_key().clone(),
@@ -371,7 +388,7 @@ async fn tunnel(app: Arc<App>, relay: String, options: Options, slots: Arc<Semap
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .relay = None;
-        set(&app, Way::RelayCertificate, Reach::LocalOnly);
+        set(&app, Way::RelayCertificate, Reach::LocalOnly(Ack {}));
     }
 }
 
@@ -386,12 +403,12 @@ pub async fn serve_with(app: Arc<App>, router: Router<()>, options: Options) -> 
     let local = listener.local_addr()?;
     let domain = app.cfg.domain.as_deref();
     if domain.is_some() {
-        set(&app, Way::Domain, Reach::Online);
+        set(&app, Way::Domain, Reach::Online(Ack {}));
     }
     let tls = tls::acceptor(&app, domain, Way::DomainCertificate)?;
     let (to, accepted) = mpsc::channel(64);
     let slots = Arc::new(Semaphore::new(HANDSHAKES));
-    let plain_for_all = app.cfg.certificate == Certificate::None;
+    let plain_for_all = app.cfg.certificate.is_none() && app.cfg.plain_http_for_others;
     // Dropping this future stops the listener and the tunnel with it.
     let mut ways = JoinSet::new();
     ways.spawn(listen(
@@ -408,10 +425,16 @@ pub async fn serve_with(app: Arc<App>, router: Router<()>, options: Options) -> 
     let local = Peer {
         address: local,
         certificate: CertHash::default(),
+        relayed: false,
     };
     let router = router.layer(middleware::from_fn(arrived));
     axum::serve(
-        Incoming { accepted, local },
+        Incoming {
+            accepted,
+            local,
+            cap: Arc::clone(&app.total),
+            bps: app.cfg.bandwidth_bps,
+        },
         router.into_make_service_with_connect_info::<Peer>(),
     )
     .await?;
@@ -442,10 +465,13 @@ mod tests {
 
     #[test]
     fn the_worst_news_is_shown() {
-        let problem = Reach::Problem {
-            message: "x".into(),
-        };
-        let ordered = [Reach::LocalOnly, Reach::Online, Reach::Connecting, problem];
+        let problem = Reach::Problem("x".into());
+        let ordered = [
+            Reach::LocalOnly(Ack {}),
+            Reach::Online(Ack {}),
+            Reach::Connecting(Ack {}),
+            problem,
+        ];
         for pair in ordered.windows(2) {
             assert!(weight(&pair[0]) < weight(&pair[1]), "{pair:?}");
         }

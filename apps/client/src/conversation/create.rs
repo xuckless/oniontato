@@ -6,7 +6,7 @@ use oniontato_client_core::{
     state::{Account, ConversationKind},
 };
 use oniontato_policy::keys;
-use oniontato_ui_kit::{avatar, row};
+use oniontato_ui_kit::{avatar, note, row, text::READABLE_WARNING};
 use parallax::{
     gpui::Role,
     prelude::*,
@@ -204,6 +204,7 @@ impl Render for Form {
             .children(name)
             .children(topic)
             .children(switches)
+            .children(self.on[READABLE].then(|| note(READABLE_WARNING)))
             .child(
                 div()
                     .id("people")

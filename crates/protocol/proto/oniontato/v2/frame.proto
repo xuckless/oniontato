@@ -58,6 +58,11 @@ message ClientFrame {
     ListReports list_reports = 82;
     CloseReport close_report = 83;
     RejoinGroup rejoin_group = 84;
+    // Files and accounts
+    AbandonFile abandon_file = 100;
+    ExportAccount export_account = 101;
+    DeleteAccount delete_account = 102;
+    TransferTicket transfer_ticket = 103;
   }
 }
 message ServerFrame {
@@ -95,5 +100,7 @@ message ServerFrame {
     CallSignal call_signal = 71;     // push
     Reports reports = 80;
     Report report = 81;              // push to those who get reports
+    AccountData account_data = 101;
+    Ticket ticket = 102;
   }
 }

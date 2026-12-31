@@ -50,7 +50,7 @@ fn launch(cx: &mut App) {
             Err(error) => log::warn!("cannot claim to be the only copy: {error}"),
         }
         cx.update(|cx| {
-            let dashboard = cx.new(Dashboard::new);
+            let dashboard = cx.new(|cx| Dashboard::new(dashboard::installed(), cx));
             // Without a tray there is no way back to a closed window, so closing it quits.
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() && !cx.has_global::<TrayIcon>() {

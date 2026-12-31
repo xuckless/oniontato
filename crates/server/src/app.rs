@@ -1,6 +1,7 @@
 //! Everything a request needs: the database, the server's identity, who is connected.
 
 use std::collections::HashMap;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
@@ -12,11 +13,13 @@ use oniontato_protocol::{self as protocol, server_frame};
 use rusqlite::OptionalExtension;
 use tokio::sync::mpsc;
 
+use crate::bandwidth::{Pace, Pacer};
 use crate::calls::Calls;
 use crate::config::Config;
 use crate::limits::{Limits, Rate};
 use crate::linking::Links;
 use crate::reach::Reachability;
+use crate::tickets::Tickets;
 use crate::{Db, Error};
 
 pub struct App {
@@ -29,8 +32,12 @@ pub struct App {
     pub blobs: PathBuf,
     pub started_at: i64,
     pub calls: Calls,
+    pub(crate) pacer: Pacer,
+    /// The server's total bandwidth cap, shared by its connections and the calls it relays.
+    pub(crate) total: Arc<Pace>,
     pub reach: RwLock<Reachability>,
     pub(crate) links: Links,
+    pub(crate) tickets: Tickets,
     pub(crate) policies: RwLock<HashMap<[u8; 16], Arc<Policy>>>,
     clock_offset_ms: AtomicI64,
 }
@@ -61,8 +68,11 @@ impl App {
             blobs,
             started_at: system_ms(),
             calls: Calls::default(),
+            pacer: Pacer::default(),
+            total: Arc::default(),
             reach: RwLock::default(),
             links: Links::default(),
+            tickets: Tickets::default(),
             policies: RwLock::default(),
             clock_offset_ms: AtomicI64::new(0),
         }))
@@ -95,6 +105,25 @@ pub fn random<const N: usize>() -> Result<[u8; N], Error> {
     let mut bytes = [0; N];
     getrandom::getrandom(&mut bytes).map_err(Error::internal)?;
     Ok(bytes)
+}
+
+/// A secret of 32 random bytes as hex, made on first use in a file only its owner may read.
+pub(crate) fn secret_file(path: &Path) -> Result<String, Error> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    match options.open(path) {
+        Ok(mut file) => {
+            let secret = hex(&random::<32>()?);
+            file.write_all(secret.as_bytes())?;
+            Ok(secret)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            Ok(std::fs::read_to_string(path)?.trim().to_owned())
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 pub fn hex(bytes: &[u8]) -> String {

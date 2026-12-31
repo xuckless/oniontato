@@ -14,7 +14,7 @@ use crate::{
     db::{Db, Table},
     event::Change,
     messages, net,
-    state::{Account, Join},
+    state::{Account, Join, Keeps},
 };
 
 pub(crate) const INVITE_PREFIX: &str = "oniontato://join/";
@@ -35,6 +35,8 @@ pub(crate) struct Facts {
     pub token: String,
     /// Values set by the org, as the wire `Policy`.
     pub policy: Vec<u8>,
+    /// The wire `ServerKeeps`.
+    pub keeps: Vec<u8>,
 }
 
 impl Facts {
@@ -60,6 +62,14 @@ impl Facts {
     pub(crate) fn policy(&self) -> Arc<Policy> {
         let wire = protocol::Policy::decode(self.policy.as_slice()).unwrap_or_default();
         Arc::new(Policy::from_wire(&wire.settings))
+    }
+
+    fn keeps(&self) -> Keeps {
+        let wire = protocol::ServerKeeps::decode(self.keeps.as_slice()).unwrap_or_default();
+        Keeps {
+            backup_hours: wire.backup_hours,
+            unfinished_upload_hours: wire.unfinished_upload_hours,
+        }
     }
 
     fn icon(&self) -> Option<Arc<[u8]>> {
@@ -216,6 +226,7 @@ pub(crate) fn load(ctx: &Ctx, facts: &Facts) -> Result<Account, Error> {
         members,
         conversations: conversations::all(ctx)?,
         policy: facts.policy(),
+        keeps: facts.keeps(),
         ..Account::default()
     })
 }
@@ -252,7 +263,9 @@ pub(crate) async fn connected(
     let mut facts = Facts::load(&ctx.db)?;
     facts.token = session.token;
     facts.set_org(challenge.org.as_ref());
+    facts.keeps = session.keeps.unwrap_or_default().encode_to_vec();
     facts.save(&ctx.db)?;
+    ctx.emit.change(ctx.account, Change::Keeps(facts.keeps()));
     ctx.emit.change(
         ctx.account,
         Change::Org {

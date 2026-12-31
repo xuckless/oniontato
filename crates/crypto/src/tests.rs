@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use oniontato_protocol::{
-    Challenge, Content, DeviceCert, KnownKey, LinkOffered, LinkPayload, Text, content, context,
-    sign,
+    Challenge, Content, DeviceCert, KnownKey, LinkOffered, LinkPayload, Text, VERSIONS, Versions,
+    content, context, sign,
 };
 use openmls::prelude::{OpenMlsCrypto as _, OpenMlsProvider as _};
 use prost::Message as _;
@@ -179,13 +179,16 @@ fn flipped(bytes: &[u8], at: usize) -> Vec<u8> {
 /// A server's answer to `Hello`, signed as the protocol says.
 fn hello(server: &sign::Keys, nonce: &[u8; 32], tls: &[u8]) -> Challenge {
     let signed_tls = if tls.is_empty() { &[0; 32][..] } else { tls };
-    let parts: [&[u8]; 5] = [nonce, &[4; 32], &ORG, signed_tls, AT.as_bytes()];
+    let versions = Versions::signed(VERSIONS, VERSIONS);
+    let parts: [&[u8]; 6] = [nonce, &[4; 32], &ORG, signed_tls, &versions, AT.as_bytes()];
     Challenge {
         server_nonce: vec![4; 32].into(),
         server_key: server.public().to_vec().into(),
         org_id: ORG.to_vec().into(),
         tls_cert_sha256: tls.to_vec().into(),
         signature: server.sign(context::SERVER_HELLO, &parts).unwrap().into(),
+        min_protocol_version: VERSIONS.min,
+        protocol_version: VERSIONS.max,
         ..Default::default()
     }
 }
@@ -196,10 +199,16 @@ fn a_server_hello_must_be_signed_by_the_pinned_key_for_this_very_hello() {
     let pinned = server.id();
     let nonce = [6; 32];
     for tls in [&[][..], &[8; 32]] {
-        verify_server_hello(&hello(&server, &nonce, tls), &nonce, &pinned, AT).unwrap();
+        let answer = hello(&server, &nonce, tls);
+        assert_eq!(
+            verify_server_hello(&answer, &nonce, &pinned, AT, VERSIONS),
+            Ok(3)
+        );
     }
     type Change = fn(&mut Challenge);
-    let bad: [(&str, Change); 12] = [
+    let bad: [(&str, Change); 14] = [
+        ("server's newest", |c| c.protocol_version = 4),
+        ("server's oldest", |c| c.min_protocol_version = 2),
         ("server nonce", |c| c.server_nonce = vec![5; 32].into()),
         ("org", |c| c.org_id = vec![1; 16].into()),
         ("certificate", |c| c.tls_cert_sha256 = vec![1; 32].into()),
@@ -231,22 +240,35 @@ fn a_server_hello_must_be_signed_by_the_pinned_key_for_this_very_hello() {
         let mut challenge = hello(&server, &nonce, &[8; 32]);
         change(&mut challenge);
         assert!(
-            verify_server_hello(&challenge, &nonce, &pinned, AT).is_err(),
+            verify_server_hello(&challenge, &nonce, &pinned, AT, VERSIONS).is_err(),
             "{name}"
         );
     }
     let good = hello(&server, &nonce, &[]);
     assert!(
-        verify_server_hello(&good, &[0; 32], &pinned, AT).is_err(),
+        verify_server_hello(&good, &[0; 32], &pinned, AT, VERSIONS).is_err(),
         "an answer to another hello"
     );
     assert!(
-        verify_server_hello(&hello(&impostor, &nonce, &[]), &nonce, &pinned, AT).is_err(),
+        verify_server_hello(
+            &hello(&impostor, &nonce, &[]),
+            &nonce,
+            &pinned,
+            AT,
+            VERSIONS
+        )
+        .is_err(),
         "another server"
     );
     assert!(
-        verify_server_hello(&good, &nonce, &pinned, "https://chat.example.net").is_err(),
+        verify_server_hello(&good, &nonce, &pinned, "https://chat.example.net", VERSIONS).is_err(),
         "passed off at another address"
+    );
+    // What the server signed is what it heard: someone who made the app's newest look older is found out.
+    let newer = Versions { min: 3, max: 4 };
+    assert!(
+        verify_server_hello(&good, &nonce, &pinned, AT, newer).is_err(),
+        "the app's versions lowered on the way"
     );
 }
 

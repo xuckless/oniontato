@@ -1,14 +1,21 @@
-//! The Oniontato wire protocol, version 2. The `.proto` files are the specification; this crate adds the constants that
+//! The Oniontato wire protocol. The `.proto` files are the specification; this crate adds the constants that
 //! both ends must agree on.
 #![allow(clippy::doc_markdown, clippy::large_enum_variant)]
 
 pub mod address;
 pub mod sign;
+mod versions;
 pub use prost;
+pub use versions::{Older, Versions};
 include!(concat!(env!("OUT_DIR"), "/oniontato.v2.rs"));
 
-/// Sent in `Hello`. A server refuses versions it doesn't speak with `ERROR_CODE_VERSION`.
+/// The newest protocol version this code speaks; [`VERSIONS`] is all of them.
 pub const PROTOCOL_VERSION: u32 = 3;
+/// What this code speaks. Raise `min` only when a version is given up: whoever speaks nothing newer is then cut off.
+pub const VERSIONS: Versions = Versions {
+    min: 3,
+    max: PROTOCOL_VERSION,
+};
 /// The largest WebSocket message, either way.
 pub const MAX_FRAME: usize = 1024 * 1024;
 /// WebSocket path; the org is chosen in `Hello`.
@@ -23,9 +30,10 @@ pub const FILE_CHUNK: usize = 1024 * 1024;
 pub mod context {
     /// Comes before the public key in its id.
     pub const KEY_ID: &[u8] = b"oniontato-key-id-v1";
-    /// Server key signs: client_nonce(32) server_nonce(32) org_id(16) tls_cert_sha256(32, zeros without TLS), then the
-    /// origin the app dialled.
-    pub const SERVER_HELLO: &[u8] = b"oniontato-server-hello-v3";
+    /// Server key signs: client_nonce(32) server_nonce(32) org_id(16) tls_cert_sha256(32, zeros without TLS), the
+    /// app's oldest and newest version and then the server's (4 bytes each, big endian), then the origin the app
+    /// dialled.
+    pub const SERVER_HELLO: &[u8] = b"oniontato-server-hello-v4";
     /// Device key signs: server_id(32) org_id(16) client_nonce(32) server_nonce(32).
     pub const AUTH: &[u8] = b"oniontato-auth-v3";
     /// Account key signs: org_id(16) device_id(32).

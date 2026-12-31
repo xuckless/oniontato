@@ -388,6 +388,12 @@ async fn a_server_with_no_open_port_works_through_a_relay_that_reads_nothing() {
         .await;
     }
 
+    // A relay carries the app's traffic and no call: ann, who came through it, is told before she calls.
+    ann.until("calls may not connect from here", |s| {
+        in_account(s, a)?.calls_may_fail.then_some(())
+    })
+    .await;
+
     let ben_id = ann.member(a, "ben").await;
     ann.act(a, OrgAction::OpenDirect(ben_id));
     let direct = ann
@@ -568,6 +574,7 @@ async fn each_connection_is_told_the_certificate_it_was_served() {
                 client_nonce: vec![5; 32].into(),
                 // The same place as the app writes it.
                 address: origin.replacen("ws", "http", 1),
+                ..Default::default()
             };
             let frame = protocol::ClientFrame {
                 request_id: 1,

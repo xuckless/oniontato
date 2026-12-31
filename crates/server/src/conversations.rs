@@ -365,6 +365,19 @@ fn add(c: &Connection, room: &Room, user: [u8; 16]) -> Result<(), Error> {
         "INSERT OR IGNORE INTO conversation_members (conversation_id, user_id) VALUES (?1, ?2)",
         params![room.id, user],
     )?;
+    c.execute(
+        "DELETE FROM removals WHERE conversation_id = ?1 AND user_id = ?2",
+        params![room.id, user],
+    )?;
+    Ok(())
+}
+
+/// Writes down that a member is out, for the apps that were away when it happened.
+fn removed(c: &Connection, conversation: [u8; 16], user: [u8; 16], now: i64) -> Result<(), Error> {
+    c.execute(
+        "INSERT OR REPLACE INTO removals (conversation_id, user_id, at) VALUES (?1, ?2, ?3)",
+        params![conversation, user, now],
+    )?;
     Ok(())
 }
 
@@ -378,6 +391,7 @@ fn remove(c: &Connection, room: &Room, user: [u8; 16], now: i64) -> Result<Vec<P
     if gone == 0 {
         return Ok(Vec::new());
     }
+    removed(c, room.id, user, now)?;
     if member_ids(c, room.id)?.is_empty() {
         if room.kind == Kind::Channel {
             start_over(c, room.id)?;
@@ -487,16 +501,22 @@ pub async fn list_conversations(
     _req: protocol::ListConversations,
 ) -> Reply {
     let (org, user) = (s.org, s.user);
-    let conversations = app
+    let (conversations, removed_ids) = app
         .db
         .read(move |c| {
             let filter = "org_id = ?1 AND (id IN (SELECT conversation_id FROM conversation_members WHERE user_id = ?2)";
             let public = format!("{filter} OR (kind = {} AND private = 0))", Kind::Channel as i32);
-            select(c, &public, &org, &user)?.iter().map(|room| room.wire(c, user)).collect()
+            let listed = select(c, &public, &org, &user)?.iter().map(|room| room.wire(c, user)).collect::<Result<Vec<_>, Error>>()?;
+            let removed = c
+                .prepare("SELECT conversation_id FROM removals WHERE user_id = ?1")?
+                .query_map([user], |row| Ok(row.get::<_, Vec<u8>>(0)?.into()))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok((listed, removed))
         })
         .await?;
     Ok(server_frame::Body::Conversations(protocol::Conversations {
         conversations,
+        removed_ids,
     }))
 }
 
@@ -731,6 +751,9 @@ pub async fn delete_conversation(
         let room = joined(c, conversation, s.user)?;
         room.permit(&s, Op::Delete)?;
         let gone = left(room.id, audience(c, room.id)?, now);
+        for member in member_ids(c, room.id)? {
+            removed(c, room.id, member, now)?;
+        }
         c.execute("DELETE FROM conversations WHERE id = ?1", [room.id])?;
         key_packages::spend(c, room.id, i64::MAX)?;
         if room.kind == Kind::Channel {

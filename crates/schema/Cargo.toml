@@ -1,0 +1,19 @@
+[package]
+name = "oniontato-schema"
+description = "Database updates for the server and the client: numbered steps, the copy made before them, the way back."
+license = "Apache-2.0"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+rusqlite.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

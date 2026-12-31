@@ -655,3 +655,23 @@ fn a_microphone_switched_off_while_it_is_asked_about_stays_off() {
     let got = arrived(&mut mesh, 1, 0);
     assert_eq!(got[0].1, 0., "muted while asked about: {got:?}");
 }
+
+#[test]
+fn a_microphone_says_when_it_is_turning_on_and_when_it_is_on() {
+    let mut mesh = Mesh::new(2, false);
+    let microphone = |access| (0, DeviceKind::Microphone, access);
+    until_access(&mut mesh, microphone(Access::Open));
+    for turn in 1..=2 {
+        mesh.access.clear();
+        mesh.at(0).set_microphone(true).unwrap();
+        until_access(&mut mesh, microphone(Access::Open));
+        let said: Vec<_> = mesh
+            .access
+            .iter()
+            .filter(|(who, kind, _)| (*who, *kind) == (0, DeviceKind::Microphone))
+            .map(|(_, _, access)| *access)
+            .collect();
+        assert_eq!(said, [Access::Opening, Access::Open], "time {turn}");
+        mesh.at(0).set_microphone(false).unwrap();
+    }
+}

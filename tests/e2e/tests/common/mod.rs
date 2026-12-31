@@ -4,7 +4,14 @@
 
 pub mod meddler;
 
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
+    time::Duration,
+};
 
 use futures::StreamExt as _;
 use oniontato_admin_api::{
@@ -19,9 +26,11 @@ use oniontato_client_core::{
     },
 };
 use oniontato_policy::Value as Setting;
+use oniontato_protocol::{VERSIONS, Versions};
 use oniontato_server::{
     App, Db, admin,
     config::Config,
+    db::STEPS,
     helper::Programs,
     limits::{Limits, Rates},
     reach, router,
@@ -33,7 +42,24 @@ use tokio::runtime::Runtime;
 /// Only a failure waits this long. A hosted test machine is several times slower than a desk.
 pub const PATIENCE: Duration = Duration::from_secs(30);
 
+/// What a release of the server would bring: its schema and the protocol versions it speaks.
+#[derive(Clone, Copy)]
+pub struct Release {
+    pub steps: &'static [(i64, &'static str)],
+    pub versions: Versions,
+}
+
+impl Default for Release {
+    fn default() -> Self {
+        Self {
+            steps: &STEPS,
+            versions: VERSIONS,
+        }
+    }
+}
+
 pub struct Server {
+    pub release: Release,
     pub app: Arc<App>,
     pub dir: TempDir,
     /// Its own, so that a crash ends everything it does.
@@ -113,9 +139,18 @@ impl Server {
         config.0.data_dir = dir.path().to_string_lossy().into_owned();
         config.0.max_orgs = 4;
         configure(&mut config, dir.path());
-        let run = Self::run(config, dir.path(), rates, options.clone(), programs.clone());
+        let release = Release::default();
+        let run = Self::run(
+            config,
+            dir.path(),
+            rates,
+            options.clone(),
+            programs.clone(),
+            release,
+        );
         let (app, runtime) = run.await;
         let server = Self {
+            release,
             app,
             dir,
             runtime: Some(runtime),
@@ -137,15 +172,18 @@ impl Server {
         rates: Rates,
         options: Options,
         programs: Option<Programs>,
+        release: Release,
     ) -> (Arc<App>, Runtime) {
         let runtime = Runtime::new().unwrap();
         let dir = dir.to_owned();
         let app = runtime
             .spawn(async move {
-                let db = Db::open(&dir.join("oniontato.db")).unwrap();
-                App::new(config, db, dir.join("blobs"), Limits::new(rates))
+                let db = Db::open_with(&dir.join("oniontato.db"), release.steps).unwrap();
+                let mut app = App::new(config, db, dir.join("blobs"), Limits::new(rates))
                     .await
-                    .unwrap()
+                    .unwrap();
+                Arc::get_mut(&mut app).unwrap().versions = release.versions;
+                app
             })
             .await
             .unwrap();
@@ -180,6 +218,7 @@ impl Server {
         if let Some(runtime) = self.runtime.take() {
             runtime.shutdown_background();
         }
+        self.app.db.let_go();
     }
 
     /// Starts again on the same data folder and port.
@@ -188,7 +227,15 @@ impl Server {
         let config = Config(self.app.cfg.0.clone());
         let rates = self.app.limits.rates;
         let (options, programs) = (self.options.clone(), self.programs.clone());
-        let (app, runtime) = Self::run(config, self.dir.path(), rates, options, programs).await;
+        let run = Self::run(
+            config,
+            self.dir.path(),
+            rates,
+            options,
+            programs,
+            self.release,
+        );
+        let (app, runtime) = run.await;
         (self.app, self.runtime) = (app, Some(runtime));
         self.answers().await;
     }
@@ -277,12 +324,25 @@ pub async fn admin_at<T: Proto + Default>(
     }
 }
 
+/// A port nobody listens on, to be bound a little later. Tests run as many processes at once, so each port is
+/// reserved by holding a second one for as long as the process lives. Both are below those the system hands out by
+/// itself (from 32768), which any connection could take in between.
 pub fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    const PORTS: u16 = 10_000;
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    loop {
+        // Where to start looking differs from process to process, so that few are tried twice.
+        let at = std::process::id() * 16 + NEXT.fetch_add(1, Ordering::Relaxed);
+        let port = PORTS + u16::try_from(at % u32::from(PORTS)).unwrap();
+        let Ok(reserved) = std::net::TcpListener::bind(("127.0.0.1", port + PORTS)) else {
+            continue;
+        };
+        let tcp = std::net::TcpListener::bind(("127.0.0.1", port));
+        if tcp.is_ok() && std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok() {
+            std::mem::forget(reserved);
+            return port;
+        }
+    }
 }
 
 /// A client's engine over this folder, as a restart finds it.
@@ -314,6 +374,13 @@ impl Person {
     pub fn stop(&mut self) {
         let empty = tempfile::tempdir().unwrap();
         self.client = Self::client(empty.path());
+        self.away = Some(empty);
+    }
+
+    /// [`Person::stop`] without a word to the server, as when the app crashes.
+    pub fn vanish(&mut self) {
+        let empty = tempfile::tempdir().unwrap();
+        std::mem::replace(&mut self.client, Self::client(empty.path())).vanish();
         self.away = Some(empty);
     }
 

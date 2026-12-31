@@ -260,6 +260,69 @@ fn a_call_one_is_in_is_not_offered_again(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn that_calls_may_not_connect_is_said_before_one(cx: &mut TestAppContext) {
+    let general = Id([10; 16]);
+    for may_fail in [false, true] {
+        let mut state = at(OrgPage::Conversation(general), |account| {
+            account.calls_may_fail = may_fail;
+        });
+        let words = "calls between homes may not connect";
+        let mut screen = open(cx, state.clone(), WIDE);
+        assert_eq!(
+            screen.says(words),
+            may_fail,
+            "header: {:#?}",
+            screen.words()
+        );
+        screen.close();
+        state.route = at(OrgPage::Home, |_| {}).route;
+        state.call = in_call(CallPhase::RingingIn, |_| {}).call;
+        let mut screen = open(cx, state, WIDE);
+        assert_eq!(
+            screen.says(words),
+            may_fail,
+            "banner: {:#?}",
+            screen.words()
+        );
+        screen.close();
+    }
+}
+
+#[gpui::test]
+fn the_microphone_is_not_said_to_be_on_before_it_is(cx: &mut TestAppContext) {
+    // Whether it is switched on, where the device stands, and the button.
+    let rows = [
+        (true, None, "Mute"),
+        (true, Some(Access::Asking), "Turning on…"),
+        (true, Some(Access::Opening), "Turning on…"),
+        (false, Some(Access::Asking), "Unmute"),
+    ];
+    for (on, access, button) in rows {
+        let state = in_call(CallPhase::Connecting, |call| {
+            call.microphone = on;
+            call.access
+                .extend(access.map(|access| (DeviceKind::Microphone, access)));
+        });
+        let (mut screen, _media) = call_window(cx, state);
+        // Our own picture says muted until the others can hear.
+        let muted = screen.words().iter().any(|word| word == "You · muted");
+        assert_eq!(muted, !(on && access.is_none()), "{on} {access:?}");
+        screen.click(button);
+        assert_eq!(screen.taken(), [mine(OrgAction::SetMicrophone(!on))]);
+        screen.close();
+    }
+}
+
+/// `cargo nextest run -p oniontato --features synthetic-devices` checks the other half.
+#[gpui::test]
+fn a_build_with_stand_in_devices_says_so_in_the_call(cx: &mut TestAppContext) {
+    let (mut screen, _media) = call_window(cx, in_call(CallPhase::Connecting, |_| {}));
+    let stand_in = cfg!(feature = "synthetic-devices");
+    assert_eq!(screen.says("Test sound and picture"), stand_in);
+    screen.close();
+}
+
+#[gpui::test]
 fn the_banner_answers_and_declines(cx: &mut TestAppContext) {
     let answer = |video| mine(OrgAction::AnswerCall { video });
     for (video, kind) in [(false, "voice"), (true, "video")] {

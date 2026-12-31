@@ -62,7 +62,7 @@ fn main_window(cx: &App) -> Option<AnyWindowHandle> {
 /// Brings the app forward, opening its window again if it was closed.
 pub fn show_window(cx: &mut App) {
     let Some(handle) = main_window(cx) else {
-        return open_window(None, cx);
+        return open_window(cx);
     };
     // An error means the window closed just now.
     handle
@@ -79,6 +79,7 @@ pub fn launch(cx: &mut App) {
     theme::install(cx);
     shell::init(cx);
     conversation::init(cx);
+    cx.set_global(Boot::Waiting);
     if let Err(error) = parallax_notifications::listen(cx) {
         log::warn!("notifications can't be tapped: {error}");
     }
@@ -96,9 +97,11 @@ pub fn launch(cx: &mut App) {
             Err(LifecycleError::AnotherCopyIsRunning) => return cx.update(|cx| cx.quit()),
             Err(error) => log::warn!("cannot claim to be the only copy: {error}"),
         }
+        // The window comes first: the system may take as long as the person does to hand out the key.
+        cx.update(open_window);
         let started = start(cx).await;
         cx.update(|cx| {
-            let failure = match started {
+            let boot = match started {
                 Ok(client) => {
                     store::init(client, cx);
                     call::init(cx);
@@ -120,11 +123,15 @@ pub fn launch(cx: &mut App) {
                         register_link_scheme(APP_ID, NAME, SCHEME, cx).detach_and_log_err(cx);
                     }
                     open_links(std::env::args().collect(), cx);
-                    None
+                    Boot::Ready
                 }
-                Err(error) => Some(SharedString::from(error)),
+                Err(error) => Boot::Failed(error.into()),
             };
-            open_window(failure, cx);
+            cx.set_global(boot);
+            // Closed while it waited.
+            if main_window(cx).is_none() {
+                open_window(cx);
+            }
         });
     })
     .detach();
@@ -192,7 +199,7 @@ fn opened(opened: AppOpened, cx: &mut App) {
     show_window(cx);
 }
 
-fn open_window(failure: Option<SharedString>, cx: &mut App) {
+fn open_window(cx: &mut App) {
     let bounds = restored_window_bounds(APP_ID, "main")
         .ok()
         .flatten()
@@ -210,30 +217,64 @@ fn open_window(failure: Option<SharedString>, cx: &mut App) {
     cx.open_window(options, move |window, cx| {
         cx.set_global(MainWindow(window.window_handle()));
         background::guard(window, cx);
-        let view: AnyView = match failure {
-            Some(message) => cx.new(|_| Failed(message)).into(),
-            None => cx
-                .new(|cx| {
-                    let mut main = Main::new(window, cx);
-                    match remember_window_bounds(APP_ID, "main", window, cx) {
-                        Ok(subscription) => main._subscriptions.push(subscription),
-                        Err(error) => log::warn!("the window's place won't be remembered: {error}"),
-                    }
-                    main
-                })
-                .into(),
-        };
+        let view = cx.new(|cx| {
+            let mut front = Front::new(window, cx);
+            match remember_window_bounds(APP_ID, "main", window, cx) {
+                Ok(subscription) => front._subscriptions.push(subscription),
+                Err(error) => log::warn!("the window's place won't be remembered: {error}"),
+            }
+            front
+        });
         cx.new(|cx| Root::new(view, window, cx))
     })
     .detach_and_log_err(cx);
 }
 
-/// The app could not start.
-struct Failed(SharedString);
+/// How far the app has started. Waiting -> Ready, or Waiting -> Failed.
+pub enum Boot {
+    /// For the system's keychain, which may be asking the person.
+    Waiting,
+    Ready,
+    Failed(SharedString),
+}
 
-impl Render for Failed {
+impl Global for Boot {}
+
+/// The window's content, from before the app has started.
+pub struct Front {
+    main: Option<Entity<Main>>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl Front {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let follow = cx.observe_global_in::<Boot>(window, Self::follow);
+        let mut front = Self {
+            main: None,
+            _subscriptions: vec![follow],
+        };
+        front.follow(window, cx);
+        front
+    }
+
+    fn follow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(cx.global::<Boot>(), Boot::Ready) && self.main.is_none() {
+            self.main = Some(cx.new(|cx| Main::new(window, cx)));
+        }
+        cx.notify();
+    }
+}
+
+impl Render for Front {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        empty_state("Oniontato can't start", self.0.clone(), window, cx)
+        if let Some(main) = &self.main {
+            return main.clone().into_any_element();
+        }
+        let (title, detail) = match cx.global::<Boot>() {
+            Boot::Failed(message) => ("Oniontato can't start", message.clone()),
+            Boot::Waiting | Boot::Ready => ("Waiting for the system's keychain", "".into()),
+        };
+        empty_state(title, detail, window, cx).into_any_element()
     }
 }
 

@@ -11,6 +11,11 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# For trying calls on real computers: a test pattern and a tone in place of the camera, the screen and the
+# microphone, and no sound played. No release build has it.
+synthetic-devices = ["oniontato-media/synthetic"]
+
 [dependencies]
 parallax.workspace = true
 dirs.workspace = true
@@ -23,6 +28,7 @@ parallax-audio-playback.workspace = true
 parallax-command-palette.workspace = true
 parallax-desktop-app-lifecycle.workspace = true
 parallax-notifications.workspace = true
+parallax-permissions.workspace = true
 parallax-rich-text.workspace = true
 parallax-system.workspace = true
 parallax-tray-icon.workspace = true

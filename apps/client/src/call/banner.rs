@@ -7,7 +7,7 @@ use parallax::{
     widgets::{Space, Text, button::elastic::Variant, generic::Button},
 };
 
-use crate::store;
+use crate::{conversation::CALLS_MAY_FAIL, store};
 
 #[derive(IntoElement)]
 pub struct CallBanner;
@@ -33,6 +33,9 @@ impl RenderOnce for CallBanner {
             from.map_or("Unknown", |c| c.title.as_str()),
             account.map_or("", |a| a.org_name.as_str()),
         );
+        if account.is_some_and(|a| a.calls_may_fail) {
+            words = format!("{words} · {CALLS_MAY_FAIL}");
+        }
         if let Some(until) = super::deadline(call) {
             words = format!("{words} · {until}");
         }

@@ -594,6 +594,7 @@ mod tests {
             active_calls: 0,
             storage_used: 0,
             disk_free: 0,
+            backups: None,
             people_in_calls: 0,
             files_moving: 0,
             worst: None,

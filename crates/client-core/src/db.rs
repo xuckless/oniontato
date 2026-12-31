@@ -1,18 +1,57 @@
 //! One SQLite file for each account. Every value is sealed with the storage key; row keys are ids and are not.
 
 use std::{
+    fs::File,
     path::Path,
     sync::{Arc, Mutex, MutexGuard},
 };
 
 use chacha20poly1305::{KeyInit, XChaCha20Poly1305, XNonce, aead::Aead, aead::Payload};
 use oniontato_crypto::Core;
+use oniontato_schema::{DAY_MS, Opened, Schema};
 use rusqlite::{Connection, OptionalExtension, params};
 use zeroize::Zeroizing;
 
 use crate::ctx::Error;
 
 const NONCE: usize = 24;
+
+/// One step for each version of the database. Released steps never change: add one.
+const STEPS: [(i64, &str); 1] = [(
+    1,
+    // Databases from before versions have these tables already.
+    "CREATE TABLE IF NOT EXISTS meta (k BLOB PRIMARY KEY, ord INTEGER NOT NULL DEFAULT 0, v BLOB NOT NULL);
+     CREATE INDEX IF NOT EXISTS meta_ord ON meta (ord);
+     CREATE TABLE IF NOT EXISTS crypto (k BLOB PRIMARY KEY, ord INTEGER NOT NULL DEFAULT 0, v BLOB NOT NULL);
+     CREATE INDEX IF NOT EXISTS crypto_ord ON crypto (ord);
+     CREATE TABLE IF NOT EXISTS members (k BLOB PRIMARY KEY, ord INTEGER NOT NULL DEFAULT 0, v BLOB NOT NULL);
+     CREATE INDEX IF NOT EXISTS members_ord ON members (ord);
+     CREATE TABLE IF NOT EXISTS conversations (k BLOB PRIMARY KEY, ord INTEGER NOT NULL DEFAULT 0, v BLOB NOT NULL);
+     CREATE INDEX IF NOT EXISTS conversations_ord ON conversations (ord);
+     CREATE TABLE IF NOT EXISTS messages (k BLOB PRIMARY KEY, ord INTEGER NOT NULL DEFAULT 0, v BLOB NOT NULL);
+     CREATE INDEX IF NOT EXISTS messages_ord ON messages (ord);
+     CREATE TABLE IF NOT EXISTS seqs (k BLOB PRIMARY KEY, ord INTEGER NOT NULL DEFAULT 0, v BLOB NOT NULL);
+     CREATE INDEX IF NOT EXISTS seqs_ord ON seqs (ord);
+     CREATE TABLE IF NOT EXISTS outbox (k BLOB PRIMARY KEY, ord INTEGER NOT NULL DEFAULT 0, v BLOB NOT NULL);
+     CREATE INDEX IF NOT EXISTS outbox_ord ON outbox (ord);
+     CREATE TABLE IF NOT EXISTS timers (k BLOB PRIMARY KEY, ord INTEGER NOT NULL DEFAULT 0, v BLOB NOT NULL);
+     CREATE INDEX IF NOT EXISTS timers_ord ON timers (ord);
+     CREATE TABLE IF NOT EXISTS files (k BLOB PRIMARY KEY, ord INTEGER NOT NULL DEFAULT 0, v BLOB NOT NULL);
+     CREATE INDEX IF NOT EXISTS files_ord ON files (ord);
+     CREATE TABLE IF NOT EXISTS local_files (k BLOB PRIMARY KEY, ord INTEGER NOT NULL DEFAULT 0, v BLOB NOT NULL);
+     CREATE INDEX IF NOT EXISTS local_files_ord ON local_files (ord);
+     CREATE TABLE IF NOT EXISTS devices (k BLOB PRIMARY KEY, ord INTEGER NOT NULL DEFAULT 0, v BLOB NOT NULL);
+     CREATE INDEX IF NOT EXISTS devices_ord ON devices (ord);
+     CREATE TABLE IF NOT EXISTS commits (k BLOB PRIMARY KEY, ord INTEGER NOT NULL DEFAULT 0, v BLOB NOT NULL);
+     CREATE INDEX IF NOT EXISTS commits_ord ON commits (ord);
+     CREATE TABLE IF NOT EXISTS extra (k BLOB PRIMARY KEY, ord INTEGER NOT NULL DEFAULT 0, v BLOB NOT NULL);
+     CREATE INDEX IF NOT EXISTS extra_ord ON extra (ord);
+     CREATE TABLE IF NOT EXISTS accepted (k BLOB PRIMARY KEY, ord INTEGER NOT NULL DEFAULT 0, v BLOB NOT NULL);
+     CREATE INDEX IF NOT EXISTS accepted_ord ON accepted (ord);
+",
+)];
+/// How long the copy made before an update stays at most: signing in with the updated database removes it.
+const COPY_FOR_MS: i64 = 7 * DAY_MS;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Table {
@@ -45,6 +84,7 @@ pub(crate) enum Table {
 }
 
 impl Table {
+    #[cfg(test)]
     const ALL: [Self; 14] = [
         Self::Meta,
         Self::Crypto,
@@ -87,6 +127,8 @@ impl Table {
 pub(crate) struct Db {
     conn: Arc<Mutex<Connection>>,
     cipher: Arc<XChaCha20Poly1305>,
+    /// Keeps another program from updating the file while it is open.
+    _held: Option<Arc<File>>,
 }
 
 fn storage(error: impl std::fmt::Display) -> Error {
@@ -94,19 +136,46 @@ fn storage(error: impl std::fmt::Display) -> Error {
 }
 
 impl Db {
+    /// Brings an older database up to date first; a copy of it, sealed as it is, stays beside it for a while.
     pub(crate) fn open(path: &Path, key: &[u8; 32]) -> Result<Self, Error> {
-        Self::with(Connection::open(path).map_err(storage)?, key)
+        Self::open_with(path, key, &STEPS, env!("CARGO_PKG_VERSION"))
+    }
+
+    fn open_with(
+        path: &Path,
+        key: &[u8; 32],
+        steps: &[(i64, &str)],
+        program: &str,
+    ) -> Result<Self, Error> {
+        let schema = Schema {
+            steps,
+            program,
+            beside: &[],
+            keep: 1,
+            keep_ms: COPY_FOR_MS,
+        };
+        let now = std::time::SystemTime::UNIX_EPOCH
+            .elapsed()
+            .map_or(0, |since| since.as_millis() as i64);
+        let held = match oniontato_schema::open(path, &schema, now).map_err(storage)? {
+            Opened::Ready(file) => file,
+            // Its check has passed, and there is nothing else to ask of it.
+            Opened::OnTrial(trial) => trial.passed().map_err(storage)?,
+        };
+        let conn = Connection::open(path).map_err(storage)?;
+        Self::with(conn, key, Some(Arc::new(held)))
     }
 
     /// For an account that leaves no trace: nothing of it reaches the disk, temporary tables included.
     pub(crate) fn in_memory(key: &[u8; 32]) -> Result<Self, Error> {
-        let conn = Connection::open_in_memory().map_err(storage)?;
+        let mut conn = Connection::open_in_memory().map_err(storage)?;
         conn.execute_batch("PRAGMA temp_store = MEMORY;")
             .map_err(storage)?;
-        Self::with(conn, key)
+        oniontato_schema::migrate(&mut conn, &STEPS).map_err(storage)?;
+        Self::with(conn, key, None)
     }
 
-    fn with(conn: Connection, key: &[u8; 32]) -> Result<Self, Error> {
+    fn with(conn: Connection, key: &[u8; 32], held: Option<Arc<File>>) -> Result<Self, Error> {
         conn.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))
             .map_err(storage)?;
         // What waits to be sent is promised to the person, also through a power cut: the log is synced at every
@@ -116,18 +185,11 @@ impl Db {
              PRAGMA checkpoint_fullfsync = ON;",
         )
         .map_err(storage)?;
-        for table in Table::ALL {
-            let name = table.name();
-            conn.execute_batch(&format!(
-                "CREATE TABLE IF NOT EXISTS {name} (k BLOB PRIMARY KEY, ord INTEGER NOT NULL DEFAULT 0, v BLOB NOT NULL);
-                 CREATE INDEX IF NOT EXISTS {name}_ord ON {name} (ord);"
-            ))
-            .map_err(storage)?;
-        }
         let cipher = XChaCha20Poly1305::new_from_slice(key).map_err(storage)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             cipher: Arc::new(cipher),
+            _held: held,
         })
     }
 
@@ -349,6 +411,49 @@ mod tests {
         // Moved to another key, it no longer opens.
         db.lock().execute("UPDATE meta SET k = x'00'", []).unwrap();
         assert!(db.read(Table::Meta, &[0]).is_err());
+    }
+
+    #[test]
+    fn an_older_or_newer_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.db");
+        // As it was before databases had versions: the tables and no number.
+        let db = Db::open(&path, &[7; 32]).unwrap();
+        db.write(Table::Meta, b"name", 0, b"potato").unwrap();
+        db.lock()
+            .execute_batch("PRAGMA user_version = 0; DROP TABLE ran_by;")
+            .unwrap();
+        drop(db);
+        let next = [STEPS[0], (2, "ALTER TABLE meta ADD COLUMN w BLOB")];
+        for (steps, program) in [(&STEPS[..], "1"), (&next[..], "2")] {
+            let db = Db::open_with(&path, &[7; 32], steps, program).unwrap();
+            let value = db.read(Table::Meta, b"name").unwrap();
+            assert_eq!(value.unwrap(), b"potato", "{program}");
+            for table in Table::ALL {
+                db.scan(table).unwrap();
+            }
+        }
+        // The one copy kept is from before the last update, sealed as the database is.
+        let copies = oniontato_schema::folder(&path);
+        let copy = std::fs::read_dir(&copies)
+            .unwrap()
+            .flatten()
+            .find(|entry| entry.path().is_dir())
+            .unwrap()
+            .path()
+            .join("a.db");
+        let bytes = std::fs::read(&copy).unwrap();
+        assert!(!bytes.windows(6).any(|w| w == b"potato"));
+        assert_eq!(
+            Db::open_with(&copy, &[7; 32], &STEPS, "1")
+                .unwrap()
+                .read(Table::Meta, b"name")
+                .unwrap()
+                .unwrap(),
+            b"potato"
+        );
+        let refused = Db::open(&path, &[7; 32]).err().unwrap();
+        assert!(refused.to_string().contains("newer version"), "{refused}");
     }
 
     #[test]

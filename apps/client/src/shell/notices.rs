@@ -8,10 +8,11 @@ use oniontato_client_core::{
     state::{Account, AppState, CallPhase, Conversation, NotificationText, OrgPage},
 };
 use parallax::{
-    gpui::{App, Global, TaskExt as _, Window},
+    gpui::{App, Global, Task, TaskExt as _, Window},
     widgets::{Status, Toast, Toasts},
 };
 use parallax_notifications::Notification;
+use parallax_permissions::PermissionAnswer;
 
 use crate::{conversation, store};
 
@@ -115,6 +116,20 @@ impl Announcer {
     }
 }
 
+/// What the system has last said about this app's notifications. Only a Mac can say no.
+pub struct Permitted(pub PermissionAnswer);
+
+impl Global for Permitted {}
+
+/// Notes the answer to a question about notifications, once it comes.
+pub fn learn(asked: Task<Result<PermissionAnswer, parallax_notifications::Error>>, cx: &mut App) {
+    cx.spawn(async move |cx| match asked.await {
+        Ok(answer) => cx.update(|cx| cx.set_global(Permitted(answer))),
+        Err(error) => log::warn!("cannot tell whether notifications are allowed: {error}"),
+    })
+    .detach();
+}
+
 /// Tells of what is new since the last time: new messages and ringing calls, and the count on the app's badge.
 /// `window` is the app's own, if it has one open.
 pub fn announce(mut window: Option<&mut Window>, cx: &mut App) {
@@ -158,7 +173,8 @@ pub fn announce(mut window: Option<&mut Window>, cx: &mut App) {
         && seen.accounts.is_empty()
         && !now.accounts.is_empty()
     {
-        parallax_notifications::ask_permission(window, cx).detach_and_log_err(cx);
+        let asked = parallax_notifications::ask_permission(window, cx);
+        learn(asked, cx);
     }
     cx.set_global(Told(now));
 }

@@ -1,14 +1,11 @@
 //! What the window shows.
 
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::sync::Arc;
 
 use oniontato_admin_api::{
-    Ack, ApiError, BackupKey, BackupRow, ChannelRow, CreatedInvite, CreatedOrg, Live, MemberChange,
-    MemberRow, ModerationAction, NewChannel, NewInvite, NewOrg, OrgPatch, OrgSummary, PolicyValues,
-    Role, ServerConfig, member_change, prost::Message, status::Reach,
+    Ack, ApiError, ChannelRow, CreatedInvite, CreatedOrg, Live, MemberChange, MemberRow,
+    ModerationAction, NewChannel, NewInvite, NewOrg, OrgPatch, OrgSummary, PolicyValues, Role,
+    member_change, prost::Message, status::Reach,
 };
 use oniontato_policy::SETTINGS;
 use oniontato_ui_kit::{
@@ -30,6 +27,7 @@ use reqwest::Method;
 
 use crate::{
     api::Api,
+    backups::Restore,
     dashboard::{Dashboard, Data, Job, Load, PAGES, Page, Shown},
     leave::{Choice, Ending, Leave},
     live::speed,
@@ -94,11 +92,6 @@ pub(crate) fn copy(id: impl Into<ElementId>, label: &'static str, copied: String
 /// Text to be copied exactly.
 pub(crate) fn mono(content: String) -> AnyElement {
     words(Text::mono(content.clone()), content)
-}
-
-/// A path as it is typed into a shell.
-fn quoted(path: &std::path::Path) -> String {
-    format!("\"{}\"", path.display())
 }
 
 /// The invite just made, which isn't shown again.
@@ -243,6 +236,10 @@ impl Dashboard {
             .map(|problem| text(problem.clone()))
             .into_iter()
             .collect();
+        if !matches!(self.restore, Restore::Closed) {
+            body.extend(self.restoring(cx));
+            return body;
+        }
         // A computer that never had a server gets the whole of it in one go.
         let fresh = self.never_set_up();
         if fresh {
@@ -252,6 +249,11 @@ impl Dashboard {
         body.extend([
             text("Run your Oniontato server on this computer. It stays on while this app runs."),
             button("run-here", "Run a server here", cx, Self::run_here),
+            button("restore", "Restore from a backup", cx, |this, cx| {
+                this.restore = Restore::Choosing;
+                this.notice = None;
+                cx.notify();
+            }),
             muted("Or manage a server that already runs. Its admin token comes from `oniontato-server admin-token`."),
             muted("From another computer, that server needs a certificate, and its owner has to open its dashboard to the network in Server settings."),
             self.field("url", "Server address", cx),
@@ -307,6 +309,9 @@ impl Dashboard {
             )));
         }
         body.extend(self.health_summary(cx));
+        if let Some(health) = &status.backups {
+            body.extend(self.backup_warnings(health, cx));
+        }
         body.extend(self.way_in(cx));
         body.extend(
             facts
@@ -644,77 +649,6 @@ impl Dashboard {
         body
     }
 
-    fn backups(
-        &self,
-        backups: &[BackupRow],
-        config: &ServerConfig,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
-        let mut body = vec![muted(
-            "A backup can't be opened without the backup key. Keep a copy of the key somewhere other than this computer.",
-        )];
-        if !config.backup_encrypted {
-            body.push(text(
-                "Encryption is turned off in Server settings: new backups are not encrypted.",
-            ));
-        }
-        body.push(button("back-up", "Back up now", cx, |this, cx| {
-            this.act(change(Method::POST, "backups".to_owned(), Ack {}), cx);
-        }));
-        match &self.shown {
-            Shown::BackupKey(key) => body.extend([
-                mono(key.clone()),
-                copy("copy-key", "Copy key", key.clone()),
-                button("hide-key", "Hide the key", cx, |this, cx| {
-                    this.shown = Shown::Nothing;
-                    cx.notify();
-                }),
-            ]),
-            _ => body.push(button("show-key", "Show the backup key", cx, |this, cx| {
-                let run = job(|api| {
-                    let key: BackupKey = api.call(Method::GET, "backup-key", None::<&Ack>)?;
-                    Ok(Shown::BackupKey(key.key))
-                });
-                this.act(run, cx);
-            })),
-        }
-        // The server this dashboard runs is started from its own folder, so that is where it is restored to.
-        let (program, into) = match &self.link {
-            Link::Up {
-                host: Host::Child { here, .. },
-                ..
-            } => (quoted(&here.program), quoted(&here.data)),
-            _ => ("oniontato-server".to_owned(), "restored-data".to_owned()),
-        };
-        let folder = config.backup_folder.as_ref().map_or_else(
-            || Path::new(&config.data_dir).join("backups"),
-            PathBuf::from,
-        );
-        body.extend([
-            muted("To restore: save the key in a file named backup.key, stop the server, and run the command below a backup on the server's computer, from the folder that holds backup.key."),
-            muted(format!("It restores into an empty folder, {into}: move what is there away first.")),
-            muted("With a key given, a file that isn't encrypted with it is refused, so a swapped one is not restored. For a backup made with encryption off, leave --key out."),
-        ]);
-        for backup in backups {
-            let detail = format!("{} · {}", date(backup.at), bytes(backup.size));
-            let command = format!(
-                "{program} restore {} --key backup.key --data-dir {into}",
-                quoted(&folder.join(&backup.file))
-            );
-            body.extend([
-                line(backup.file.clone(), detail, Vec::new(), window, cx),
-                mono(command.clone()),
-                copy(
-                    SharedString::from(format!("copy-{}", backup.file)),
-                    "Copy command",
-                    command,
-                ),
-            ]);
-        }
-        body
-    }
-
     fn body(&self, window: &Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let data = match &self.load {
             Load::Loading => return vec![Spinner::new("loading").into_any_element()],
@@ -787,7 +721,7 @@ impl Dashboard {
                 }
                 body
             }
-            Data::Backups(backups, config) => self.backups(backups, config, window, cx),
+            Data::Backups(backups, config) => self.backups_page(backups, config, window, cx),
         };
         match body.is_empty() {
             true => vec![muted("Nothing here yet.")],

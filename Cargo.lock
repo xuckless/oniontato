@@ -5974,6 +5974,7 @@ dependencies = [
  "parallax-command-palette",
  "parallax-desktop-app-lifecycle",
  "parallax-notifications",
+ "parallax-permissions",
  "parallax-rich-text",
  "parallax-system",
  "parallax-tray-icon",
@@ -6007,6 +6008,7 @@ dependencies = [
  "oniontato-media",
  "oniontato-policy",
  "oniontato-protocol",
+ "oniontato-schema",
  "reqwest",
  "rusqlite",
  "rustls",
@@ -6077,6 +6079,7 @@ dependencies = [
  "oniontato-policy",
  "oniontato-protocol",
  "oniontato-relay",
+ "oniontato-schema",
  "oniontato-server",
  "oniontato-tunnel",
  "rcgen",
@@ -6155,6 +6158,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "oniontato-schema"
+version = "0.2.0"
+dependencies = [
+ "rusqlite",
+ "tempfile",
+ "thiserror 2.0.28",
+]
+
+[[package]]
 name = "oniontato-server"
 version = "0.2.0"
 dependencies = [
@@ -6173,6 +6185,7 @@ dependencies = [
  "oniontato-admin-api",
  "oniontato-policy",
  "oniontato-protocol",
+ "oniontato-schema",
  "oniontato-tunnel",
  "prost",
  "rcgen",

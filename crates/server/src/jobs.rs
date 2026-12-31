@@ -27,7 +27,7 @@ pub(crate) fn keeps(config: &Config) -> protocol::ServerKeeps {
 }
 
 /// What each retention setting, in days, deletes from one org (`?1`) once older than the cutoff (`?2`).
-const RETENTION: [(&str, &str); 7] = [
+const RETENTION: [(&str, &str); 8] = [
     (
         keys::RETENTION_JOIN_REQUEST_DAYS,
         "DELETE FROM approvals WHERE org_id = ?1 AND created_at < ?2",
@@ -47,6 +47,11 @@ const RETENTION: [(&str, &str); 7] = [
     (
         keys::RETENTION_UNDELIVERED_DAYS,
         "DELETE FROM group_devices WHERE listed_at < ?2 AND conversation_id IN (SELECT id FROM conversations WHERE org_id = ?1)",
+    ),
+    // After that an app that was away keeps its copy and says the server no longer has it.
+    (
+        keys::RETENTION_AUDIT_LOG_DAYS,
+        "DELETE FROM removals WHERE at < ?2 AND user_id IN (SELECT id FROM users WHERE org_id = ?1)",
     ),
     (
         keys::RETENTION_AUDIT_LOG_DAYS,

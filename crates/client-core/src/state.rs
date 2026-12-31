@@ -324,6 +324,8 @@ pub struct Account {
     /// Values by `oniontato-policy` key.
     pub policy: Arc<oniontato_policy::Policy>,
     pub keeps: Keeps,
+    /// The server is reached here in a way that can't help connect calls: between homes they may not connect.
+    pub calls_may_fail: bool,
     pub search: Search,
     /// The list beside the conversation, when one is open.
     pub aside: Option<Aside>,
@@ -485,6 +487,9 @@ pub enum Membership {
     NotJoined,
     /// E2EE, but nobody has added this device to the group yet: sending waits.
     WaitingForKeys,
+    /// The server doesn't know it any more, say after going back to a backup: it can be read here, nothing can be
+    /// sent, and leaving or deleting it removes only this copy.
+    Gone,
     #[default]
     Joined,
 }

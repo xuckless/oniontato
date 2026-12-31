@@ -28,6 +28,7 @@ use parallax::{
 };
 
 pub use create::open_create_dialog;
+pub use header::CALLS_MAY_FAIL;
 pub use messages::REACTIONS;
 
 use crate::{app::ONE_PANE, store};

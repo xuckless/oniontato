@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use futures::{SinkExt as _, StreamExt as _};
 use oniontato_protocol::{
-    Event, Events, InviteLink, ServerFrame, WS_PATH, prost::Message as _, server_frame::Body,
+    ClientFrame, Event, Events, InviteLink, ServerFrame, WS_PATH, prost::Message as _,
+    server_frame::Body,
 };
 use tokio::{
     net::{TcpListener, TcpStream},
@@ -24,10 +25,12 @@ pub enum Verdict {
 }
 
 type Filter = Box<dyn FnMut(&mut ServerFrame) -> Verdict + Send>;
+type Change = Box<dyn FnMut(&mut ClientFrame) + Send>;
 
 pub struct Proxy {
     address: String,
     filter: Arc<Mutex<Filter>>,
+    change: Arc<Mutex<Change>>,
     extra: broadcast::Sender<ServerFrame>,
     task: JoinHandle<()>,
 }
@@ -45,6 +48,8 @@ impl Proxy {
         let address = format!("http://{}", listener.local_addr().unwrap());
         let server = server.app.cfg.listen.clone();
         let filter: Arc<Mutex<Filter>> = Arc::new(Mutex::new(Box::new(|_| Verdict::Pass)));
+        let change: Arc<Mutex<Change>> = Arc::new(Mutex::new(Box::new(|_| {})));
+        let changing = change.clone();
         let (extra, _) = broadcast::channel(16);
         let (judge, injected) = (filter.clone(), extra.clone());
         let task = tokio::spawn(async move {
@@ -52,15 +57,17 @@ impl Proxy {
                 let (socket, _) = listener.accept().await.unwrap();
                 let (server, judge, injected) =
                     (server.clone(), judge.clone(), injected.subscribe());
+                let change = changing.clone();
                 // Either side going away ends both.
                 tokio::spawn(async move {
-                    let _ = between(socket, &server, judge, injected).await;
+                    let _ = between(socket, &server, judge, change, injected).await;
                 });
             }
         });
         Self {
             address,
             filter,
+            change,
             extra,
             task,
         }
@@ -81,6 +88,11 @@ impl Proxy {
         *self.filter.lock().unwrap() = Box::new(filter);
     }
 
+    /// Changes every frame from the client from now on.
+    pub fn change(&self, change: impl FnMut(&mut ClientFrame) + Send + 'static) {
+        *self.change.lock().unwrap() = Box::new(change);
+    }
+
     /// Pushes an event to the client as if the server had.
     pub fn inject(&self, event: Event) {
         let events = Events {
@@ -99,6 +111,7 @@ async fn between(
     mut socket: TcpStream,
     server: &str,
     judge: Arc<Mutex<Filter>>,
+    change: Arc<Mutex<Change>>,
     mut injected: broadcast::Receiver<ServerFrame>,
 ) -> Result<(), tokio_tungstenite::tungstenite::Error> {
     let wanted = format!("GET {WS_PATH} ");
@@ -115,7 +128,15 @@ async fn between(
     let (mut server, _) = connect_async(format!("ws://{server}{WS_PATH}")).await?;
     loop {
         tokio::select! {
-            Some(up) = client.next() => server.send(up?).await?,
+            Some(up) = client.next() => {
+                let mut up = up?;
+                if let Message::Binary(bytes) = &up {
+                    let mut frame = ClientFrame::decode(bytes.clone()).unwrap();
+                    (change.lock().unwrap())(&mut frame);
+                    up = Message::Binary(frame.encode_to_vec().into());
+                }
+                server.send(up).await?;
+            }
             Ok(frame) = injected.recv() => client.send(Message::Binary(frame.encode_to_vec().into())).await?,
             Some(down) = server.next() => {
                 let Message::Binary(bytes) = down? else { continue };

@@ -30,8 +30,8 @@ use crate::{
     net::{Conn, Farewell, Link},
     reducer,
     state::{
-        self, AppState, Connection, Join, KitStatus, KitStep, LocalSettings, Lock, OrgPage,
-        Privacy, Route,
+        self, AppState, CallPhase, Connection, Join, KitStatus, KitStep, LocalSettings, Lock,
+        OrgPage, Privacy, Route,
     },
 };
 
@@ -118,6 +118,12 @@ impl Client {
     pub fn send(&self, action: Action) {
         // Fails only if the engine is gone.
         let _ = self.input.send(Input::Action(action));
+    }
+
+    /// For tests: the app is gone without a word to anyone, as when it crashes or loses its power.
+    #[cfg(feature = "test-roots")]
+    pub fn vanish(self) {
+        let _ = self.input.send(Input::Vanish);
     }
 
     pub fn media(&self, factory: MediaFactory) {
@@ -244,7 +250,19 @@ async fn run(
                 }
             }
             Input::Stop => break,
+            // No goodbye: sockets close with the runtime.
+            #[cfg(feature = "test-roots")]
+            Input::Vanish => return,
         }
+    }
+    // Quitting hangs up. A call that only rings here is left to ring: quitting declines nothing.
+    let state = engine.publish.borrow().clone();
+    let calling = state
+        .call
+        .as_ref()
+        .filter(|c| c.phase != CallPhase::RingingIn);
+    if let Some(running) = calling.and_then(|c| engine.accounts.get(&c.account)) {
+        hang_up(running).await;
     }
     // What leaves no trace here shouldn't leave a device at its server either.
     for account in engine.kept.keys().copied().collect::<Vec<_>>() {
@@ -332,9 +350,7 @@ impl Engine {
 
     /// Ends an account's call and its tasks.
     async fn stop(running: Running) {
-        let end = features::handle(running.ctx.clone(), OrgAction::EndCall);
-        // The call goes with the tasks whatever the server says.
-        let _ = timeout(SIGN_OUT_WAIT, end).await;
+        hang_up(&running).await;
         running.tasks.iter().for_each(AbortHandle::abort);
         // Nothing may write a download again once its account is stopped.
         running.ctx.transfers.stop_all().await;
@@ -789,6 +805,13 @@ impl Engine {
     }
 }
 
+/// Ends this account's call, if it has one, and waits a moment for the server to hear it.
+async fn hang_up(running: &Running) {
+    let end = features::handle(running.ctx.clone(), OrgAction::EndCall);
+    // The call goes with the tasks whatever the server says.
+    let _ = timeout(SIGN_OUT_WAIT, end).await;
+}
+
 /// Whether pushed events may be applied: Open -> (one failed for now) Held -> (signed in again) Open. Held ones come
 /// again; applying a later one first would acknowledge them all.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -944,8 +967,11 @@ async fn push(ctx: &Arc<Ctx>, body: server_frame::Body) -> Result<(), Error> {
             // It may show or hide who is online.
             conversations::fetch_members(ctx).await
         }
-        B::KeyPackageCount(left) => join::key_packages(ctx, left.count).await,
-        B::Addresses(moved) => join::moved(ctx, &moved.addresses),
+        B::KeyPackageCount(left) => join::key_packages(ctx, left.count, false).await,
+        B::Addresses(moved) => {
+            features::calls_reached(ctx, &moved.no_call_help);
+            join::moved(ctx, &moved.addresses)
+        }
         B::Typing(typing) => {
             let ids = Id::from_slice(&typing.conversation_id).zip(Id::from_slice(&typing.user_id));
             if let Some((conversation, user)) = ids

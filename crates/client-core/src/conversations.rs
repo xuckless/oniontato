@@ -216,6 +216,11 @@ pub(crate) fn may_speak(ctx: &Ctx, conversation: Id) -> Result<(), Error> {
             ));
         }
         // Nothing known of it yet, so nobody in it can have been blocked.
+        Ok(chat) if chat.standing == Standing::Gone => {
+            return Err(Error::Invalid(
+                "The server no longer has this conversation. You can still read it here.",
+            ));
+        }
         Ok(_) | Err(Error::Invalid(_)) => {}
         Err(error) => return Err(error),
     }
@@ -328,6 +333,59 @@ pub(crate) fn member_removed(ctx: &Ctx, user: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
+/// Whether the server still has a conversation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum Standing {
+    #[default]
+    Listed,
+    /// It no longer does, and never said this person is out: what is here stays until they delete it.
+    Gone,
+}
+
+/// How long a group from before a restore is left alone, so that the mail it can still open is read first.
+const OLD_MAIL: Duration = Duration::from_secs(2);
+
+/// What the server said at the last sign-in: see `Session.restore_floor`.
+pub(crate) const RESTORE_FLOOR: &[u8] = b"restore_floor";
+
+fn number(db: &Db, key: &[u8]) -> u64 {
+    let stored = db.read(Table::Meta, key).ok().flatten();
+    stored
+        .and_then(|bytes| bytes.try_into().ok())
+        .map_or(0, u64::from_be_bytes)
+}
+
+fn made_under(id: Id) -> Vec<u8> {
+    [b"group_under".as_slice(), &id.0].concat()
+}
+
+/// Whether the group of a conversation was made under the restore floor in force. One that wasn't can still open
+/// what was said under it, but says and commits nothing: the server started its groups over, and others may already
+/// count the same numbers in a new one.
+fn current(ctx: &Ctx, id: Id) -> bool {
+    number(&ctx.db, &made_under(id)) == number(&ctx.db, RESTORE_FLOOR)
+}
+
+/// The epoch of the group that may be spoken in.
+pub(crate) fn group_epoch(ctx: &Ctx, id: Id) -> Option<u64> {
+    ctx.core().epoch(id.0).filter(|_| current(ctx, id))
+}
+
+/// A group was just made or welcomed to, by the event of this number if by one.
+pub(crate) fn made_group(ctx: &Ctx, id: Id, event: Option<u64>) -> Result<(), Error> {
+    let floor = number(&ctx.db, RESTORE_FLOOR);
+    // A welcome from before the restore may still be waiting in the server's mail.
+    if event.is_some_and(|event| event <= floor) {
+        return Ok(());
+    }
+    ctx.db
+        .write(Table::Meta, &made_under(id), 0, &floor.to_be_bytes())
+}
+
+fn gone(db: &Db, id: Id) -> bool {
+    Chat::load(db, id).is_ok_and(|chat| chat.standing == Standing::Gone)
+}
+
 /// A conversation as stored: the server's description and what is ours alone.
 #[derive(Default, Serialize, Deserialize)]
 pub(crate) struct Chat {
@@ -352,6 +410,8 @@ pub(crate) struct Chat {
     /// The newest number there was when this device first heard of an encrypted conversation; 0 once something from
     /// before then turns out to be readable after all, or when there was nothing.
     pub before: u64,
+    #[serde(default)]
+    pub standing: Standing,
 }
 
 impl Chat {
@@ -388,9 +448,11 @@ impl Chat {
     fn view(&self, ctx: &Ctx, id: Id) -> Conversation {
         let wire = self.wire();
         let server_readable = wire.protection() == protocol::Protection::ServerReadable;
-        let membership = if !wire.joined {
+        let membership = if self.standing == Standing::Gone {
+            Membership::Gone
+        } else if !wire.joined {
             Membership::NotJoined
-        } else if !server_readable && ctx.core().epoch(id.0).unwrap_or(0) == 0 {
+        } else if !server_readable && group_epoch(ctx, id).unwrap_or(0) == 0 {
             Membership::WaitingForKeys
         } else {
             Membership::Joined
@@ -475,12 +537,16 @@ pub(crate) async fn upsert(ctx: &Ctx, wire: protocol::Conversation) -> Result<Id
     }
     let repinned = chat.wire().pinned_seqs != wire.pinned_seqs;
     chat.wire = wire.encode_to_vec();
+    // Listed again, say by a newer backup.
+    chat.standing = Standing::Listed;
     messages::settle_reads(ctx, id, &mut chat)?;
     chat.save(ctx, id)?;
     if !wire.joined {
         ctx.crypto(|core| core.forget_group(id.0))?;
     } else if !chat.server_readable() {
-        ctx.later(Due::Reconcile(id), turn(&wire)?);
+        let old = ctx.core().epoch(id.0).is_some() && !current(ctx, id);
+        let settle = if old { OLD_MAIL } else { Duration::ZERO };
+        ctx.later(Due::Reconcile(id), turn(&wire)? + settle);
     }
     // After the group is seen to: a note is only a nicety, and must never keep someone who left in it.
     if let Some(before) = before
@@ -561,18 +627,34 @@ pub(crate) fn remove(ctx: &Ctx, id: Id) -> Result<(), Error> {
     Ok(())
 }
 
-/// The server's list replaces ours.
+/// Takes the server's list. Only its word that this person is out removes anything: one it merely doesn't list is
+/// one it doesn't know, and stays to be read.
 pub(crate) async fn sync(ctx: &Ctx) -> Result<(), Error> {
     let body = client_frame::Body::ListConversations(protocol::ListConversations {});
-    let list = reply!(ctx.conn.request(body).await?, Conversations)?.conversations;
+    let reply = reply!(ctx.conn.request(body).await?, Conversations)?;
     for row in ctx.db.scan(Table::Conversations)? {
-        if !list.iter().any(|c| c.conversation_id[..] == row.key[..])
-            && let Some(id) = Id::from_slice(&row.key)
-        {
+        let Some(id) = Id::from_slice(&row.key) else {
+            continue;
+        };
+        let mut chat: Chat = json(&row.value)?;
+        let listed = reply
+            .conversations
+            .iter()
+            .any(|c| c.conversation_id[..] == row.key[..]);
+        let joined = chat.wire().joined;
+        let out = reply.removed_ids.iter().any(|r| r[..] == row.key[..]);
+        // A public channel never joined is a line in the directory, with nothing of this person's in it.
+        let entry_only = !joined && chat.last.is_none() && chat.standing == Standing::Listed;
+        if (out && (joined || !listed)) || (!listed && entry_only) {
             remove(ctx, id)?;
+        } else if !listed {
+            ctx.cancel(Due::Reconcile(id));
+            ctx.cancel(Due::Rejoin(id));
+            chat.standing = Standing::Gone;
+            chat.save(ctx, id)?;
         }
     }
-    for conversation in list {
+    for conversation in reply.conversations {
         // One broken group must not stop the others.
         match upsert(ctx, conversation).await {
             // The next connection starts over.
@@ -745,6 +827,11 @@ pub(crate) async fn settle(ctx: &Ctx, id: Id) -> Result<(), Error> {
     let Some(bytes) = ctx.db.read(Table::Commits, &id.0)? else {
         return Ok(());
     };
+    // One made before the server's data went back is for a group that is dead.
+    if !current(ctx, id) {
+        ctx.crypto(|core| core.commit_refused(id.0))?;
+        return ctx.db.remove(Table::Commits, &id.0);
+    }
     let commit = protocol::SendCommit::decode(bytes.as_slice()).map_err(|_| Error::Protocol)?;
     let refused = match ctx
         .conn
@@ -777,26 +864,27 @@ pub(crate) async fn settle(ctx: &Ctx, id: Id) -> Result<(), Error> {
 /// Makes the group's leaves the devices the server lists. The server accepts one commit for each epoch.
 pub(crate) async fn reconcile(ctx: &Ctx, id: Id) -> Result<(), Error> {
     let chat = Chat::load(&ctx.db, id)?;
-    if chat.server_readable() || !chat.wire().joined {
+    if chat.server_readable() || !chat.wire().joined || chat.standing == Standing::Gone {
         return Ok(());
     }
     ctx.cancel(Due::Reconcile(id));
     settle(ctx, id).await?;
     let list = devices(ctx, id).await?;
     // A new group starts at 0, and so does one that everybody left.
-    let epoch = ctx.core().epoch(id.0);
+    let epoch = group_epoch(ctx, id);
     match epoch.unwrap_or(0).cmp(&list.epoch) {
         // Others are ahead. Their commits or a welcome are on the way; see `caught_up`.
         Ordering::Less => {
             ctx.later(Due::Rejoin(id), PATIENCE);
             return Ok(());
         }
-        Ordering::Greater => {
+        Ordering::Equal if epoch.is_some() => {}
+        // No group to speak in, or one ahead of the server: one from before a restore goes here.
+        Ordering::Equal | Ordering::Greater => {
             ctx.crypto(|core| core.forget_group(id.0))?;
             ctx.crypto(|core| core.create_group(id.0))?;
+            made_group(ctx, id, None)?;
         }
-        Ordering::Equal if epoch.is_none() => ctx.crypto(|core| core.create_group(id.0))?,
-        Ordering::Equal => {}
     }
     // The others have to take this device out first; then they add it again.
     if !listed(ctx, &list)? {
@@ -879,7 +967,7 @@ fn print(list: &protocol::ConversationDevices) -> Vec<u8> {
 /// Asks to be added again, if this device still can't follow its group.
 pub(crate) async fn rejoin(ctx: &Ctx, id: Id) -> Result<(), Error> {
     let list = devices(ctx, id).await?;
-    let behind = ctx.core().epoch(id.0).unwrap_or(0) < list.epoch;
+    let behind = group_epoch(ctx, id).unwrap_or(0) < list.epoch;
     if !behind || !listed(ctx, &list)? {
         return Ok(());
     }
@@ -907,6 +995,12 @@ async fn change(ctx: &Ctx, body: client_frame::Body) -> Result<Id, Error> {
 }
 
 pub(crate) async fn handle(ctx: &Ctx, action: OrgAction) -> Result<(), Error> {
+    // What the server no longer has is left or deleted here, online or not.
+    if let OrgAction::Leave(conversation) | OrgAction::DeleteConversation(conversation) = action
+        && gone(&ctx.db, conversation)
+    {
+        return remove(ctx, conversation);
+    }
     // Muting is ours alone; everything else needs the server, and waiting for it would hold up the queue.
     if !ctx.conn.online() && !matches!(action, OrgAction::Mute { .. }) {
         return Err(Error::Offline);
@@ -920,7 +1014,9 @@ pub(crate) async fn handle(ctx: &Ctx, action: OrgAction) -> Result<(), Error> {
         OrgAction::OpenDirect(user) => {
             let existing = ctx.me().and_then(|me| {
                 let direct = |c: &&Conversation| {
-                    c.kind == ConversationKind::Direct && c.members.contains(&user)
+                    c.kind == ConversationKind::Direct
+                        && c.membership != Membership::Gone
+                        && c.members.contains(&user)
                 };
                 me.conversations.iter().find(direct).map(|c| c.id)
             });

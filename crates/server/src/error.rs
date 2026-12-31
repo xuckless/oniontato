@@ -19,6 +19,9 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error("internal error: {0}")]
     Internal(String),
+    /// The database couldn't be opened or updated; the words are for whoever runs the server.
+    #[error("{0}")]
+    Schema(#[from] oniontato_schema::Error),
 }
 
 impl Error {

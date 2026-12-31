@@ -346,10 +346,7 @@ pub async fn check(app: &Arc<App>) -> Result<Vec<Check>, Error> {
         has_certificate: app.cfg.certificate.is_some(),
         certificate_ends: (ends > 0).then_some(ends),
         database,
-        last_backup: backup::list(app)
-            .await
-            .map(|backups| backups.first().map(|backup| backup.at))
-            .map_err(|error| error.to_string()),
+        last_backup: backup::last_at(app).await.map_err(|e| e.to_string()),
         backup_every_hours: app.cfg.backup_every_hours,
         disk_free,
         keep_disk_free: app.cfg.keep_disk_free,

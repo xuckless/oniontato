@@ -1,11 +1,14 @@
 //! Files, and what an org's and a server's settings do to them and to what the server keeps.
 
 mod common;
+#[path = "common/route.rs"]
+mod route;
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use common::{PATIENCE, Person, Server, deleted_but_held, in_account};
+use common::{PATIENCE, Person, Server, deleted_but_held, in_account, readdressed};
 use oniontato_admin_api::{
     Ack, BackupKey, BackupRow, MemberChange, MemberRow, PolicyValues, member_change,
 };
@@ -25,6 +28,7 @@ use oniontato_protocol::{
 use oniontato_server::{Session, backup, backup::Occupied, files, jobs, session, tickets};
 use oniontato_tunnel::Options;
 use reqwest::{Method, StatusCode, header};
+use route::Route;
 
 /// Ann, who owns the org, and ben, with a direct chat between them that both can read.
 struct Pair {
@@ -43,11 +47,24 @@ impl Pair {
 
     /// The settings are in place before anybody joins.
     async fn on(server: Server, settings: &[(&str, Value)]) -> Self {
-        let owner = server.org("home").await;
+        Self::reaching(server, settings, None).await
+    }
+
+    /// Both reach the server over `paths`, one each, where there are any.
+    async fn reaching(
+        server: Server,
+        settings: &[(&str, Value)],
+        paths: Option<&[Route; 2]>,
+    ) -> Self {
+        let via = |link: String, at: usize| match paths {
+            Some(paths) => readdressed(&link, &format!("https://{}", paths[at].address)),
+            None => link,
+        };
+        let owner = via(server.org("home").await, 0);
         set(&server, settings).await;
         let (ann, ben) = (Person::new("ann"), Person::new("ben"));
         let a = ann.join(owner).await;
-        let b = ben.join(server.invite("home").await).await;
+        let b = ben.join(via(server.invite("home").await, 1)).await;
         let ben_id = ann.member(a, "ben").await;
         ann.act(a, OrgAction::OpenDirect(ben_id));
         let direct = ann
@@ -80,6 +97,52 @@ impl Pair {
             })
             .await;
         }
+    }
+
+    /// A pair whose files go over QUIC: the paths show that they have, at both ends.
+    async fn over_quic() -> (Self, [Route; 2]) {
+        const SIZE: usize = FILE_CHUNK;
+        let server = Server::start().await;
+        let listening = server.app.cfg.listen.parse().unwrap();
+        let paths = [Route::to(listening).await, Route::to(listening).await];
+        let pair = Self::reaching(server, &[], Some(&paths)).await;
+        let folder = tempfile::tempdir().unwrap();
+        let (path, _) = file(folder.path(), "warm.bin", SIZE);
+        // The connection comes up beside the sign-in.
+        tokio::time::timeout(PATIENCE, async {
+            for attempt in 0.. {
+                let before = carried(&paths);
+                let text = format!("warm {attempt}");
+                send(
+                    &pair.ann,
+                    pair.a,
+                    pair.direct,
+                    &text,
+                    std::slice::from_ref(&path),
+                );
+                let found = message(&pair.ben, pair.b, pair.direct, &text, "there", |_| true).await;
+                pair.ben.act(
+                    pair.b,
+                    OrgAction::Download {
+                        conversation: pair.direct,
+                        message: found.key,
+                        file: files_of(&found)[0].id,
+                    },
+                );
+                fetched(&pair.ben, pair.b, pair.direct, &text).await;
+                let now = carried(&paths);
+                if now
+                    .iter()
+                    .zip(before)
+                    .all(|(now, before)| now - before > SIZE)
+                {
+                    return;
+                }
+            }
+        })
+        .await
+        .expect("files go over QUIC");
+        (pair, paths)
     }
 }
 
@@ -484,9 +547,25 @@ async fn an_upload_is_taken_up_by_a_new_session_and_tickets_are_counted() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_slow_transfer_outlives_its_ticket_and_keeps_to_the_speed_limit() {
+    slow_transfer(&Pair::new().await).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn over_quic_a_slow_transfer_keeps_to_the_same_rules() {
+    let (pair, paths) = Pair::over_quic().await;
+    let before = carried(&paths);
+    slow_transfer(&pair).await;
+    let now = carried(&paths);
+    assert!(
+        now.iter()
+            .zip(before)
+            .all(|(now, before)| now - before > 3 * FILE_CHUNK)
+    );
+}
+
+async fn slow_transfer(pair: &Pair) {
     // 1 MiB a second, so three chunks take three seconds.
     let speed = Value::Number(8 * 1024 * 1024);
-    let pair = Pair::new().await;
     pair.set(&[
         (keys::FILES_UPLOAD_SPEED_BPS, speed.clone()),
         (keys::FILES_DOWNLOAD_SPEED_BPS, speed),
@@ -500,7 +579,7 @@ async fn a_slow_transfer_outlives_its_ticket_and_keeps_to_the_speed_limit() {
         ben,
         b,
         direct,
-    } = &pair;
+    } = pair;
     let (a, b, direct) = (*a, *b, *direct);
     let folder = tempfile::tempdir().unwrap();
     let size = 3 * FILE_CHUNK;
@@ -867,6 +946,12 @@ async fn nothing_is_taken_that_would_fill_the_disk() {
     assert!(why.contains("disk is almost full"), "{why}");
 }
 
+fn carried(paths: &[Route; 2]) -> [usize; 2] {
+    paths
+        .each_ref()
+        .map(|path| path.carried.load(Ordering::SeqCst))
+}
+
 /// How many rows the server's database has for this query.
 async fn count(server: &Server, sql: &str) -> i64 {
     let sql = sql.to_owned();
@@ -891,7 +976,19 @@ async fn server_counts(server: &Server, sql: &str, wanted: i64) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_upload_can_be_cancelled_taken_up_again_or_dropped() {
-    let pair = Pair::new().await;
+    cancelled_uploads(&Pair::new().await).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn over_quic_an_upload_can_be_cancelled_just_the_same() {
+    let (pair, paths) = Pair::over_quic().await;
+    let before = carried(&paths)[0];
+    cancelled_uploads(&pair).await;
+    // The retried upload, whole.
+    assert!(carried(&paths)[0] - before > 4 * FILE_CHUNK);
+}
+
+async fn cancelled_uploads(pair: &Pair) {
     // 1 MiB a second: four chunks take four seconds.
     let slow = Value::Number(8 * 1024 * 1024);
     let unfinished = "SELECT count(*) FROM files WHERE ready = 0";

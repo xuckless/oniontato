@@ -1,0 +1,18 @@
+[package]
+name = "oniontato-server"
+description = "The Oniontato server: orgs, delivery, files and call signalling."
+license = "AGPL-3.0-only"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+oniontato-protocol.workspace = true
+oniontato-policy.workspace = true
+oniontato-admin-api.workspace = true
+oniontato-tunnel.workspace = true

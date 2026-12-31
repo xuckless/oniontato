@@ -1,0 +1,137 @@
+syntax = "proto3";
+package oniontato.v2;
+import "oniontato/v2/common.proto";
+import "oniontato/v2/account.proto";
+
+enum ConversationKind {
+  CONVERSATION_KIND_UNSPECIFIED = 0;
+  CONVERSATION_KIND_DIRECT = 1;
+  CONVERSATION_KIND_GROUP = 2;
+  CONVERSATION_KIND_CHANNEL = 3;
+}
+// Fixed when the conversation is made. DIRECT and GROUP are always E2EE.
+enum Protection {
+  PROTECTION_UNSPECIFIED = 0;
+  PROTECTION_E2EE = 1;
+  PROTECTION_SERVER_READABLE = 2;
+}
+
+message Conversation {
+  bytes conversation_id = 1;
+  ConversationKind kind = 2;
+  Protection protection = 3;
+  string name = 4;          // channels and groups; visible to the server
+  string topic = 5;
+  bool private = 6;         // channels: joined by invitation only
+  bool announcement = 7;    // only moderators and up may post
+  repeated bytes member_ids = 8;
+  uint64 epoch = 9;         // E2EE: 0 until the first commit is accepted
+  uint64 last_seq = 10;
+  int64 created_at = 11;
+  int64 disappear_after_ms = 12;  // 0: off
+  bool joined = 13;
+  Role my_role = 14;        // OWNER for who made a group or channel
+}
+message ListConversations {}
+message Conversations { repeated Conversation conversations = 1; }  // joined ones and public channels
+message CreateConversation {
+  ConversationKind kind = 1;
+  Protection protection = 2;
+  string name = 3;
+  string topic = 4;
+  bool private = 5;
+  bool announcement = 6;
+  repeated bytes member_ids = 7;  // DIRECT: exactly the other person; asking again returns the existing one
+}  // reply: Conversation
+message UpdateConversation {
+  bytes conversation_id = 1;
+  optional string name = 2;
+  optional string topic = 3;
+  optional bool announcement = 4;
+  optional int64 disappear_after_ms = 5;
+}  // reply: Conversation
+message ChangeMembers { bytes conversation_id = 1; repeated bytes add = 2; repeated bytes remove = 3; }  // reply: Conversation
+message JoinChannel { bytes conversation_id = 1; }                                                      // reply: Conversation
+message LeaveConversation { bytes conversation_id = 1; }                                                // reply: Ack
+message DeleteConversation { bytes conversation_id = 1; }                                               // reply: Ack
+
+// Every active device of every member: what the MLS group's leaves must become.
+message GetConversationDevices { bytes conversation_id = 1; }
+message ConversationDevices {
+  message One { bytes user_id = 1; bytes account_key = 2; DeviceCert device = 3; }
+  bytes conversation_id = 1;
+  repeated One devices = 2;
+  uint64 epoch = 3;
+}
+
+// MLS delivery. The server orders commits and never sees inside them. A device whose member list differs from the group
+// makes a commit for the difference; the server accepts one commit per epoch and answers the others STALE_EPOCH.
+message SendCommit {
+  bytes conversation_id = 1;
+  uint64 epoch = 2;               // the epoch it was made in; 0 creates the group
+  bytes commit = 3;               // empty when creating a group of one
+  bytes welcome = 4;
+  repeated bytes welcome_device_ids = 5;
+}  // reply: CommitAccepted
+message CommitAccepted { uint64 epoch = 1; }
+
+message SendMessage {
+  bytes conversation_id = 1;
+  bytes client_id = 2;            // 16 bytes; sending the same one again returns the same MessageAccepted
+  uint64 epoch = 3;               // E2EE
+  bytes ciphertext = 4;           // E2EE: an MLS PrivateMessage around Content
+  bytes plaintext = 5;            // SERVER_READABLE: Content
+}  // reply: MessageAccepted
+message MessageAccepted { uint64 seq = 1; int64 sent_at = 2; }
+message RemoveMessage { bytes conversation_id = 1; uint64 seq = 2; }  // moderators. Reply: Ack
+
+// SERVER_READABLE only: older messages, newest first.
+message GetHistory { bytes conversation_id = 1; uint64 before_seq = 2; uint32 limit = 3; }
+message History { repeated Event events = 1; bool more = 2; }
+message SearchHistory { bytes conversation_id = 1; string text = 2; uint32 limit = 3; }  // reply: History
+
+// Kept per device until acknowledged or expired, delivered in event_id order, again after a reconnect.
+message Event {
+  uint64 event_id = 1;
+  bytes conversation_id = 2;
+  uint64 seq = 3;
+  int64 sent_at = 4;
+  bytes sender_user_id = 5;
+  bytes sender_device_id = 6;
+  oneof body {
+    bytes mls_message = 10;
+    bytes mls_commit = 11;
+    bytes mls_welcome = 12;
+    bytes readable = 13;            // Content
+    uint64 removed_seq = 14;
+    Conversation conversation = 15; // made or changed, members included: reconcile the group
+    bytes left_conversation = 16;   // you were removed, or it was deleted
+  }
+}
+message Events { repeated Event events = 1; }  // push
+message AckEvents { uint64 up_to = 1; }        // reply: Ack
+
+message Typing { bytes conversation_id = 1; bytes user_id = 2; }  // client: no reply; server: push to the others
+
+// Files. Bytes go over HTTP (FILES_PATH) and are always encrypted by the client in E2EE conversations.
+message CreateFile { bytes conversation_id = 1; uint64 size = 2; uint32 chunks = 3; }  // size: stored bytes. Reply: FileCreated
+message FileCreated { bytes file_id = 1; int64 expires_at = 2; }
+message FinishFile { bytes file_id = 1; }                                              // reply: Ack, once every chunk is there
+
+// Calls. Signals are opaque: SDP and ICE sealed with a key exported from the conversation's MLS group.
+message StartCall { bytes conversation_id = 1; bool video = 2; }  // reply: Call; an active call is returned as it is
+message JoinCall { bytes call_id = 1; }                           // reply: Call
+message LeaveCall { bytes call_id = 1; }                          // reply: Ack
+message Call {
+  bytes call_id = 1;
+  bytes conversation_id = 2;
+  bool video = 3;
+  int64 started_at = 4;
+  bytes started_by = 5;
+  repeated CallPeer peers = 6;  // empty: it ended
+  repeated IceServer ice_servers = 7;
+  bool ringing = 8;             // direct calls and groups ring; channels don't
+}
+message CallPeer { bytes user_id = 1; bytes device_id = 2; }
+message IceServer { repeated string urls = 1; string username = 2; string credential = 3; }
+message CallSignal { bytes call_id = 1; bytes device_id = 2; bytes sealed = 3; }  // to; as a push: from. Reply: Ack

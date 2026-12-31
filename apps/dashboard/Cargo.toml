@@ -1,0 +1,17 @@
+[package]
+name = "oniontato-dashboard"
+description = "The Oniontato server's dashboard app."
+license = "MPL-2.0"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+parallax.workspace = true
+oniontato-admin-api.workspace = true
+oniontato-ui-kit.workspace = true

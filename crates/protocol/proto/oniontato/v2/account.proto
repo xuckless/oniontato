@@ -1,0 +1,146 @@
+syntax = "proto3";
+package oniontato.v2;
+import "oniontato/v2/common.proto";
+
+// An account lives in one org. The same person in two orgs has two accounts with unrelated keys.
+
+// Always the first client frame. Reply: Challenge.
+message Hello {
+  uint32 protocol_version = 1;
+  string org = 2;          // org slug
+  bytes client_nonce = 3;  // 32 random bytes
+}
+message Challenge {
+  bytes server_nonce = 1;
+  bytes server_key = 2;       // Ed25519; must equal the key pinned from the invite
+  bytes org_id = 3;
+  bytes tls_cert_sha256 = 4;  // of the certificate this server serves; empty when TLS ends elsewhere or there is none
+  bytes signature = 5;        // context SERVER_HELLO
+  int64 server_time = 6;
+  OrgInfo org = 7;
+}
+message OrgInfo {
+  bytes org_id = 1;
+  string slug = 2;
+  string name = 3;
+  string description = 4;
+  bytes icon = 5;             // PNG, JPEG or WebP, at most 256 KiB
+}
+
+// Reply to each of these: Session.
+message Authenticate { bytes device_id = 1; bytes signature = 2; }  // context AUTH
+message ResumeSession { string token = 1; }
+message Register {
+  string invite_code = 1;
+  string username = 2;        // [a-z0-9_.]{3,32}, permanent, unique in the org
+  string display_name = 3;
+  bytes account_key = 4;
+  DeviceCert device = 5;
+  bytes signature = 6;        // context AUTH, by the device key
+  string device_name = 7;
+  Platform platform = 8;
+}
+message DeviceCert { bytes device_id = 1; bytes cert = 2; }  // context DEVICE_CERT
+message Session {
+  string token = 1;
+  int64 expires_at = 2;
+  bytes device_id = 3;
+  Member me = 4;
+  repeated Setting policy = 5;
+}
+
+message Member {
+  bytes user_id = 1;
+  string username = 2;
+  string display_name = 3;
+  bytes account_key = 4;
+  Role role = 5;
+  int64 joined_at = 6;
+  bool online = 7;
+  int64 last_seen_at = 8;
+  uint32 avatar_version = 9;  // 0: none; fetch with GetAvatar
+  bool suspended = 10;
+}
+message ListMembers { string query = 1; uint32 limit = 2; bytes after_user_id = 3; }  // empty query: everyone visible
+message Members { repeated Member members = 1; bool more = 2; }
+message GetAvatar { bytes user_id = 1; }
+message Avatar { bytes user_id = 1; uint32 version = 2; bytes image = 3; }
+message UpdateProfile { optional string display_name = 1; optional bytes avatar = 2; }  // reply: Member
+message SetRole { bytes user_id = 1; Role role = 2; }                                   // reply: Member
+enum ModerationAction {
+  MODERATION_ACTION_UNSPECIFIED = 0;
+  MODERATION_ACTION_SUSPEND = 1;
+  MODERATION_ACTION_RESTORE = 2;
+  MODERATION_ACTION_KICK = 3;
+  MODERATION_ACTION_BAN = 4;
+}
+message Moderate { bytes user_id = 1; ModerationAction action = 2; string reason = 3; }  // reply: Ack
+
+message Invite {
+  bytes invite_id = 1;
+  string code = 2;            // only in the reply that creates it; the server keeps a hash
+  int64 created_at = 3;
+  int64 expires_at = 4;
+  uint32 uses_left = 5;
+  Role role = 6;
+  string created_by = 7;
+}
+message CreateInvite { uint32 ttl_hours = 1; uint32 uses = 2; Role role = 3; }  // zero: the org's default. Reply: Invite
+message ListInvites {}
+message Invites { repeated Invite invites = 1; }
+message RevokeInvite { bytes invite_id = 1; }  // reply: Ack
+
+// What an invite link holds: "oniontato://join/" + base64url(InviteLink).
+message InviteLink {
+  repeated string addresses = 1;  // origins, tried in order: "https://chat.example.com"
+  string org = 2;
+  string code = 3;
+  bytes server_key = 4;
+}
+
+message Setting {
+  string key = 1;  // oniontato-policy names, e.g. "files.max_bytes"
+  oneof value { bool flag = 2; int64 number = 3; string text = 4; }
+}
+message SetPolicy { repeated Setting settings = 1; }  // admins; reply: Policy, and a push to everyone
+message Policy { repeated Setting settings = 1; }
+
+message Device {
+  bytes device_id = 1;
+  string name = 2;
+  Platform platform = 3;
+  int64 created_at = 4;
+  int64 last_seen_at = 5;
+  bool current = 6;
+}
+message ListDevices {}
+message Devices { repeated Device devices = 1; }
+message RevokeDevice { bytes device_id = 1; }
+message SignOut {}  // ends the session and removes this device
+
+// Linking. The new device opens a link and shows LinkPayload as a QR or paste code; a signed-in device certifies it
+// and seals LinkBundle to it with HPKE (X25519, HKDF-SHA256, ChaCha20Poly1305, info LINK, aad link_id).
+message LinkOpen { bytes link_id = 1; bytes device_id = 2; string device_name = 3; Platform platform = 4; }
+message LinkOpened { int64 expires_at = 1; }
+message LinkPayload {
+  repeated string addresses = 1;
+  string org = 2;
+  bytes server_key = 3;
+  bytes link_id = 4;
+  bytes hpke_key = 5;
+  bytes device_id = 6;
+  string device_name = 7;
+}
+message SealedBox { bytes enc = 1; bytes ciphertext = 2; }
+message LinkBundle { bytes account_secret = 1; bytes user_id = 2; string username = 3; bytes org_id = 4; }
+message LinkOffer { bytes link_id = 1; DeviceCert device = 2; SealedBox bundle = 3; }  // reply: Device
+message LinkOffered { bytes link_id = 1; SealedBox bundle = 2; }                      // push to the new device
+
+// MLS KeyPackages (RFC 9420), each claimed once.
+message UploadKeyPackages { repeated bytes key_packages = 1; }  // at most 100, 16 KiB each. Reply: KeyPackageCount
+message KeyPackageCount { uint32 count = 1; }
+message ClaimKeyPackages { bytes conversation_id = 1; repeated bytes device_ids = 2; }
+message ClaimedKeyPackages {
+  message One { bytes device_id = 1; bytes key_package = 2; }
+  repeated One packages = 1;  // a device with none left is missing
+}

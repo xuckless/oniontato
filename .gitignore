@@ -37,3 +37,9 @@ build/
 .flutter-plugins
 .flutter-plugins-dependencies
 coverage/
+/target/
+
+# Rust rewrite
+target/
+*.sqlite
+*.sqlite-*

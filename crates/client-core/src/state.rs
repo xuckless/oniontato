@@ -1,0 +1,327 @@
+//! What the interface draws. Immutable from outside: only the reducer makes a new one.
+
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
+
+use crate::{AccountId, Id};
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AppState {
+    /// Orgs joined, in the band's order.
+    pub accounts: Vec<Arc<Account>>,
+    pub route: Route,
+    pub join: Join,
+    pub link: Link,
+    /// The one call this device is in, or that rings.
+    pub call: Option<Call>,
+    pub notices: Vec<Notice>,
+    pub settings: LocalSettings,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Route {
+    /// Nothing joined yet, or "+" in the band.
+    #[default]
+    Welcome,
+    Org { account: AccountId, page: OrgPage },
+    AppSettings,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum OrgPage {
+    /// The list, with nothing chosen.
+    #[default]
+    Home,
+    Conversation(Id),
+    Profile(Id),
+    People,
+    Devices,
+    Invites,
+    /// Admins: the policy form.
+    OrgSettings,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Join {
+    #[default]
+    Idle,
+    /// A link was read: what it leads to.
+    Preview { link: String, org_name: String, address: String },
+    Working,
+    Failed { message: String },
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Link {
+    #[default]
+    Idle,
+    /// This new device waits: show `code` as a QR and as text.
+    Showing { code: String, expires_at: i64 },
+    /// This device was given a code: ask before approving.
+    Confirm { account: AccountId, code: String, device_name: String },
+    Working,
+    Done,
+    Failed { message: String },
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Account {
+    pub id: AccountId,
+    pub org_name: String,
+    pub org_slug: String,
+    pub org_icon: Option<Arc<[u8]>>,
+    pub address: String,
+    pub connection: Connection,
+    pub me: Id,
+    pub members: BTreeMap<Id, Member>,
+    pub conversations: Vec<Conversation>,
+    /// Loaded ones only.
+    pub timelines: BTreeMap<Id, Arc<Timeline>>,
+    pub devices: Vec<Device>,
+    pub invites: Vec<Invite>,
+    /// The link made last, shown once.
+    pub new_invite_link: Option<String>,
+    /// Values by `oniontato-policy` key.
+    pub policy: Arc<oniontato_policy::Policy>,
+    pub search: Search,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Connection {
+    #[default]
+    Offline,
+    Connecting,
+    Online,
+    /// Won't be tried again by itself: signed out elsewhere, suspended, too old, or the server's key changed.
+    Refused { message: String },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Role {
+    Guest,
+    #[default]
+    Member,
+    Moderator,
+    Admin,
+    Owner,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Member {
+    pub id: Id,
+    pub username: String,
+    pub display_name: String,
+    pub role: Role,
+    pub online: bool,
+    pub last_seen_at: i64,
+    pub avatar: Option<Arc<[u8]>>,
+    pub suspended: bool,
+    /// Compared by the person, out of band.
+    pub verified: bool,
+    /// Their account key is not the one we knew.
+    pub key_changed: bool,
+    /// 60 digits; filled when their profile is open.
+    pub safety_number: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ConversationKind {
+    #[default]
+    Direct,
+    Group,
+    Channel,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Conversation {
+    pub id: Id,
+    pub kind: ConversationKind,
+    /// The server can read it. Always shown in the header.
+    pub server_readable: bool,
+    /// For a direct one, the other person's name.
+    pub title: String,
+    pub topic: String,
+    pub private: bool,
+    pub announcement: bool,
+    pub members: Vec<Id>,
+    pub joined: bool,
+    pub my_role: Role,
+    pub unread: u32,
+    pub mentions: u32,
+    pub muted: bool,
+    pub last_message: Option<Preview>,
+    pub typing: Vec<Id>,
+    pub disappear_after_ms: i64,
+    /// E2EE, but nobody has added this device to the group yet: sending waits.
+    pub waiting_for_keys: bool,
+    pub active_call: Option<Id>,
+    pub draft: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Preview {
+    pub sender: Id,
+    pub text: String,
+    pub sent_at: i64,
+}
+
+/// Oldest first.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Timeline {
+    pub messages: Vec<Message>,
+    pub has_older: bool,
+    pub loading_older: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Message {
+    /// Stable from the moment it is written.
+    pub key: Id,
+    /// 0 until the server has it.
+    pub seq: u64,
+    pub sender: Id,
+    pub sent_at: i64,
+    pub body: Body,
+    pub reply_to: Option<u64>,
+    pub edited: bool,
+    /// Emoji, and who.
+    pub reactions: Vec<(String, Vec<Id>)>,
+    pub delivery: Delivery,
+    pub disappears_at: Option<i64>,
+    pub mentions_me: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Body {
+    /// Markdown, and files.
+    Text { text: String, files: Vec<File> },
+    Deleted,
+    Call { video: bool, duration_ms: i64, missed: bool },
+    /// "Ana joined"
+    Note(String),
+    /// Could not be decrypted.
+    Unreadable,
+}
+
+impl Default for Body {
+    fn default() -> Self {
+        Self::Text { text: String::new(), files: Vec::new() }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct File {
+    pub id: Id,
+    pub name: String,
+    pub mime: String,
+    pub size: u64,
+    pub width: u32,
+    pub height: u32,
+    pub thumbnail: Option<Arc<[u8]>>,
+    pub transfer: Transfer,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Transfer {
+    #[default]
+    Remote,
+    /// 0 to 1, either way.
+    Running(f32),
+    Local(PathBuf),
+    Expired,
+    Failed(String),
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Delivery {
+    Sending,
+    #[default]
+    Sent,
+    /// Everyone else has read it.
+    Read,
+    /// In plain words; it can be sent again.
+    Failed(String),
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Device {
+    pub id: Vec<u8>,
+    pub name: String,
+    pub created_at: i64,
+    pub last_seen_at: i64,
+    pub current: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Invite {
+    pub id: Id,
+    pub created_by: String,
+    pub expires_at: i64,
+    pub uses_left: u32,
+    pub role: Role,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Search {
+    pub query: String,
+    pub members: Vec<Id>,
+    /// Conversation, message key, and the text around the match.
+    pub messages: Vec<(Id, Id, String)>,
+    pub running: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Call {
+    pub account: AccountId,
+    pub conversation: Id,
+    pub id: Id,
+    pub phase: CallPhase,
+    pub video: bool,
+    pub microphone: bool,
+    pub camera: bool,
+    pub screen: bool,
+    pub peers: Vec<CallPeer>,
+    pub started_at: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CallPhase {
+    RingingIn,
+    RingingOut,
+    Connecting,
+    Active,
+    Failed(String),
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CallPeer {
+    pub user: Id,
+    pub device: Vec<u8>,
+    pub connected: bool,
+    pub microphone: bool,
+    pub camera: bool,
+    pub screen: bool,
+    pub speaking: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Notice {
+    pub id: u64,
+    pub text: String,
+    pub problem: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Privacy {
+    #[default]
+    Standard,
+    /// Calls always go through the server; no previews, no automatic downloads.
+    Private,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LocalSettings {
+    pub privacy: Privacy,
+    pub notifications_show_text: bool,
+    pub read_receipts: bool,
+    pub device_name: String,
+}

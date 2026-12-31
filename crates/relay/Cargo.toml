@@ -1,0 +1,15 @@
+[package]
+name = "oniontato-relay"
+description = "The Oniontato relay: gives home servers a public HTTPS address without reading their traffic."
+license = "AGPL-3.0-only"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+oniontato-tunnel.workspace = true

@@ -1,0 +1,5 @@
+# The version Parallax 0.12 is built with. Move both together.
+[toolchain]
+channel = "1.100.0"
+profile = "minimal"
+components = ["rustfmt", "clippy", "rust-src"]

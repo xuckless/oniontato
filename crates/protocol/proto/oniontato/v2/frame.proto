@@ -1,0 +1,92 @@
+syntax = "proto3";
+package oniontato.v2;
+import "oniontato/v2/common.proto";
+import "oniontato/v2/account.proto";
+import "oniontato/v2/conversation.proto";
+
+// One binary WebSocket message is one frame. The client picks request_id (non-zero, growing per socket); exactly one
+// ServerFrame answers with the same id: the reply named beside the request, or Error. Pushes have request_id 0.
+message ClientFrame {
+  uint64 request_id = 1;
+  oneof body {
+    Ping ping = 2;
+    Hello hello = 3;
+    // After Challenge
+    Authenticate authenticate = 10;
+    ResumeSession resume = 11;
+    Register register = 12;
+    LinkOpen link_open = 13;
+    // Signed in
+    ListMembers list_members = 20;
+    GetAvatar get_avatar = 21;
+    UpdateProfile update_profile = 22;
+    SetRole set_role = 23;
+    Moderate moderate = 24;
+    CreateInvite create_invite = 25;
+    ListInvites list_invites = 26;
+    RevokeInvite revoke_invite = 27;
+    SetPolicy set_policy = 28;
+    ListDevices list_devices = 30;
+    RevokeDevice revoke_device = 31;
+    SignOut sign_out = 32;
+    LinkOffer link_offer = 33;
+    UploadKeyPackages upload_key_packages = 34;
+    ClaimKeyPackages claim_key_packages = 35;
+    ListConversations list_conversations = 40;
+    CreateConversation create_conversation = 41;
+    UpdateConversation update_conversation = 42;
+    ChangeMembers change_members = 43;
+    JoinChannel join_channel = 44;
+    LeaveConversation leave_conversation = 45;
+    DeleteConversation delete_conversation = 46;
+    GetConversationDevices get_conversation_devices = 47;
+    SendCommit send_commit = 50;
+    SendMessage send_message = 51;
+    RemoveMessage remove_message = 52;
+    GetHistory get_history = 53;
+    SearchHistory search_history = 54;
+    AckEvents ack_events = 55;
+    Typing typing = 56;
+    CreateFile create_file = 60;
+    FinishFile finish_file = 61;
+    StartCall start_call = 70;
+    JoinCall join_call = 71;
+    LeaveCall leave_call = 72;
+    CallSignal call_signal = 73;
+  }
+}
+message ServerFrame {
+  uint64 request_id = 1;
+  oneof body {
+    Error error = 2;
+    Ack ack = 3;
+    Pong pong = 4;
+    Challenge challenge = 5;
+    Session session = 10;
+    LinkOpened link_opened = 11;
+    LinkOffered link_offered = 12;   // push
+    Members members = 20;
+    Member member = 21;              // reply; also a push when someone changes, joins, or goes on or offline
+    bytes member_removed = 22;       // push
+    Avatar avatar = 23;
+    Invite invite = 24;
+    Invites invites = 25;
+    Policy policy = 26;              // reply and push
+    Devices devices = 30;
+    Device device = 31;
+    bytes device_revoked = 32;       // push to that device; the socket then closes
+    KeyPackageCount key_package_count = 33;  // reply; also a push when few are left
+    ClaimedKeyPackages claimed_key_packages = 34;
+    Conversations conversations = 40;
+    Conversation conversation = 41;
+    ConversationDevices conversation_devices = 42;
+    CommitAccepted commit_accepted = 50;
+    MessageAccepted message_accepted = 51;
+    History history = 52;
+    Events events = 53;              // push
+    Typing typing = 54;              // push
+    FileCreated file_created = 60;
+    Call call = 70;                  // reply; also a push when it starts, changes or ends
+    CallSignal call_signal = 71;     // push
+  }
+}

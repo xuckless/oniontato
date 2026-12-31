@@ -1,0 +1,20 @@
+[package]
+name = "oniontato-protocol"
+description = "The Oniontato wire protocol: protobuf messages and shared constants."
+license = "Apache-2.0"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes.workspace = true
+prost.workspace = true
+
+[build-dependencies]
+prost-build = "0.14"
+protox = "0.9"

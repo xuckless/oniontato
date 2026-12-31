@@ -314,7 +314,7 @@ fn built_server() -> PathBuf {
 }
 
 /// A server's data folder that listens on ports of its own, on this computer only.
-fn own_folder() -> (TempDir, Here, u16) {
+fn own_folder(program: &Path) -> (TempDir, Here, u16) {
     let folder = TempDir::new().expect("a folder");
     let port = TcpListener::bind("127.0.0.1:0")
         .and_then(|free| free.local_addr())
@@ -341,7 +341,7 @@ fn own_folder() -> (TempDir, Here, u16) {
     });
     std::fs::write(data.join("server.json"), config.to_string()).expect("written");
     let here = Here {
-        program: built_server(),
+        program: program.to_owned(),
         data,
     };
     (folder, here, port)
@@ -369,9 +369,16 @@ fn up(dashboard: &Dashboard) -> bool {
     matches!(dashboard.link, Link::Up { .. })
 }
 
+/// One test for both, so that the server is built once.
 #[gpui::test]
-fn the_dashboard_keeps_a_real_server(cx: &mut TestAppContext) {
-    let (_folder, here, port) = own_folder();
+fn a_real_server_is_kept_and_does_not_outlive_its_keeper(cx: &mut TestAppContext) {
+    let program = built_server();
+    the_dashboard_keeps_it(&program, cx);
+    it_does_not_outlive_its_keeper(&program);
+}
+
+fn the_dashboard_keeps_it(program: &Path, cx: &mut TestAppContext) {
+    let (_folder, here, port) = own_folder(program);
     let kept = here.clone();
     let dashboard = cx.new(|cx| Dashboard::new(Ok(kept), cx));
     assert!(!listening(port), "nothing runs before it was ever set up");
@@ -408,11 +415,10 @@ fn a_server_that_ends_by_itself_is_told_with_the_end_of_its_log(cx: &mut TestApp
 }
 
 /// A dashboard that dies can't stop anything: the server notices that the pipe to it has closed.
-#[test]
-fn a_server_kept_as_a_child_does_not_outlive_its_keeper() {
+fn it_does_not_outlive_its_keeper(program: &Path) {
     // The flag, and whether closing the server's input ends it.
     for (flag, ends) in [(Some("--until-stdin-closes"), true), (None, false)] {
-        let (_folder, here, port) = own_folder();
+        let (_folder, here, port) = own_folder(program);
         let spawned = here
             .command("serve")
             .args(flag)

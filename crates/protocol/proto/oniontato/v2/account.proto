@@ -6,10 +6,11 @@ import "oniontato/v2/common.proto";
 
 // Always the first client frame. Reply: Challenge.
 message Hello {
-  uint32 protocol_version = 1;
+  uint32 protocol_version = 1;  // the newest the app speaks
   string org = 2;          // org slug
   bytes client_nonce = 3;  // 32 random bytes
   string address = 4;      // the origin the app dialled, as it has it: signed back, only if it is one of the server's
+  uint32 min_protocol_version = 5;  // the oldest the app speaks; 0: only protocol_version
 }
 message Challenge {
   bytes server_nonce = 1;
@@ -20,6 +21,9 @@ message Challenge {
   int64 server_time = 6;
   OrgInfo org = 7;
   string min_client_version = 8;  // "1.2.0"; empty: any. Only then does the app say its own when signing in
+  // The server's range, both under the signature, as the app's is. Both ends use the highest they share.
+  uint32 min_protocol_version = 9;
+  uint32 protocol_version = 10;
 }
 message OrgInfo {
   bytes org_id = 1;

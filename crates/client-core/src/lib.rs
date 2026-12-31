@@ -27,7 +27,7 @@ pub use action::Action;
 pub use client::{Client, ClientConfig, MediaEvents, MediaFactory};
 pub use state::AppState;
 #[cfg(feature = "test-roots")]
-pub use trust::{set_test_clock, trust_test_root};
+pub use trust::{set_test_clock, set_test_versions, trust_test_root};
 
 /// 16 random bytes: a user, conversation, file or call.
 #[derive(

@@ -13,8 +13,8 @@ use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{KeyInit, XChaCha20Poly1305, XNonce};
 use oniontato_admin_api::BackupRow;
 
-use crate::Error;
 use crate::app::{App, hex, random, secret_file, unhex};
+use crate::{Error, db};
 
 const PREFIX: &str = "oniontato-";
 const SUFFIX: &str = ".backup";
@@ -459,6 +459,14 @@ pub fn clean_up(app: &App) -> Result<(), Error> {
 
 /// Makes the backup the schedule asks for, if one is due. 0 hours turns the schedule off.
 pub async fn run_if_due(app: &App) -> Result<(), Error> {
+    // The copies made before updates hold what was deleted since: none stays longer than members are told backups do.
+    let told = i64::from(crate::jobs::keeps(&app.cfg).backup_hours) * oniontato_policy::HOUR_MS;
+    let longest = match told {
+        0 => db::COPIES_FOR_MS,
+        told => told.min(db::COPIES_FOR_MS),
+    };
+    let database = Path::new(&app.cfg.data_dir).join(DATABASE);
+    oniontato_schema::expire(&database, db::COPIES, longest, app.now())?;
     let every = i64::from(app.cfg.backup_every_hours) * oniontato_policy::HOUR_MS;
     if every > 0
         && list(app)

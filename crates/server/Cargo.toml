@@ -14,6 +14,7 @@ workspace = true
 [dependencies]
 oniontato-protocol.workspace = true
 oniontato-policy.workspace = true
+oniontato-schema.workspace = true
 oniontato-admin-api.workspace = true
 oniontato-tunnel.workspace = true
 async-trait.workspace = true

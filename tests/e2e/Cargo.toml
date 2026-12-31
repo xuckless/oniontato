@@ -14,6 +14,7 @@ unsafe_code = "deny"
 [dev-dependencies]
 oniontato-client-core = { workspace = true, features = ["test-roots"] }
 oniontato-policy.workspace = true
+oniontato-schema.workspace = true
 oniontato-relay.workspace = true
 oniontato-tunnel.workspace = true
 rcgen.workspace = true

@@ -289,9 +289,9 @@ pub(crate) fn sweep(dir: &Path, key: &[u8; 32], listed: &[AccountId]) -> Result<
             .map(|id| AccountId(id.to_be_bytes()))
             .filter(|account| !listed.contains(account));
         if let Some(account) = account
-            && Db::open(&database(dir, account), key)?
-                .read(Table::Meta, b"account")?
-                .is_none()
+            // One that can't be opened, say from a newer app, is left alone.
+            && let Ok(db) = Db::open(&database(dir, account), key)
+            && db.read(Table::Meta, b"account")?.is_none()
         {
             remove(dir, account);
         }
@@ -374,9 +374,10 @@ fn introduce(
 /// Deletes an account's database and its journal.
 pub(crate) fn remove(dir: &Path, account: AccountId) {
     let path = database(dir, account);
-    // Its downloads go with it; there may be none.
+    // Its downloads and the copies made before updates go with it; there may be none.
     let _ = std::fs::remove_dir_all(crate::features::files::folder(dir, account));
-    for suffix in ["", "-wal", "-shm"] {
+    let _ = std::fs::remove_dir_all(oniontato_schema::folder(&path));
+    for suffix in ["", "-wal", "-shm", ".lock"] {
         let mut file = path.clone().into_os_string();
         file.push(suffix);
         if let Err(error) = std::fs::remove_file(file)

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use oniontato_policy::{HOUR_MS, Policy, keys, version};
-use oniontato_protocol::{self as protocol, ErrorCode, PROTOCOL_VERSION, Role, context, sign};
+use oniontato_protocol::{self as protocol, ErrorCode, Role, Versions, context, sign};
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
@@ -94,12 +94,9 @@ pub(crate) async fn hello(
     CertHash(tls): CertHash,
 ) -> Result<(Greeting, protocol::Challenge), Error> {
     app.rate("hello", &subject(address), app.limits.rates.hello)?;
-    if req.protocol_version != PROTOCOL_VERSION {
-        return Err(Error::new(
-            ErrorCode::Version,
-            "This server speaks another version of Oniontato. Update the app or the server.",
-        ));
-    }
+    let offered = Versions::said(req.min_protocol_version, req.protocol_version);
+    Versions::agree(offered, app.versions)
+        .map_err(|older| Error::new(ErrorCode::Version, older.advice()))?;
     let client_nonce: [u8; 32] = req
         .client_nonce
         .as_ref()
@@ -123,11 +120,13 @@ pub(crate) async fn hello(
         client_nonce,
         server_nonce: random()?,
     };
-    let signed: [&[u8]; 5] = [
+    let versions = Versions::signed(offered, app.versions);
+    let signed: [&[u8]; 6] = [
         &greeting.client_nonce,
         &greeting.server_nonce,
         &greeting.org,
         &tls,
+        &versions,
         req.address.as_bytes(),
     ];
     let signature = app
@@ -147,6 +146,8 @@ pub(crate) async fn hello(
         server_time: app.now(),
         org: Some(org.info(&policy)),
         min_client_version: policy.text(keys::SECURITY_MIN_CLIENT_VERSION),
+        min_protocol_version: app.versions.min,
+        protocol_version: app.versions.max,
     };
     Ok((greeting, challenge))
 }

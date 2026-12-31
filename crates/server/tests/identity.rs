@@ -15,7 +15,8 @@ use oniontato_protocol::client_frame::Body as Ask;
 use oniontato_protocol::prost::Message as _;
 use oniontato_protocol::server_frame::Body;
 use oniontato_protocol::{
-    self as protocol, ErrorCode, ModerationAction, PROTOCOL_VERSION, Role, context, sign,
+    self as protocol, ErrorCode, ModerationAction, PROTOCOL_VERSION, Role, VERSIONS, Versions,
+    context, sign,
 };
 use oniontato_server::app::random;
 use oniontato_server::config::Config;
@@ -298,6 +299,7 @@ impl Sock {
             protocol_version: PROTOCOL_VERSION,
             org: org.into(),
             client_nonce: self.client_nonce.to_vec().into(),
+            ..Default::default()
         }))
         .await
     }
@@ -2398,11 +2400,15 @@ async fn a_server_signs_only_its_own_addresses() {
         assert!(signed, "{address}");
         let parts = |at: &'static str| {
             let tls = [0; 32];
+            // The app of this test names only its newest version.
+            let spoke = Versions::said(0, PROTOCOL_VERSION);
+            let versions = Versions::signed(spoke, VERSIONS);
             [
                 &sock.client_nonce[..],
                 &c.server_nonce,
                 &c.org_id,
                 &tls,
+                &versions,
                 at.as_bytes(),
             ]
             .concat()

@@ -1,27 +1,56 @@
 //! One SQLite file (WAL), one connection, used from the blocking pool. `write` is one transaction.
+//!
+//! Opening brings an older database up to date (see `oniontato_schema`): copied first, and on trial until the server
+//! has checked itself, before anyone is let in.
 
+use std::fs::File;
 use std::path::Path;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use oniontato_schema::{DAY_MS, Opened, Schema, Trial};
 use rusqlite::Connection;
 
 use crate::Error;
+use crate::app::system_ms;
 
-/// Applied once, in order, when the database is new. Raise `SCHEMA_VERSION` and add a step to change it later.
-const SCHEMA: [&str; 2] = [
-    include_str!("schema/base.sql"),
-    include_str!("schema/messaging.sql"),
-];
-const SCHEMA_VERSION: i64 = 1;
+/// The schema, one step for each version of it. Released steps never change: add one.
+pub const STEPS: [(i64, &str); 1] = [(
+    1,
+    concat!(
+        include_str!("schema/base.sql"),
+        include_str!("schema/messaging.sql")
+    ),
+)];
+/// Copies made before updates that stay, and for how long at most.
+pub(crate) const COPIES: usize = 2;
+pub(crate) const COPIES_FOR_MS: i64 = 7 * DAY_MS;
+
+/// What holds the file while it is open.
+enum Held {
+    /// In memory, or closed.
+    Nothing,
+    Ready(#[allow(dead_code)] File),
+    OnTrial(Trial),
+}
 
 #[derive(Clone)]
 pub struct Db {
     conn: Arc<Mutex<Connection>>,
+    held: Arc<Mutex<Held>>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Db {
     /// Opens or makes the database at `path`, readable by its owner only.
     pub fn open(path: &Path) -> Result<Self, Error> {
+        Self::open_with(path, &STEPS)
+    }
+
+    /// [`Db::open`] as a server with these steps would: for tests of updates.
+    pub fn open_with(path: &Path, steps: &[(i64, &str)]) -> Result<Self, Error> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -31,16 +60,30 @@ impl Db {
                 .mode(0o600)
                 .open(path)?;
         }
+        let schema = Schema {
+            steps,
+            program: env!("CARGO_PKG_VERSION"),
+            beside: &[crate::config::FILE],
+            keep: COPIES,
+            keep_ms: COPIES_FOR_MS,
+        };
+        let opened = oniontato_schema::open(path, &schema, system_ms())?;
+        let held = match opened {
+            Opened::Ready(file) => Held::Ready(file),
+            Opened::OnTrial(trial) => Held::OnTrial(trial),
+        };
         let conn = Connection::open(path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
-        Self::prepare(conn)
+        Self::prepare(conn, held)
     }
 
     pub fn open_in_memory() -> Result<Self, Error> {
-        Self::prepare(Connection::open_in_memory()?)
+        let mut conn = Connection::open_in_memory()?;
+        oniontato_schema::migrate(&mut conn, &STEPS)?;
+        Self::prepare(conn, Held::Nothing)
     }
 
-    fn prepare(mut conn: Connection) -> Result<Self, Error> {
+    fn prepare(conn: Connection, held: Held) -> Result<Self, Error> {
         conn.pragma_update(None, "foreign_keys", true)?;
         // What was answered must be on the disk when the power goes: FULL syncs the log at every commit, and on
         // macOS only a full sync gets it past the drive's own cache.
@@ -49,21 +92,43 @@ impl Db {
         conn.pragma_update(None, "checkpoint_fullfsync", true)?;
         conn.pragma_update(None, "secure_delete", true)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if version > SCHEMA_VERSION {
-            return Err(Error::internal("the database was made by a newer server"));
-        }
-        if version == 0 {
-            let tx = conn.transaction()?;
-            for step in SCHEMA {
-                tx.execute_batch(step)?;
-            }
-            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-            tx.commit()?;
-        }
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            held: Arc::new(Mutex::new(held)),
         })
+    }
+
+    /// Lets another open the file for an update, as the death of this process would: for tests, which crash a server
+    /// whose memory stays.
+    pub fn let_go(&self) {
+        *lock(&self.held) = Held::Nothing;
+    }
+
+    /// The update waiting to be judged, if opening made one. Judge it with [`Db::passed`] or [`Db::failed`].
+    pub(crate) fn trial(&self) -> Option<Trial> {
+        let mut held = lock(&self.held);
+        match std::mem::replace(&mut *held, Held::Nothing) {
+            Held::OnTrial(trial) => Some(trial),
+            other => {
+                *held = other;
+                None
+            }
+        }
+    }
+
+    pub(crate) fn passed(&self, trial: Trial) -> Result<(), Error> {
+        *lock(&self.held) = Held::Ready(trial.passed()?);
+        Ok(())
+    }
+
+    /// Closes the database, for every clone, and puts back what was there before the update.
+    pub(crate) fn failed(&self, trial: Trial, why: Error) -> Error {
+        match Connection::open_in_memory() {
+            Ok(empty) => *lock(&self.conn) = empty,
+            // Without closing it nothing may be put back; the next start does it.
+            Err(_) => return why,
+        }
+        trial.failed(why).into()
     }
 
     pub async fn read<T: Send + 'static>(
@@ -71,7 +136,7 @@ impl Db {
         f: impl FnOnce(&Connection) -> Result<T, Error> + Send + 'static,
     ) -> Result<T, Error> {
         let conn = Arc::clone(&self.conn);
-        tokio::task::spawn_blocking(move || f(&conn.lock().unwrap_or_else(PoisonError::into_inner)))
+        tokio::task::spawn_blocking(move || f(&lock(&conn)))
             .await
             .map_err(Error::internal)?
     }
@@ -89,7 +154,7 @@ impl Db {
     ) -> Result<T, Error> {
         let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
-            let mut conn = conn.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut conn = lock(&conn);
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let value = f(&tx)?;
             tx.commit()?;

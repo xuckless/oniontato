@@ -46,6 +46,11 @@ Small throwaway programs, before any porting.
 - Privacy levels in the client.
 - The Oniontato relay: an HTTPS address for orgs without a domain. It passes encrypted traffic through unread.
 - Server registration, limits and blocking for the relay.
+- HTTP/3, for servers on home Wi-Fi, where a lost packet shouldn't hold up everyone. Built on `quinn` and a ready-made
+  WebTransport library, never our own QUIC. TCP stays as the fallback everywhere, since some networks block UDP and most
+  tunnels carry only TCP. In this order:
+  1. Between the home server and the relay, before the relay is hosted. The server only calls out, so its owner opens no port.
+  2. Between the app and the server, for messages and files. The owner forwards one UDP port, or it stays on TCP.
 
 **Done when** an org on a home PC, with no domain and no router changes, works through the relay.
 
@@ -56,6 +61,10 @@ Small throwaway programs, before any porting.
 **Done when** an 8-person call holds up on a home connection, or the limit is lowered to what does.
 
 ## 7. Version 1.0
+- One command in a terminal installs the client or the server: `install.sh` for macOS and Linux, `install.ps1` for Windows.
+  No signed binaries needed, so this comes first, with the alpha. The script checks each download against a signed list
+  of checksums, needs no administrator rights, and can also update and uninstall.
+- A download page on GitHub Pages, until there is a domain.
 - Signed installers and updates; reproducible builds, so anyone can check a download against the source.
 - Open specification 1.0, test vectors and a conformance suite for other people's clients.
 - An outside security review if we can get one, and a written threat model.

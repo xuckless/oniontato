@@ -235,10 +235,13 @@ async fn a_receipt_covers_more_than_one_page() {
     let direct = ann.direct("ben").await;
     ben.enters(direct).await;
     let first = ann.says(direct, "0").await;
-    for i in 1..=220 {
-        ann.person.say(ann.account, direct, &i.to_string());
+    // More than a page of 200, waiting for each batch to arrive rather than for all of them at once.
+    for batch in (1..=220).collect::<Vec<u32>>().chunks(20) {
+        for i in batch {
+            ann.person.say(ann.account, direct, &i.to_string());
+        }
+        ben.reads(direct, &batch[batch.len() - 1].to_string()).await;
     }
-    ben.reads(direct, "220").await;
     ben.act(OrgAction::MarkRead(direct));
     ann.finds(direct, "the first message read", |m| {
         m.key == first.key && m.delivery == Delivery::Read
@@ -1331,17 +1334,18 @@ async fn crashes_and_restarts_lose_and_repeat_nothing() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "passes alone; under load another member's commit can win, so no answer is lost and the test proves nothing"]
 async fn a_lost_answer_changes_nothing() {
     let server = Server::start().await;
     let owner = server.org("home").await;
     let proxy = Proxy::start(&server).await;
     let ann = Seat::new("ann", proxy.through(&owner)).await;
-    let ben = Seat::new("ben", server.invite("home").await).await;
+    let mut ben = Seat::new("ben", server.invite("home").await).await;
     let cat = Seat::new("cat", server.invite("home").await).await;
     let group = ann.makes("trio", None, &["ben"]).await;
     ben.enters(group).await;
     ann.says(group, "first").await;
+    // With Ben's app closed, only Ann can commit: Cat has no keys yet.
+    ben.person.stop();
 
     // The commit that adds Cat wins, but Ann never hears so. Until she is back, Ben goes on without her: he says
     // something and changes the group once more.
@@ -1358,6 +1362,8 @@ async fn a_lost_answer_changes_nothing() {
         remove: vec![],
     });
     cat.enters(group).await;
+    ben.person.start();
+    ben.enters(group).await;
     ben.sees("cat", |a| {
         (a.conversations
             .iter()

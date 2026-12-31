@@ -92,6 +92,7 @@ pub(crate) struct Ctx {
     pub sending: tokio::sync::Mutex<()>,
     /// The call this account rings with or is in.
     pub call: tokio::sync::Mutex<Option<crate::features::calls::Live>>,
+    pub transfers: crate::features::files::Transfers,
 }
 
 impl Ctx {

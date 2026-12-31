@@ -268,19 +268,19 @@ settings! {
         Kind::Number { min: 0, max: 3650, unit: Unit::Days }, DefaultValue::Number(30);
     FILES_ALLOWED_TYPES = "files.allowed_types", Files, ServerWhenReadable, false,
         "Allowed file types",
-        "Only these file extensions are accepted, separated by commas; empty allows all.",
+        "In server-readable channels, only these file extensions are accepted, separated by commas; empty allows all.",
         Kind::Text { max_chars: 2000 }, DefaultValue::Text("");
     FILES_BLOCKED_TYPES = "files.blocked_types", Files, ServerWhenReadable, false,
         "Blocked file types",
-        "These file extensions are refused, separated by commas.",
+        "These file extensions are refused in server-readable channels, separated by commas.",
         Kind::Text { max_chars: 2000 }, DefaultValue::Text("");
     FILES_STRIP_LOCATION = "files.strip_location", Files, Client, false,
         "Remove photo location",
-        "Apps remove location data from photos before sending.",
+        "Apps remove where it was taken from JPEG, PNG, WebP and HEIC pictures and MP4 and MOV videos before sending.",
         Kind::Flag, DefaultValue::Flag(true);
     FILES_MEDIA_QUALITY = "files.media_quality", Files, Client, false,
-        "Image and video quality cap",
-        "How much apps shrink pictures and videos before sending.",
+        "Picture quality cap",
+        "How much apps shrink pictures before sending. Videos are sent as they are.",
         Kind::Choice(QUALITY), DefaultValue::Text("original");
     FILES_AUTO_DOWNLOAD_MAX_BYTES = "files.auto_download_max_bytes", Files, Client, false,
         "Automatic download limit",
@@ -516,7 +516,7 @@ settings! {
         Kind::Number { min: 0, max: 720, unit: Unit::Hours }, DefaultValue::Number(24);
     SERVER_BACKUP_KEEP = "server.backup_keep", Server, Server, false,
         "Backups kept",
-        "How many backups are kept before the oldest is deleted.",
+        "How many backups are kept before the oldest is deleted. What an org has deleted or let expire stays in them until then: with a daily backup and 7 kept, up to a week.",
         Kind::Number { min: 1, max: 365, unit: Unit::Count }, DefaultValue::Number(7);
     SERVER_BACKUP_ENCRYPTED = "server.backup_encrypted", Server, Server, false,
         "Encrypt backups",

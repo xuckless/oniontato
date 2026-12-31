@@ -121,6 +121,15 @@ pub enum OrgAction {
         message: Id,
         file: Id,
     },
+    /// Stops the upload of an unsent message's files; `Retry` takes it up again, `Delete` drops the message.
+    CancelUpload {
+        conversation: Id,
+        message: Id,
+    },
+    /// Saves a copy of what the server holds about one's account.
+    ExportAccount(PathBuf),
+    /// Leaves the org for good: the server erases one's data, this device wipes its own.
+    DeleteAccount,
 
     // People
     UpdateProfile {

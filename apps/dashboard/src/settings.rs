@@ -47,7 +47,7 @@ pub const WAYS_IN: [&str; 6] = [
     "Cloudflare Tunnel or ngrok: enter the https:// address it gives. Nothing else, when it runs on this computer. Cloudflare Access or a bot check in front of it blocks the app.",
     "Tailscale on its own: enter http://your-computer.your-tailnet.ts.net:8443, with the port this server listens on.",
     "Tailscale serve or funnel: enter the https://….ts.net address it prints.",
-    "Caddy or nginx here: enter your https:// name. nginx must be told to set X-Forwarded-For and Host, or it looks like this computer.",
+    "Caddy or nginx here: enter your https:// name. nginx must be told to set X-Forwarded-For and Host and to take 2 MB uploads, or it looks like this computer and refuses files.",
     "A proxy in a container or on another computer: also enter its IP address as the proxy.",
 ];
 

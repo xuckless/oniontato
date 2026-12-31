@@ -46,8 +46,47 @@ host name in the TLS handshake and passes the encrypted bytes on; the certificat
 Whoever controls the domain could in theory issue themselves another certificate, so invite links also carry the server's
 own key and clients check it. The relay does see IP addresses, times and sizes.
 
-An invite link can list several addresses for one server (domain, relay). The client tries them in
-order.
+An invite link can list several addresses for one server (domain, the owner's own, relay). The client tries them in
+order. A signed-in app is told where the server is reached now, keeps the new addresses ahead of the old ones and falls
+back on those. An app that was away while every address it knows stopped working can't find the server again by itself.
+
+### Behind your own tunnel or proxy
+
+The owner enters the address people use (`public_origins`). `https://` anywhere; `http://` only for this computer and a
+tailnet (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`, `*.ts.net`). Apps hold every address to the same rule.
+
+| Way in | Enter | Chat, files | Calls | Who besides the org can see what passes |
+|---|---|---|---|---|
+| Cloudflare Tunnel | its `https://` address | yes | only where devices reach each other | Cloudflare, which ends TLS |
+| ngrok, `https` endpoint | its `https://` address | yes | only where devices reach each other | ngrok, which ends TLS |
+| Tailscale, direct | `http://<machine>.<tailnet>.ts.net:8443` | yes | yes, to those on the tailnet | nobody: the tailnet is encrypted end to end |
+| Tailscale `serve` | the `https://….ts.net` address | yes | yes without a `domain` set, the call port being reached over the tailnet | nobody: TLS ends on the server's computer |
+| Tailscale `funnel` | the `https://….ts.net` address | yes | only where devices reach each other | nobody reads it: TLS ends on the server's computer |
+| Caddy, nginx | your `https://` name | yes | yes if UDP `call_port` also reaches the server | whoever runs the proxy |
+
+"Only where devices reach each other": an HTTP tunnel carries no UDP, so there is no STUN or TURN. Devices on one
+network or with public addresses connect; most pairs behind two home routers don't. A call the org or a person routes
+through the server doesn't connect.
+
+**What a provider that ends TLS sees** (Cloudflare, ngrok, a proxy someone else runs): who connects from where and when,
+sizes, names, topics, profiles, everything in server-readable channels, invite codes and session tokens. With a token
+or a code it can do what that member or invitee could. It can't read end-to-end encrypted content, and it can't pass for
+the server, whose key the apps hold. Cloudflare Access, a bot challenge or any sign-in page in front of the address
+blocks the app.
+
+**Who a visitor is.** A proxy on the server's computer is recognised by the forwarding headers it adds; one elsewhere (a
+container) only if the owner names its IP (`proxy`). Only the last `X-Forwarded-For` entry counts. Visitors through a
+proxy never reach the admin API, and the server signs no certificate for them. Two things are the owner's to get right:
+
+- The proxy must add `X-Forwarded-For`. One that passes a visitor's own header on unchanged lets the visitor choose the
+  address the limits and address lists go by; one that adds nothing makes everyone this computer to them.
+- nginx by default does both wrong and refuses file parts. It needs `proxy_set_header Host $host;`,
+  `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`, the WebSocket `Upgrade` and `Connection` headers with
+  `proxy_http_version 1.1;`, and `client_max_body_size 2m;`.
+
+**The certificate check is weaker with a proxy.** A directly connected app refuses a certificate the server didn't sign
+for. For a proxied connection the server signs none, so whoever holds another certificate the app trusts for one of the
+server's names can relay the app through the proxy unnoticed. They see what a provider above sees.
 
 ## Calls
 

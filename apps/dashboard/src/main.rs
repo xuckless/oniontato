@@ -4,6 +4,7 @@ mod api;
 mod computer;
 mod dashboard;
 mod letin;
+mod live;
 #[cfg(test)]
 mod page_tests;
 mod pages;

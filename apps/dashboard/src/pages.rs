@@ -6,7 +6,7 @@ use std::{
 };
 
 use oniontato_admin_api::{
-    Ack, ApiError, BackupKey, BackupRow, ChannelRow, CreatedInvite, CreatedOrg, MemberChange,
+    Ack, ApiError, BackupKey, BackupRow, ChannelRow, CreatedInvite, CreatedOrg, Live, MemberChange,
     MemberRow, ModerationAction, NewChannel, NewInvite, NewOrg, OrgPatch, OrgSummary, PolicyValues,
     Role, ServerConfig, member_change, prost::Message, status::Reach,
 };
@@ -31,6 +31,7 @@ use reqwest::Method;
 use crate::{
     api::Api,
     dashboard::{Dashboard, Data, Job, Load, PAGES, Page, Shown},
+    live::speed,
     server::{Host, Link, LinkEvent, Then},
 };
 
@@ -263,7 +264,7 @@ impl Dashboard {
         body
     }
 
-    fn overview(&self, window: &Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn overview(&self, live: &Live, window: &Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let Link::Up { host, seen } = &self.link else {
             return Vec::new();
         };
@@ -287,6 +288,8 @@ impl Dashboard {
             ("Server key", status.server_key.clone()),
             ("Orgs", seen.orgs.len().to_string()),
             ("Devices online", status.online_devices.to_string()),
+            ("Upload now", speed(live.now.unwrap_or_default().up)),
+            ("Download now", speed(live.now.unwrap_or_default().down)),
             ("Calls now", status.active_calls.to_string()),
             ("Storage used", bytes(status.storage_used)),
             ("Disk free", bytes(status.disk_free)),
@@ -716,8 +719,9 @@ impl Dashboard {
         };
         let slug = self.org().map_or("", |org| &org.slug);
         let body = match data {
-            Data::Live if self.page == Page::Orgs => self.org_list(window, cx),
-            Data::Live => self.overview(window, cx),
+            Data::Link => self.org_list(window, cx),
+            Data::Numbers(live) if self.page == Page::Overview => self.overview(live, window, cx),
+            Data::Numbers(live) => self.live(live, window, cx),
             Data::Members(members) => self.members(slug, members, window, cx),
             Data::Invites(_) => return self.invites(slug, window, cx),
             Data::Channels(channels) => return self.channels(slug, channels, window, cx),

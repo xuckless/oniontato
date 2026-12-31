@@ -473,6 +473,7 @@ pub async fn live(app: &Arc<App>, n: u64) -> Result<Live, Error> {
         storage_used,
         disk_free,
         started_at: app.started_at,
+        uptime_ms: system_ms() - app.started_at,
     })
 }
 

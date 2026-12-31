@@ -122,6 +122,7 @@ message Live {
   uint64 storage_used = 23;
   uint64 disk_free = 24;
   int64 started_at = 25;
+  int64 uptime_ms = 26;
 }
 
 // A way in that the server itself runs a program for.

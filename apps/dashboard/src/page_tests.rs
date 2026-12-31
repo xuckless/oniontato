@@ -116,6 +116,13 @@ impl Window {
     }
 }
 
+fn seconds(dashboard: &Dashboard) -> usize {
+    match &dashboard.load {
+        Load::Ready(Data::Numbers(live)) => live.seconds.len(),
+        _ => 0,
+    }
+}
+
 fn open_invites(dashboard: &Dashboard) -> usize {
     let Link::Up { seen, .. } = &dashboard.link else {
         return 0;
@@ -132,6 +139,16 @@ pub fn walk(program: &Path, cx: &mut TestAppContext) {
     app.screen.click("Run a server here");
     app.wait("the server is up", |d| matches!(d.link, Link::Up { .. }));
     app.loaded("the overview");
+    app.says("Upload now");
+    app.page("Live");
+    app.says("calls that go directly between devices");
+    app.says("No bandwidth limit is set");
+    app.says("Upload, last 5 minutes");
+    // It asks again by itself, and adds to what it has.
+    let had = app.read(seconds);
+    app.wait("more seconds", |d| seconds(d) > had + 1);
+    app.says("Answer time");
+    app.page("Overview");
     app.screen.click("Create your first org");
     app.loaded("the orgs");
 

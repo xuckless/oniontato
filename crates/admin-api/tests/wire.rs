@@ -15,7 +15,7 @@ Flow up=1 down=2
 Split traffic=1 now=2 today=3 total=4
 Sample n=1 flow=2
 Timing median_us=1 p95_us=2 of=3
-Live seconds=1 minutes=2 now=3 peak=4 today=5 total=6 splits=7 bandwidth_bps=8 messages_last_minute=9 connections=10 online_devices=11 sign_ins_refused=12 requests_limited=13 active_calls=14 people_in_calls=15 files_moving=16 undelivered=17 database_bytes=18 writes=19 answers=20 memory_bytes=21 cpu_percent=22 storage_used=23 disk_free=24 started_at=25
+Live seconds=1 minutes=2 now=3 peak=4 today=5 total=6 splits=7 bandwidth_bps=8 messages_last_minute=9 connections=10 online_devices=11 sign_ins_refused=12 requests_limited=13 active_calls=14 people_in_calls=15 files_moving=16 undelivered=17 database_bytes=18 writes=19 answers=20 memory_bytes=21 cpu_percent=22 storage_used=23 disk_free=24 started_at=25 uptime_ms=26
 WayChoice tunnel=1 origin=2
 TunnelStatus chosen=1 off=2 starting=3 online=4 problem=5 visit=6 address=7 address_changed=8
 AutomaticCertificate contact_email=1

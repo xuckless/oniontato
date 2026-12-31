@@ -30,6 +30,8 @@ use oniontato_protocol::{self as protocol, Ack, ErrorCode};
 
 use crate::app::{App, hex, secret_file};
 use crate::config::Config;
+use crate::conversations::id16;
+use crate::directory::{Holder, share};
 use crate::limits::per_minute;
 use crate::reach::NoAdmin;
 use crate::session::ct_eq;
@@ -222,18 +224,21 @@ async fn org_id(app: &App, slug: &str) -> Result<[u8; 16], Error> {
         .id)
 }
 
-fn created(app: &App, org: &str, invite: InviteRow, code: String) -> CreatedInvite {
+fn created(app: &App, org: &str, row: InviteRow, invite: protocol::Invite) -> CreatedInvite {
+    let directory = id16(&invite.invite_id)
+        .ok()
+        .and_then(|id| share(app, &Holder::Invite(id)));
     let addresses = reach::addresses(app);
     let warning = reach::invite_warning(&addresses).map(str::to_owned);
     let link = protocol::InviteLink {
         addresses,
         org: org.to_owned(),
-        code,
+        code: invite.code,
         server_key: app.key.id().to_vec().into(),
-        directory: crate::directory::share(app),
+        directory,
     };
     CreatedInvite {
-        invite: Some(invite),
+        invite: Some(row),
         link: format!(
             "{}{}",
             oniontato_protocol::invite::APP,
@@ -354,8 +359,8 @@ async fn create_org(
     Proto(new): Proto<NewOrg>,
 ) -> Answer<CreatedOrg> {
     app.rate("admin-create", b"org", per_minute(30))?;
-    let (org, invite, code) = orgs::admin_create(&app, new).await?;
-    let owner_invite = created(&app, &org.slug, invite, code);
+    let (org, row, invite) = orgs::admin_create(&app, new).await?;
+    let owner_invite = created(&app, &org.slug, row, invite);
     Ok(Proto(CreatedOrg {
         org: Some(org),
         owner_invite: Some(owner_invite),
@@ -460,8 +465,8 @@ async fn create_invite(
     Proto(new): Proto<NewInvite>,
 ) -> Answer<CreatedInvite> {
     app.rate("admin-create", b"invite", per_minute(60))?;
-    let (invite, code) = invites::admin_create(&app, org_id(&app, &slug).await?, new).await?;
-    Ok(Proto(created(&app, &slug, invite, code)))
+    let (row, invite) = invites::admin_create(&app, org_id(&app, &slug).await?, new).await?;
+    Ok(Proto(created(&app, &slug, row, invite)))
 }
 
 async fn revoke_invite(

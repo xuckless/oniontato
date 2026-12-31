@@ -309,18 +309,30 @@ impl Registry {
         self.peers().remove(&id);
     }
 
-    fn push_where(&self, body: &server_frame::Body, matches: impl Fn(&Peer) -> bool) {
+    /// Sends each peer what `frame` makes for it, or nothing.
+    fn push_each(&self, frame: impl Fn(&Peer) -> Option<server_frame::Body>) {
         // A full or closed queue drops the peer: its socket ends and the client reconnects.
         self.peers().retain(|_, peer| {
-            !matches(peer)
-                || peer
-                    .tx
-                    .try_send(Outbound::Frame(Box::new(protocol::ServerFrame {
-                        request_id: 0,
-                        body: Some(body.clone()),
-                    })))
-                    .is_ok()
+            frame(peer).is_none_or(|body| {
+                let frame = protocol::ServerFrame {
+                    request_id: 0,
+                    body: Some(body),
+                };
+                peer.tx.try_send(Outbound::Frame(Box::new(frame))).is_ok()
+            })
         });
+    }
+
+    fn push_where(&self, body: &server_frame::Body, matches: impl Fn(&Peer) -> bool) {
+        self.push_each(|peer| matches(peer).then(|| body.clone()));
+    }
+
+    /// What differs between devices: `frame` is given each signed-in one's org and id.
+    pub(crate) fn push_devices(
+        &self,
+        frame: impl Fn(&[u8; 16], &[u8; 32]) -> Option<server_frame::Body>,
+    ) {
+        self.push_each(|peer| frame(&peer.org, &peer.device));
     }
 
     pub fn push_device(&self, device: &[u8; 32], body: server_frame::Body) {
@@ -329,10 +341,6 @@ impl Registry {
 
     pub fn push_user(&self, user: &[u8; 16], body: server_frame::Body) {
         self.push_where(&body, |peer| peer.user == *user);
-    }
-
-    pub(crate) fn push_all(&self, body: server_frame::Body) {
-        self.push_where(&body, |_| true);
     }
 
     pub fn push_org(&self, org: &[u8; 16], body: server_frame::Body) {

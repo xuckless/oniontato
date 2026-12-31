@@ -172,11 +172,11 @@ pub async fn admin_get(app: &Arc<App>, slug: &str) -> Result<OrgSummary, Error> 
         .ok_or_else(missing)
 }
 
-/// Makes the org and the invite its owner joins with. Returns the invite's code, for the link.
+/// Makes the org and the invite its owner joins with. Returns the invite, with its code, for the link.
 pub async fn admin_create(
     app: &Arc<App>,
     new: NewOrg,
-) -> Result<(OrgSummary, InviteRow, String), Error> {
+) -> Result<(OrgSummary, InviteRow, protocol::Invite), Error> {
     let slug = new.slug;
     let letters = slug
         .bytes()
@@ -191,7 +191,7 @@ pub async fn admin_create(
     let id: [u8; 16] = random()?;
     let (most, now) = (app.cfg.max_orgs, app.now());
     let stored = slug.clone();
-    let (invite, code) = app
+    let (row, invite) = app
         .db
         .write(move |c| {
             let orgs = select(c, None)?;
@@ -207,10 +207,10 @@ pub async fn admin_create(
             )?;
             let ttl = u32::try_from(Policy::default().number(keys::JOINING_INVITE_TTL_HOURS)).map_err(Error::internal)?;
             let (invite, row) = invites::insert(c, id, None, "", invites::New { ttl_hours: ttl, uses: 1, role: Role::Owner }, now)?;
-            Ok((row, invite.code))
+            Ok((row, invite))
         })
         .await?;
-    Ok((admin_get(app, &slug).await?, invite, code))
+    Ok((admin_get(app, &slug).await?, row, invite))
 }
 
 pub async fn admin_patch(app: &Arc<App>, slug: &str, patch: OrgPatch) -> Result<OrgSummary, Error> {

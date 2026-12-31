@@ -1,0 +1,167 @@
+# Oniontato v2: self-hosted orgs (2026-12-30)
+
+Not built yet. Decided by the owner: Parallax UI, Rust server, per-channel encryption opt-out, split licences, own domain
+plus an Oniontato relay. Points marked **OPEN** are not decided. Order of work: [roadmap.md](roadmap.md).
+
+## Shape
+
+```
+ Oniontato Server (someone's PC, home server or VPS)      Oniontato client
+ ┌───────────────────────────────────────────┐            ┌──────────────────────────┐
+ │ dashboard (Parallax window + tray, or the │            │ org │ people &  │ chat   │
+ │ same UI in a browser when headless)       │  domain /  │ band│ channels  │ + call │
+ │ API · mailbox · files · policy · calls    │◄─ tunnel ─►│     │           │        │
+ │ SQLite + a folder of blobs                │            │ one socket per org        │
+ └───────────────────────────────────────────┘            └──────────────────────────┘
+```
+
+- A **server** hosts one or more **orgs**. Every table and frame carries an org id from day one.
+- An **account belongs to one org**. The same person in two orgs has two usernames and two unlinked keys. The client
+  holds them side by side; linking a new device carries all of them in one bundle.
+- **No traffic between orgs.** Addresses are already written `username.org.<server host>` so federation can be added.
+- Roles: server owner, org owner, admin, moderator, member, guest.
+
+## Client layout
+
+1. Org band (far left): one icon per org, unread and mention badges, a "+" to join by invite link or QR.
+2. List: search, channels, group chats, direct messages, people with presence.
+3. Conversation: messages, composer, call and video buttons; optional member panel on the right.
+
+Narrow windows show one pane at a time. Calls open in their own window.
+
+The **web client** is served by a server for its own orgs only: its CSP and the server's Origin check keep it on one
+origin. Joining orgs on several servers needs the desktop app.
+
+## Reaching a computer at home
+
+| Way | Chat, files | Calls | Notes |
+|---|---|---|---|
+| Own domain + forwarded port | yes | yes | Automatic Let's Encrypt certificate. Not possible behind carrier NAT |
+| Oniontato relay: `org.<project domain>` | yes | peer to peer, else relayed with a cap | For orgs without a domain. The project pays for the traffic |
+
+An org can use both at once.
+
+**How the relay works.** The home server opens an outgoing connection to the relay and keeps it. The relay reads only the
+host name in the TLS handshake and passes the encrypted bytes on; the certificate's private key stays on the home server.
+Whoever controls the domain could in theory issue themselves another certificate, so invite links also carry the server's
+own key and clients check it. The relay does see IP addresses, times and sizes.
+
+An invite link can list several addresses for one server (domain, relay). The client tries them in
+order.
+
+## Ideas taken from Tor Browser
+
+| Tor Browser | Here |
+|---|---|
+| Security level: Standard, Safer, Safest | One slider instead of twenty switches, below |
+| Each site is kept apart | Each org gets its own connection and its own unlinked keys, so keys don't link you across orgs (your IP address still can) |
+| Circuit display | A small panel per org: how you're connected, what the server can see, whether messages are E2EE |
+| New identity | "Lock and clear": closes connections, clears caches and decrypted content from memory, asks to unlock |
+| Everyone looks alike | Generic device names, message sizes padded to fixed steps, no OS or version sent |
+| Leaves no trace | Optional session-only mode for an org: nothing written to disk |
+
+| Level | Connection | Calls | Previews, automatic downloads |
+|---|---|---|---|
+| Standard | direct | peer to peer allowed | on, as the org allows |
+| Private | direct | always relayed, so other members don't see your IP | off |
+
+The user's level can only be stricter than the org's policy, never looser.
+
+**Not planned for now:** hosting or connecting over the Tor network (owner's decision, 2026-12-30).
+
+**Brand.** Tor's name and onion logo are trademarks. Never use them in the product, and
+keep our mark visibly different (a potato with a face, in a chat bubble).
+
+## Stack
+
+| Part | Choice | Why |
+|---|---|---|
+| Client UI | Parallax 0.12 | Owner's decision |
+| Dashboard UI | Parallax: native window, and WASM for headless servers | One UI codebase |
+| Server, relay | Rust (axum, rustls, rusqlite); replaces Anole | Anole's docs call Windows a development target and say to serve production from Linux. This server ships to Windows PCs |
+| Crypto | OpenMLS core, kept; the flutter_rust_bridge layer goes | Already Rust |
+| Protocol | The same `.proto` files, one shared crate | Client and server can't drift |
+| Calls | libwebrtc (native), the browser's WebRTC (web), str0m (server SFU) | **Must be proven first**, see below |
+
+SQLite, libwebrtc and some of the crypto are C, C++ or assembly inside crates, so this is "one Cargo build", not
+literally pure Rust. `Cargo.lock` is committed; `cargo-deny` checks licences and advisories; the toolchain is pinned to
+Parallax's (1.100).
+
+```
+crates/protocol   wire types              crates/client-core  store, sync, local database
+crates/crypto     MLS, identity           crates/server       the server library and headless binary
+crates/policy     org settings, typed     crates/relay        relay, later the registry
+apps/client       apps/server-dashboard
+spec/             the open specification  assets/brand
+```
+
+## Encryption
+
+- Channels are end-to-end encrypted by default. Direct messages, group chats and calls always are.
+- If the org's policy allows it, an owner may create **server-readable channels**: new members can read history, and the
+  server can search and moderate.
+- The mode is fixed when a channel is made and shown in its header. It never changes silently.
+- **Between orgs, everything is E2EE.** A server-readable channel can't be shared with another org. Otherwise one
+  owner's choice would expose the other org's members.
+- An **org-wide switch is deferred**. If it ever comes, it can't cover direct messages with people in other orgs.
+
+With E2EE, a new member or a newly linked device can't read older messages, and the server can't search or scan content.
+
+## Licences
+
+| Part | Licence |
+|---|---|
+| Server core, relay, network registry | AGPL-3.0-only |
+| Client app and server dashboard UI | MPL-2.0 |
+| `protocol`, `crypto`, `policy`, `client-core` | Apache-2.0 |
+| `spec/` text | CC BY 4.0 |
+
+- Apache-2.0 and MPL-2.0 code can go into the AGPL server. The reverse can't: **no client or library crate may depend on
+  a server crate**. CI checks this, and `cargo-deny` checks every dependency's licence.
+- MPL files never carry the "Incompatible With Secondary Licenses" notice; it would break use in the AGPL server.
+- The licences don't cover the name and logo. A fork must use its own.
+- Today's code stays AGPL-3.0 until it is ported. Not legal advice.
+
+## Keeping impostor servers off the network
+
+**What can't work:** letting in only "approved builds". The server runs on a computer we don't control and its source is
+public, so a modified copy can claim to be the official one, and any secret inside a build can be copied out of it.
+
+**What does work:** approve *servers*, not builds.
+
+1. Each server makes an identity key on first start. Its address, invites and messages to other servers are tied to it, so
+   nobody can pose as an existing org.
+2. To use the relay or the public mesh, a server registers its key and gets a short-lived **membership certificate** that
+   it must keep renewing. Unregistered servers are refused.
+3. New members start with low limits, which rise with age and good behaviour. Abuse reports can end in revocation, and
+   every connected org stops accepting that server within hours.
+4. Servers treat each other as hostile: every message is checked against the spec, limited in rate, and end-to-end
+   encrypted, so even an admitted bad server can only harm its own users and send spam until it is cut off.
+5. For people downloading: official builds are signed and reproducible, and the updater accepts only our signature.
+
+The result is the one asked for: someone who copies the code can run their own org, but can't join the network unless
+admitted, and can be removed. Honest forks may register too.
+
+## Connecting orgs (after 1.0)
+
+| | Private link | Public mesh |
+|---|---|---|
+| Set up by | two owners exchanging an invite | joining a group listed on the Oniontato website |
+| Trust from | each other's server keys | membership certificates |
+| Oniontato's part | none | list, certificates, revocation |
+| Address book | what each side allows | members who opted in; others by exact address only, if the org allows |
+
+**Default route: directly between the two servers.** The relay carries mesh traffic only for orgs that have no other
+address. Sending everything through Oniontato would be simpler, but it would show us who talks to whom, cost bandwidth for
+every org, and take the whole mesh down with one outage.
+
+Joining a group makes *connecting* automatic. A first message from a stranger in another org still arrives as a request
+the person can accept or block.
+
+**OPEN:** who runs the public groups and handles abuse; what the relay's free limits are; which domain.
+
+## Open specification (`spec/`)
+
+Numbered documents, RFC style (MUST, SHOULD), each with test vectors: 1 transport and frames · 2 identity, devices and
+linking · 3 orgs, invites and roles · 4 messages and MLS use · 5 files · 6 calls · 7 org policy · 8 addresses, with
+federation reserved. A conformance test suite runs against any server.

@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/brand/oniontato-mark.svg" alt="Oniontato: a smiling potato in an onion hood shaped like a chat bubble" width="180"></p>
+
 # Oniontato
 
 End-to-end encrypted chat and calls for macOS, Windows, Linux and the web.
@@ -16,10 +18,14 @@ post-quantum X-Wing ciphersuite), and call media will use **SFrame**.
 
 ## Status
 
-Step 1 of the roadmap: accounts and devices. Invite-only sign-up, sign-in by
-device-key challenge, linking more devices (desktop or web) by QR or paste code,
-profiles, exact username search, invites, and an MLS KeyPackage pool. Messaging,
-files and calls come next.
+What works today is accounts and devices: invite-only sign-up, sign-in by device-key challenge, linking more devices
+(desktop or web) by QR or paste code, profiles, exact username search, invites, and an MLS KeyPackage pool. There is no
+messaging yet.
+
+**The project is changing direction** to self-hosted orgs: anyone can run a server from their own computer, create an org
+and invite people. The app and the server are being rewritten in Rust. See the [roadmap](docs/roadmap.md), the
+[design](docs/architecture-v2.md) and the [org settings](docs/org-settings.md). The rest of this page describes the
+current code.
 
 ## Requirements
 

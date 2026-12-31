@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="40 20 432 472" role="img" aria-label="Oniontato"><defs>
+<linearGradient id="skin" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#A874CC"/><stop offset=".55" stop-color="#7A4E9C"/><stop offset="1" stop-color="#673F89"/></linearGradient>
+<linearGradient id="tato" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#F6D9A0"/><stop offset="1" stop-color="#E3B26C"/></linearGradient>
+<clipPath id="b"><path id="bp" d="M256 104 C268 146 300 162 346 184 C420 219 458 268 456 326 C453 408 372 456 262 456 C234 456 210 453 188 448 C162 468 124 482 82 480 C76 480 74 474 78 470 C98 450 108 432 108 411 C76 390 56 358 56 322 C56 266 94 218 166 184 C212 162 244 146 256 104 Z"/></clipPath>
+</defs>
+<path d="M250 132 C240 92 214 62 172 48 C170 92 198 124 250 132 Z" fill="#5FAE5B"/>
+<path d="M258 134 C254 84 278 44 326 26 C338 78 312 120 258 134 Z" fill="#83CC6C"/>
+<use href="#bp" fill="url(#skin)"/>
+
+<path d="M254 200 C326 196 404 238 406 322 C408 392 338 428 258 428 C174 428 106 394 106 324 C106 244 180 204 254 200 Z" fill="url(#tato)"/>
+
+<g fill="#3A2350"><ellipse cx="200" cy="314" rx="27" ry="35"/><ellipse cx="312" cy="314" rx="27" ry="35"/></g>
+<g fill="#fff"><circle cx="207" cy="305" r="11"/><circle cx="319" cy="305" r="11"/></g>
+<g fill="#EE8E86" opacity=".8"><ellipse cx="162" cy="350" rx="21" ry="13"/><ellipse cx="350" cy="350" rx="21" ry="13"/></g>
+<path d="M232 338 Q256 366 280 338" fill="none" stroke="#3A2350" stroke-width="17" stroke-linecap="round"/>
+</svg>

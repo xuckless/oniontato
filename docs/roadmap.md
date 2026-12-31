@@ -1,0 +1,77 @@
+# Roadmap
+
+Rewritten 2026-12-30 for self-hosted orgs. It replaces the earlier order (accounts, text, files, calls, groups).
+Design: [architecture-v2.md](architecture-v2.md). Settings: [org-settings.md](org-settings.md).
+
+A phase is done when its "Done when" line is true on macOS, Windows and Linux.
+
+## 0. Prove the risky parts
+Small throwaway programs, before any porting.
+- A two-person video call inside a Parallax window: camera, microphone with echo cancellation, remote video.
+- The Parallax web build talking to a Rust server over a WebSocket.
+
+**Done when** both run, or we know what to change in the plan.
+
+## 1. Rust foundation
+- Cargo workspace, pinned toolchain, `cargo-deny` for licences and advisories, CI on all three desktops.
+- Port the protocol, crypto core, accounts, devices and linking, with the tests that exist today.
+- Built in from the start, even though used later: org ids, a server identity key, full addresses, protocol versions.
+- Licence files per part. Logo and theme.
+- Remove `app/` (Flutter) and the Zig server once their tests pass in Rust.
+
+**Done when** two desktop apps can register, sign in and link against the Rust server, and no Dart or Zig is left.
+
+## 2. The server app and orgs
+- Server as a desktop app with a tray icon, and as a headless program with the same dashboard in a browser.
+- Create an org; invites by link and QR; roles; members; the policy engine; the v1 settings.
+- Own domain with an automatic certificate. Backups. Audit log.
+
+**Done when** a non-technical person can install the server, create an org and invite someone.
+
+## 3. The client and direct messages
+- Org band, people and channel list, conversation. Several orgs at once, each with separate keys.
+- E2EE direct messages: replies, reactions, edit, delete, receipts, typing, disappearing messages.
+- Member search, safety numbers, notifications.
+
+**Done when** one client chats in two orgs on two servers at the same time.
+
+## 4. Channels, groups and files
+- Channels and group chats, with who may create them set by the org.
+- Files with size, transfer and storage limits.
+- Server-readable channels, off by default and always labelled.
+
+**Done when** every v1 message and file setting has a test that shows it being enforced.
+
+## 5. Reachable from anywhere → public alpha
+- Privacy levels in the client.
+- The Oniontato relay: an HTTPS address for orgs without a domain. It passes encrypted traffic through unread.
+- Server registration, limits and blocking for the relay.
+
+**Done when** an org on a home PC, with no domain and no router changes, works through the relay.
+
+## 6. Calls
+- One-to-one voice and video, then group calls through the server, then screen sharing with audio.
+- Media encrypted end to end. In-call chat, reactions, capture.
+
+**Done when** an 8-person call holds up on a home connection, or the limit is lowered to what does.
+
+## 7. Version 1.0
+- Signed installers and updates; reproducible builds, so anyone can check a download against the source.
+- Open specification 1.0, test vectors and a conformance suite for other people's clients.
+- An outside security review if we can get one, and a written threat model.
+
+## 8. Private links between orgs
+- Two owners exchange a connection invite. Their servers talk directly, over their own domains, or the relay.
+- Each side chooses what is allowed: messages, calls, files, who is visible.
+- Oniontato's servers are not involved.
+
+## 9. The public mesh
+- The website lists groups that orgs can join. Orgs in the same group can reach each other's opted-in members.
+- Network membership: registration, signed certificates, revocation, abuse reports.
+
+## Alongside, after 1.0: phones
+Android and iOS: push, native ringing, background calls. It needs its own plan, because home servers can't send push
+notifications without a gateway that holds the Apple and Google keys.
+
+## Later, undecided
+Tor hosting · Org-wide encryption switch · message history for newly linked devices · bots and webhooks · hiding the sender from the server.

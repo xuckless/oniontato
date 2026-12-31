@@ -2,7 +2,7 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, OnceLock, PoisonError},
+    sync::{Arc, Mutex, PoisonError},
     time::{Duration, SystemTime},
 };
 
@@ -16,7 +16,6 @@ use serde::{Deserialize, Serialize};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     sync::{Notify, mpsc, oneshot, watch},
-    task::JoinSet,
     time::{Instant, timeout},
 };
 use tokio_tungstenite::{
@@ -45,6 +44,8 @@ const CONNECT: Duration = Duration::from_secs(10);
 const REQUEST: Duration = Duration::from_secs(30);
 pub(crate) const PING: Duration = Duration::from_secs(20);
 const SILENCE: Duration = Duration::from_secs(30);
+/// How long QUIC that didn't work is left alone by file transfers.
+const AGAIN: Duration = Duration::from_secs(60);
 const MAX_BACKOFF: u64 = 30;
 const FAREWELL_BACKOFF: u64 = 3600;
 /// Trying again by itself can't help with these. Being rate limited is none of them.
@@ -354,26 +355,78 @@ pub(crate) struct Live {
 pub(crate) struct Files {
     /// It accepts the certificate the socket accepted.
     pub http: reqwest::Client,
-    /// Set once the server's offer was taken up.
-    quic: Arc<OnceLock<quinn::Connection>>,
+    /// Where the server offered QUIC, if it did.
+    quic: Option<Arc<Offer>>,
+}
+
+/// A server's offer of QUIC, and what became of it.
+struct Offer {
+    address: String,
+    port: u16,
+    /// The hash of the certificate the server signed: every connection is held to it.
+    signed: Vec<u8>,
+    state: Mutex<Quic>,
+}
+
+/// Idle -> (a file needs it) Dialing -> Up -> (closed as unused) Dialing
+/// A dial that fails, and an Up that ends any other way -> Idle for a while, so that where UDP is dead not every
+/// request tries it.
+enum Quic {
+    /// Not to be dialled before this.
+    Idle(Instant),
+    Dialing,
+    Up(quinn::Connection),
+}
+
+impl Offer {
+    /// The connection to use now. Nothing waits for one: what finds none goes over TCP, and may have started the dial.
+    fn connection(self: &Arc<Self>) -> Option<quinn::Connection> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = Instant::now();
+        match &*state {
+            Quic::Up(connection) => match connection.close_reason() {
+                None => return Some(connection.clone()),
+                // The server closes one that carries nothing.
+                Some(quinn::ConnectionError::ApplicationClosed(_)) => {}
+                Some(_) => {
+                    *state = Quic::Idle(now + AGAIN);
+                    return None;
+                }
+            },
+            Quic::Idle(from) if now >= *from => {}
+            Quic::Idle(_) | Quic::Dialing => return None,
+        }
+        *state = Quic::Dialing;
+        let offer = Arc::clone(self);
+        tokio::spawn(async move {
+            let dialled = timeout(CONNECT, quic::open(&offer.address, offer.port)).await;
+            // Already greeted over TCP: the same certificate, or nothing is said on this connection.
+            let next = match dialled {
+                Ok(Some((connection, shown))) if shown.clone().proven_by(&offer.signed).is_ok() => {
+                    Quic::Up(connection)
+                }
+                _ => Quic::Idle(Instant::now() + AGAIN),
+            };
+            *offer.state.lock().unwrap_or_else(PoisonError::into_inner) = next;
+        });
+        None
+    }
 }
 
 impl Files {
+    #[cfg(test)]
     fn tcp(http: reqwest::Client) -> Self {
-        Self {
-            http,
-            quic: Arc::default(),
-        }
+        Self { http, quic: None }
     }
 
     pub(crate) async fn send(
         &self,
         request: reqwest::RequestBuilder,
     ) -> Result<reqwest::Response, Error> {
-        let up = self.quic.get().filter(|c| c.close_reason().is_none());
+        let up = self.quic.as_ref().and_then(Offer::connection);
         // A chunk is asked for and put whole, so whatever QUIC doesn't answer is asked again over TCP.
         if let Some((connection, again)) = up.zip(request.try_clone())
-            && let Some(answer) = quic::send(connection, again.build()?).await
+            && let Some(answer) = quic::send(&connection, again.build()?).await
         {
             return Ok(answer);
         }
@@ -836,31 +889,25 @@ impl Link {
             Some(pin) => trust::pinned_http(pin)?,
             None => self.http.clone(),
         };
-        let files = Files::tcp(http);
         let challenge = &greeted.challenge;
         let port = oniontato_crypto::quic_offer(challenge, &greeted.client_nonce, &greeted.address);
         // Where to come over QUIC next time.
         self.facts.quic = port.map(|port| (greeted.address.clone(), port));
-        // Files go over TCP until a connection is up, and whenever none is.
-        let mut offered = JoinSet::new();
         self.carried = greeted.quic.take();
-        if let Some(connection) = self.carried.clone() {
-            // Set once: the cell is new.
-            let _ = files.quic.set(connection);
-        } else if let Some(port) = port {
-            let (address, up) = (greeted.address.clone(), Arc::clone(&files.quic));
-            let signed = challenge.tls_cert_sha256.clone();
-            offered.spawn(async move {
-                // Already greeted over TCP: the same certificate, or nothing is said on this connection.
-                if let Ok(Some((connection, shown))) =
-                    timeout(CONNECT, quic::open(&address, port)).await
-                    && shown.proven_by(&signed).is_ok()
-                {
-                    // Set once: only this task does.
-                    let _ = up.set(connection);
-                }
-            });
-        }
+        let files = Files {
+            http,
+            quic: port.map(|port| {
+                Arc::new(Offer {
+                    address: greeted.address.clone(),
+                    port,
+                    signed: challenge.tls_cert_sha256.to_vec(),
+                    state: Mutex::new(match &self.carried {
+                        Some(connection) => Quic::Up(connection.clone()),
+                        None => Quic::Idle(Instant::now()),
+                    }),
+                })
+            }),
+        };
         wire.live.send_replace(Some(Live {
             address: greeted.address.clone(),
             files,

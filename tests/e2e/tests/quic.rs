@@ -4,6 +4,8 @@
 #![allow(clippy::unwrap_used)]
 
 mod common;
+#[path = "common/quic.rs"]
+mod handshake;
 #[path = "common/route.rs"]
 mod route;
 
@@ -17,9 +19,10 @@ use oniontato_client_core::action::OrgAction;
 use oniontato_client_core::state::{Connection, Delivery};
 use oniontato_policy::{Value, keys};
 use oniontato_protocol::QUIC_ALPN;
+use oniontato_server::limits::Rates;
 use rcgen::{CertificateParams, KeyPair};
 use route::{Route, Udp};
-use rustls::pki_types::{PrivateKeyDer, pem::PemObject as _};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject as _};
 use tokio::task::JoinHandle;
 
 /// Large enough that no handshake or keep-alive could be taken for it.
@@ -42,12 +45,12 @@ fn carried(paths: [&Route; 2]) -> [usize; 2] {
 }
 
 /// Sends files until one has gone over QUIC at both ends: the connection comes up beside the sign-in.
-async fn until_files_take_quic([ann, ben]: &[Seat; 2], paths: [&Route; 2]) {
+async fn until_files_take_quic([ann, ben]: &[Seat; 2], paths: [&Route; 2], label: &str) {
     let contents = vec![7; SIZE];
     tokio::time::timeout(PATIENCE, async {
         for attempt in 0.. {
             let before = carried(paths);
-            let text = format!("over quic {attempt}");
+            let text = format!("{label} {attempt}");
             a_file_arrives(ann, ben, ["ann", "ben"], &text, &contents).await;
             let now = carried(paths);
             if now
@@ -71,7 +74,7 @@ async fn files_go_over_quic_and_over_tcp_once_udp_dies() {
         Route::to(listening(&server)).await,
     ];
     let seats = apart(&server, [&one, &two]).await;
-    until_files_take_quic(&seats, [&one, &two]).await;
+    until_files_take_quic(&seats, [&one, &two], "over quic").await;
 
     one.udp(Udp::Neither);
     two.udp(Udp::Neither);
@@ -90,8 +93,61 @@ async fn files_go_over_tcp_where_udp_never_passes() {
     one.udp(Udp::Neither);
     two.udp(Udp::Neither);
     let [ann, ben] = apart(&server, [&one, &two]).await;
-    a_file_arrives(&ann, &ben, ["ann", "ben"], "no udp", &vec![9; SIZE]).await;
+    // Many chunks each way, and one dial for all of them: nothing waits for it, and nothing starts another.
+    let contents = vec![9; 2 * SIZE];
+    a_file_arrives(&ann, &ben, ["ann", "ben"], "no udp", &contents).await;
+    a_file_arrives(&ben, &ann, ["ben", "ann"], "still none", &contents).await;
     assert_eq!(carried([&one, &two]), [0, 0]);
+    assert_eq!(
+        [&one, &two].map(|path| path.callers.lock().unwrap().len()),
+        [1, 1]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_sent_after_the_connection_was_closed_as_unused_go_over_quic_again() {
+    let server = Server::start_limited(Rates {
+        quic_unused: Duration::from_secs(1),
+        ..Rates::default()
+    })
+    .await;
+    let [one, two] = [
+        Route::to(listening(&server)).await,
+        Route::to(listening(&server)).await,
+    ];
+    let seats = apart(&server, [&one, &two]).await;
+    until_files_take_quic(&seats, [&one, &two], "over quic").await;
+    tokio::time::timeout(PATIENCE, async {
+        while server.app.limits.quic_connections() > 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("unused connections are closed");
+    until_files_take_quic(&seats, [&one, &two], "and again").await;
+}
+
+/// On the app's own handshake with the server, as on the relay's: everything post-quantum, nothing sent early.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_apps_quic_handshake_is_post_quantum_and_takes_no_early_data() {
+    let server = Server::start().await;
+    let [one, two] = [
+        Route::to(listening(&server)).await,
+        Route::to(listening(&server)).await,
+    ];
+    let seats = apart(&server, [&one, &two]).await;
+    until_files_take_quic(&seats, [&one, &two], "over quic").await;
+    for path in [&one, &two] {
+        let opening = path.opening.lock().unwrap();
+        let group = handshake::chosen_group(&opening.0, &opening.1);
+        assert_eq!(group, Some(handshake::HYBRID));
+    }
+    let mut roots = rustls::RootCertStore::empty();
+    let own = CertificateDer::from_pem_file(server.dir.path().join("own-cert.pem")).unwrap();
+    roots.add(own).unwrap();
+    // The name the server's own certificate is made out to.
+    let name = "oniontato.invalid";
+    assert!(!handshake::offers_early_data(listening(&server), name, roots, QUIC_ALPN).await);
 }
 
 /// A QUIC server with a certificate of its own for the same address. It counts the handshakes it finishes and the
@@ -164,7 +220,8 @@ async fn nothing_is_said_over_quic_to_another_certificate() {
         b"pepper",
     )
     .await;
-    assert_eq!(heard[1].load(Ordering::SeqCst), 0);
+    // A dial that failed is not made again for the next request.
+    assert_eq!(heard.each_ref().map(|n| n.load(Ordering::SeqCst)), [2, 0]);
     serving.abort();
 }
 
@@ -188,7 +245,7 @@ async fn messages_go_over_quic_from_the_next_start_and_over_tcp_once_udp_dies() 
     ];
     let mut seats = apart(&server, [&one, &two]).await;
     // Files on QUIC mean the server's offer has been taken up, and is remembered.
-    until_files_take_quic(&seats, [&one, &two]).await;
+    until_files_take_quic(&seats, [&one, &two], "over quic").await;
     over_quic(&mut seats[1], &two).await;
     let [ann, ben] = &seats;
     let direct = ben.direct("ann").await;
@@ -209,7 +266,7 @@ async fn the_orgs_address_rules_follow_a_quic_connection_that_moves() {
         Route::to(listening(&server)).await,
     ];
     let mut seats = apart(&server, [&one, &two]).await;
-    until_files_take_quic(&seats, [&one, &two]).await;
+    until_files_take_quic(&seats, [&one, &two], "over quic").await;
     over_quic(&mut seats[1], &two).await;
     let [ann, ben] = &seats;
     let blocked = IpAddr::from([127, 0, 0, 2]);

@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use crate::Error;
 
@@ -47,6 +48,8 @@ pub struct Rates {
     pub profile: Rate,
     /// Open sockets from one address.
     pub connections_per_address: u32,
+    /// A QUIC connection with nothing under way for this long is closed.
+    pub quic_unused: Duration,
 }
 
 impl Default for Rates {
@@ -64,6 +67,7 @@ impl Default for Rates {
             uploads: per_hour(120),
             profile: per_hour(60),
             connections_per_address: 64,
+            quic_unused: Duration::from_secs(10),
         }
     }
 }
@@ -170,6 +174,13 @@ impl Limits {
     /// A slot for one socket from `address`, freed when dropped.
     pub fn connect(&self, address: IpAddr) -> Result<ConnectionSlot, Error> {
         self.hold((false, source(address)))
+    }
+
+    /// QUIC connections held now.
+    pub fn quic_connections(&self) -> u32 {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let quic = state.connections.iter().filter(|((quic, _), _)| *quic);
+        quic.map(|(_, open)| open).sum()
     }
 
     /// As [`Limits::connect`], for one QUIC connection.

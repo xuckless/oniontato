@@ -2,6 +2,7 @@
 // Each test binary uses its own part of this.
 #![allow(dead_code)]
 
+use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -46,6 +47,8 @@ pub struct Route {
     pub tcp: Arc<AtomicUsize>,
     /// Datagrams that came back, let through or not.
     pub heard: Arc<AtomicUsize>,
+    /// The near ports datagrams came from: a QUIC dial has one of its own.
+    pub callers: Arc<Mutex<HashSet<SocketAddr>>>,
     /// What the datagrams let through held, both ways.
     pub carried: Arc<AtomicUsize>,
     pub opening: Arc<Mutex<Opening>>,
@@ -75,6 +78,7 @@ impl Route {
             from: Arc::new(Mutex::new(Ipv4Addr::LOCALHOST.into())),
             heard: Arc::default(),
             carried: Arc::default(),
+            callers: Arc::default(),
             opening: Arc::default(),
             moved: Arc::default(),
             cut: Arc::default(),
@@ -103,7 +107,7 @@ impl Route {
         });
         let (udp, heard, moved) = (path.udp.clone(), path.heard.clone(), path.moved.clone());
         let (opening, carried) = (path.opening.clone(), path.carried.clone());
-        let source = path.from.clone();
+        let (source, callers) = (path.from.clone(), path.callers.clone());
         path.tasks.spawn(async move {
             let behind = || async {
                 let from = *source.lock().unwrap();
@@ -122,6 +126,7 @@ impl Route {
                 tokio::select! {
                     Ok((read, from)) = front.recv_from(&mut up) => {
                         home = Some(from);
+                        callers.lock().unwrap().insert(from);
                         {
                             let id = &mut opening.lock().unwrap().0;
                             if id.is_empty() {

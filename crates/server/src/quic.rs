@@ -32,8 +32,6 @@ use crate::tls;
 const CONNECTIONS: usize = 1024;
 /// Requests one app has under way at once: its socket and the files it moves.
 const STREAMS: u32 = 16;
-/// A connection with no stream for this long is closed.
-const UNUSED: Duration = Duration::from_secs(10);
 /// How long silence may last. The app keeps a connection it wants alive.
 const SILENCE: Duration = Duration::from_secs(30);
 
@@ -206,7 +204,7 @@ async fn carry(
     loop {
         let stream = tokio::select! {
             () = asked_to_stop(&mut stopping) => break,
-            stream = timeout(UNUSED, connection.accept_bi()) => stream,
+            stream = timeout(app.limits.rates.quic_unused, connection.accept_bi()) => stream,
         };
         let stream = match stream {
             Ok(Ok(stream)) => stream,

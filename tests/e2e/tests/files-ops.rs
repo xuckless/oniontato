@@ -100,9 +100,8 @@ impl Pair {
     }
 
     /// A pair whose files go over QUIC: the paths show that they have, at both ends.
-    async fn over_quic() -> (Self, [Route; 2]) {
+    async fn over_quic(server: Server) -> (Self, [Route; 2]) {
         const SIZE: usize = FILE_CHUNK;
-        let server = Server::start().await;
         let listening = server.app.cfg.listen.parse().unwrap();
         let paths = [Route::to(listening).await, Route::to(listening).await];
         let pair = Self::reaching(server, &[], Some(&paths)).await;
@@ -545,27 +544,47 @@ async fn an_upload_is_taken_up_by_a_new_session_and_tickets_are_counted() {
     }
 }
 
+/// 1 MiB a second, so three chunks take three seconds.
+const MIB_A_SECOND: i64 = 8 * 1024 * 1024;
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_slow_transfer_outlives_its_ticket_and_keeps_to_the_speed_limit() {
-    slow_transfer(&Pair::new().await).await;
+    slow_transfer(&Pair::new().await, MIB_A_SECOND).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn over_quic_a_slow_transfer_keeps_to_the_same_rules() {
-    let (pair, paths) = Pair::over_quic().await;
+    held_over_quic(Server::start().await, MIB_A_SECOND).await;
+}
+
+/// The owner's cap on the whole server holds for QUIC's streams as for connections.
+#[tokio::test(flavor = "multi_thread")]
+async fn over_quic_the_servers_bandwidth_cap_holds() {
+    let capped = Server::start_with(
+        |config, _| config.0.bandwidth_bps = MIB_A_SECOND.cast_unsigned(),
+        Options::default(),
+    )
+    .await;
+    // No member's limit beside it.
+    held_over_quic(capped, 0).await;
+}
+
+async fn held_over_quic(server: Server, speed: i64) {
+    let (pair, paths) = Pair::over_quic(server).await;
     let before = carried(&paths);
-    slow_transfer(&pair).await;
-    let now = carried(&paths);
+    slow_transfer(&pair, speed).await;
+    // The first chunk may go over TCP, where the connection was closed as unused meanwhile.
+    let moved = carried(&paths).into_iter().zip(before);
     assert!(
-        now.iter()
-            .zip(before)
-            .all(|(now, before)| now - before > 3 * FILE_CHUNK)
+        moved
+            .map(|(now, before)| now - before)
+            .all(|n| n > 2 * FILE_CHUNK)
     );
 }
 
-async fn slow_transfer(pair: &Pair) {
-    // 1 MiB a second, so three chunks take three seconds.
-    let speed = Value::Number(8 * 1024 * 1024);
+/// `speed` is what a member is held to, up and down.
+async fn slow_transfer(pair: &Pair, speed: i64) {
+    let speed = Value::Number(speed);
     pair.set(&[
         (keys::FILES_UPLOAD_SPEED_BPS, speed.clone()),
         (keys::FILES_DOWNLOAD_SPEED_BPS, speed),
@@ -981,7 +1000,7 @@ async fn an_upload_can_be_cancelled_taken_up_again_or_dropped() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn over_quic_an_upload_can_be_cancelled_just_the_same() {
-    let (pair, paths) = Pair::over_quic().await;
+    let (pair, paths) = Pair::over_quic(Server::start().await).await;
     let before = carried(&paths)[0];
     cancelled_uploads(&pair).await;
     // The retried upload, whole.

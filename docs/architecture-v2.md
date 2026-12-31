@@ -59,9 +59,11 @@ back on those. If every address it knows has stopped working, it looks in the pu
 A server also takes the app over QUIC, on the UDP port with its HTTPS port's number. Every QUIC stream carries what a
 TCP connection would, so routes, limits, the bandwidth cap and the address lists are the same, and the address lists
 follow a connection that moves to another network. When greeted over TCP, the server offers the port in an answer signed
-for that greeting. The app then moves files over QUIC at once, and its socket from the next connection, greeting over
-both and going on with whichever answers. TCP is there all the while: where UDP never passes, the app behaves as before,
-and where it dies, after a wait of up to 20 seconds. The certificate is held to the same rule as over TCP; nothing is
+for that greeting. The app then opens a QUIC connection when a file first needs it, and again after the server has
+closed it for carrying nothing; what is asked for before it is up goes over TCP. Its socket moves over from the next
+connection, greeting over both and going on with whichever answers. TCP is there all the while: where UDP never passes,
+the app behaves as before, and leaves file transfers on TCP for a minute after each failed try. Where UDP dies, what was
+under way waits up to 20 seconds. The certificate is held to the same rule as over TCP; nothing is
 resumed and no data goes before the handshake is done.
 
 The offer is made only to an app that came straight here: not through the relay, a tunnel or a proxy, and not yet at the

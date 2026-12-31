@@ -52,4 +52,6 @@ pub mod context {
     pub const CALL_EXPORT: &str = "oniontato call v2";
     /// MLS exporter label for the key one device's call frames are under; the context is the call id, then the device id.
     pub const MEDIA_EXPORT: &str = "oniontato media v1";
+    /// The release key signs the list of a release's files and their sums.
+    pub const RELEASE: &[u8] = b"oniontato-release-v1";
 }

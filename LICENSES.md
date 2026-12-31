@@ -17,6 +17,7 @@ Each part has its own licence. The full texts are in [`licenses/`](licenses), an
 | `crates/admin-api` | Dashboard API types | Apache-2.0 |
 | `crates/media` | Call media | Apache-2.0 |
 | `crates/tunnel` | Home server to relay connection | Apache-2.0 |
+| `crates/release` | Signing and checking releases | Apache-2.0 |
 | `spec/` | Specification text | [CC BY 4.0](licenses/CC-BY-4.0.txt) |
 
 ## Rules

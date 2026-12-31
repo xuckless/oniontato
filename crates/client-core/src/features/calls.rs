@@ -6,6 +6,7 @@ mod keys;
 use std::{
     collections::HashSet,
     path::PathBuf,
+    pin::Pin,
     sync::{Arc, PoisonError, Weak},
     time::Duration,
 };
@@ -22,7 +23,7 @@ use tokio::sync::mpsc;
 
 use super::{FeatureEvent, tell};
 use crate::{
-    AccountId, Id,
+    AccountId, Id, MediaEvents,
     action::OrgAction,
     conversations::Chat,
     ctx::{Ctx, Error, now, random, reply},
@@ -325,81 +326,88 @@ fn send(ctx: &Ctx, to: &[u8], body: Sealed) -> Result<(), Error> {
 
 /// What the media engine says, and signals whose key has come, until the call drops the engine. The context is held
 /// weakly: the call lives inside it.
-async fn listen(ctx: Weak<Ctx>, id: Id, mut events: mpsc::Receiver<MediaEvent>) {
-    let Some(new_key) = ctx.upgrade().map(|ctx| ctx.new_call_key.clone()) else {
-        return;
-    };
-    let mut speaking: HashSet<Vec<u8>> = HashSet::new();
-    loop {
-        let event = tokio::select! {
-            event = events.recv() => match event {
-                Some(event) => Some(event),
-                None => return,
-            },
-            () = new_key.notified() => None,
+fn listen(
+    ctx: Weak<Ctx>,
+    id: Id,
+    mut events: mpsc::Receiver<MediaEvent>,
+) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+    // Boxed with its type named: what it hears can start the next call, which listens again.
+    Box::pin(async move {
+        let Some(new_key) = ctx.upgrade().map(|ctx| ctx.new_call_key.clone()) else {
+            return;
         };
-        let Some(ctx) = ctx.upgrade() else { return };
-        let result = match event {
-            None => reopen(&ctx).await,
-            Some(MediaEvent::Signal { peer, signal }) => {
-                let body = match signal {
-                    Signal::Offer(sdp) => Sealed::Offer(sdp),
-                    Signal::Answer(sdp) => Sealed::Answer(sdp),
-                    Signal::Restart => Sealed::Restart(true),
-                    Signal::Candidate {
-                        candidate,
-                        sdp_mid,
-                        sdp_m_line_index,
-                    } => Sealed::Candidate(protocol::IceCandidate {
-                        candidate,
-                        sdp_mid,
-                        sdp_m_line_index,
-                    }),
-                };
-                send(&ctx, &peer, body)
-            }
-            Some(MediaEvent::Connected { peer }) => {
-                step(&ctx, Input::Media(id, MediaChange::Connected(peer))).await
-            }
-            Some(MediaEvent::Disconnected { peer }) => {
-                say(&ctx, Event::Peer(id, peer, PeerChange::Connected(false)));
-                Ok(())
-            }
-            Some(MediaEvent::Lost { peer }) => {
-                step(&ctx, Input::Media(id, MediaChange::Lost(peer))).await
-            }
-            Some(MediaEvent::Stopped { source }) => {
-                let track = match source {
-                    Source::OwnScreen => Track::Screen,
-                    _ => Track::Camera,
-                };
-                step(&ctx, Input::Media(id, MediaChange::Stopped(track))).await
-            }
-            Some(MediaEvent::Level {
-                peer: Some(peer),
-                level,
-            }) => {
-                let speaks = level > SPEAKING;
-                let changed = if speaks {
-                    speaking.insert(peer.clone())
-                } else {
-                    speaking.remove(&peer)
-                };
-                if changed {
-                    say(&ctx, Event::Peer(id, peer, PeerChange::Speaking(speaks)));
+        let mut speaking: HashSet<Vec<u8>> = HashSet::new();
+        loop {
+            let event = tokio::select! {
+                event = events.recv() => match event {
+                    Some(event) => Some(event),
+                    None => return,
+                },
+                () = new_key.notified() => None,
+            };
+            let Some(ctx) = ctx.upgrade() else { return };
+            let result = match event {
+                None => reopen(&ctx).await,
+                Some(MediaEvent::Signal { peer, signal }) => {
+                    let body = match signal {
+                        Signal::Offer(sdp) => Sealed::Offer(sdp),
+                        Signal::Answer(sdp) => Sealed::Answer(sdp),
+                        Signal::Restart => Sealed::Restart(true),
+                        Signal::Candidate {
+                            candidate,
+                            sdp_mid,
+                            sdp_m_line_index,
+                        } => Sealed::Candidate(protocol::IceCandidate {
+                            candidate,
+                            sdp_mid,
+                            sdp_m_line_index,
+                        }),
+                    };
+                    send(&ctx, &peer, body)
                 }
-                Ok(())
+                Some(MediaEvent::Connected { peer }) => {
+                    step(&ctx, Input::Media(id, MediaChange::Connected(peer))).await
+                }
+                Some(MediaEvent::Disconnected { peer }) => {
+                    say(&ctx, Event::Peer(id, peer, PeerChange::Connected(false)));
+                    Ok(())
+                }
+                Some(MediaEvent::Lost { peer }) => {
+                    step(&ctx, Input::Media(id, MediaChange::Lost(peer))).await
+                }
+                Some(MediaEvent::Stopped { source }) => {
+                    let track = match source {
+                        Source::OwnScreen => Track::Screen,
+                        _ => Track::Camera,
+                    };
+                    step(&ctx, Input::Media(id, MediaChange::Stopped(track))).await
+                }
+                Some(MediaEvent::Level {
+                    peer: Some(peer),
+                    level,
+                }) => {
+                    let speaks = level > SPEAKING;
+                    let changed = if speaks {
+                        speaking.insert(peer.clone())
+                    } else {
+                        speaking.remove(&peer)
+                    };
+                    if changed {
+                        say(&ctx, Event::Peer(id, peer, PeerChange::Speaking(speaks)));
+                    }
+                    Ok(())
+                }
+                Some(MediaEvent::Level { peer: None, .. }) => Ok(()),
+                Some(MediaEvent::Problem { message }) => {
+                    ctx.emit.problem(message);
+                    Ok(())
+                }
+            };
+            if let Err(error) = result {
+                log::warn!("call: {error}");
             }
-            Some(MediaEvent::Level { peer: None, .. }) => Ok(()),
-            Some(MediaEvent::Problem { message }) => {
-                ctx.emit.problem(message);
-                Ok(())
-            }
-        };
-        if let Err(error) = result {
-            log::warn!("call: {error}");
         }
-    }
+    })
 }
 
 /// The server leaves the host out when it has no domain: then it is where we reached it.
@@ -415,7 +423,12 @@ fn with_host(url: &str, address: &str) -> String {
 }
 
 /// Starts the media engine for a call the server has us in.
-fn connect(ctx: &Arc<Ctx>, call: &protocol::Call, id: Id, video: bool) -> Result<Joined, Error> {
+async fn connect(
+    ctx: &Arc<Ctx>,
+    call: &protocol::Call,
+    id: Id,
+    video: bool,
+) -> Result<Joined, Error> {
     let factory = ctx
         .media
         .lock()
@@ -452,18 +465,19 @@ fn connect(ctx: &Arc<Ctx>, call: &protocol::Call, id: Id, video: bool) -> Result
     };
     let chosen = config.chosen.clone();
     let (sender, events) = mpsc::channel(EVENTS);
-    let media = factory(
-        config,
-        Arc::new(move |event| {
-            if matches!(event, MediaEvent::Level { .. }) && sender.capacity() < EVENTS / 2 {
-                return;
-            }
-            // Closed once the call is over. A signal lost because we are that far behind is mended by the next try.
-            if let Err(mpsc::error::TrySendError::Full(_)) = sender.try_send(event) {
-                log::warn!("call media says more than can be followed");
-            }
-        }),
-    )?;
+    let report: MediaEvents = Arc::new(move |event| {
+        if matches!(event, MediaEvent::Level { .. }) && sender.capacity() < EVENTS / 2 {
+            return;
+        }
+        // Closed once the call is over. A signal lost because we are that far behind is mended by the next try.
+        if let Err(mpsc::error::TrySendError::Full(_)) = sender.try_send(event) {
+            log::warn!("call media says more than can be followed");
+        }
+    });
+    // Opening the system's devices takes a moment, and everything else runs on this thread.
+    let media = tokio::task::spawn_blocking(move || factory(config, report))
+        .await
+        .map_err(|_| oniontato_media::Error::Failed("the media engine did not start".into()))??;
     // Someone without a microphone or camera still hears and sees the others.
     let turned_on = |result: Result<(), oniontato_media::Error>| match result {
         Ok(()) => true,
@@ -547,21 +561,28 @@ async fn enter(ctx: &Arc<Ctx>, call: protocol::Call, video: bool) -> Result<Opti
         stage: Stage::Ringing,
     };
     say(ctx, shown(ctx, &live, call.video, phase, call.expires_at));
-    let entered = Keys::new(&ctx.core(), conversation, id).and_then(|keys| {
-        *ctx.call_keys() = Some(keys);
-        let video = video && flag(ctx, settings::CALLS_VIDEO);
-        let mut joined = connect(ctx, &call, id, video)?;
-        say(ctx, Event::Own(id, joined.mine));
-        let meshed = mesh(ctx, id, &mut joined, &call);
-        live.stage = Stage::Joined(joined);
-        meshed
-    });
+    // The core's lock ends with this statement: what follows takes it again.
+    let keys = Keys::new(&ctx.core(), conversation, id);
+    let entered = match keys {
+        Ok(keys) => {
+            *ctx.call_keys() = Some(keys);
+            let video = video && flag(ctx, settings::CALLS_VIDEO);
+            match connect(ctx, &call, id, video).await {
+                Ok(mut joined) => {
+                    say(ctx, Event::Own(id, joined.mine));
+                    let meshed = mesh(ctx, id, &mut joined, &call);
+                    live.stage = Stage::Joined(joined);
+                    meshed
+                }
+                Err(error) => Err(error),
+            }
+        }
+        Err(error) => Err(error),
+    };
     match entered {
         Ok(()) => Ok(Some(live)),
-        Err(error) => {
-            fail(ctx, live, error.to_string()).await?;
-            Err(error)
-        }
+        // The call shows why.
+        Err(error) => fail(ctx, live, error.to_string()).await.map(|()| None),
     }
 }
 
@@ -717,8 +738,8 @@ async fn step(ctx: &Arc<Ctx>, input: Input) -> Result<(), Error> {
             result?;
         }
         (live, Input::Server(call)) => {
-            let conversation = Id::from_slice(&call.conversation_id).ok_or(Error::Protocol)?;
-            *slot = follow(ctx, live, conversation, &call, elsewhere).await?;
+            *slot = live;
+            let conversation = follow(ctx, &mut slot, &call, elsewhere).await?;
             drop(slot);
             if !call.note_by.is_empty() && call.note_by[..] == mine(ctx)?.1[..] {
                 write_note(ctx, conversation, &call).await?;
@@ -731,8 +752,8 @@ async fn step(ctx: &Arc<Ctx>, input: Input) -> Result<(), Error> {
                 Some(live) if matches!(live.stage, Stage::Ringing) => finish(ctx, live),
                 Some(live) => match join(ctx, live.id).await {
                     Ok(call) => {
-                        let conversation = live.conversation;
-                        *slot = follow(ctx, Some(live), conversation, &call, elsewhere).await?;
+                        *slot = Some(live);
+                        follow(ctx, &mut slot, &call, elsewhere).await?;
                     }
                     // The next sign-in asks again.
                     Err(Error::Offline) => *slot = Some(live),
@@ -761,29 +782,30 @@ async fn step(ctx: &Arc<Ctx>, input: Input) -> Result<(), Error> {
     Ok(())
 }
 
-/// How our call goes on now that the server describes one, ours or not.
+/// How our call goes on now that the server describes one, ours or not. Returns the described call's conversation.
+/// The call leaves its place only when it ends.
 async fn follow(
     ctx: &Arc<Ctx>,
-    live: Option<Live>,
-    conversation: Id,
+    slot: &mut Option<Live>,
     call: &protocol::Call,
     elsewhere: bool,
-) -> Result<Option<Live>, Error> {
+) -> Result<Id, Error> {
     let id = Id::from_slice(&call.call_id).ok_or(Error::Protocol)?;
+    let conversation = Id::from_slice(&call.conversation_id).ok_or(Error::Protocol)?;
     let (me, device) = mine(ctx)?;
     let over = call.peers.is_empty();
     let ours = call.peers.iter().any(|p| p.user_id[..] == me.0);
     let listed = call.peers.iter().any(|p| p.device_id[..] == device[..]);
-    if live
+    if slot
         .as_ref()
         .is_some_and(|live| live.id == id && call.revision < live.revision)
     {
-        return Ok(live);
+        return Ok(conversation);
     }
     say(ctx, Event::Active(conversation, (!over).then_some(id)));
-    match live {
+    match slot {
         // This device was in it when the app ended.
-        None if listed => leave(ctx, id).await.map(|()| None),
+        None if listed => leave(ctx, id).await?,
         None if call.ringing && !ours && !elsewhere && call.started_by[..] != me.0 => {
             let live = Live {
                 id,
@@ -793,43 +815,47 @@ async fn follow(
             };
             let phase = CallPhase::RingingIn;
             say(ctx, shown(ctx, &live, call.video, phase, call.expires_at));
-            Ok(Some(live))
+            *slot = Some(live);
         }
-        Some(mut live) if live.id == id => {
+        Some(live) if live.id == id => {
             live.revision = call.revision;
-            match &mut live.stage {
-                Stage::Ringing if call.ringing && !ours => Ok(Some(live)),
+            // Why it is over for this device, when it is: what to say, and whether the call keeps showing it.
+            let end = match &mut live.stage {
+                Stage::Ringing if call.ringing && !ours => None,
                 // Over, declined or answered on another of our devices, or it rang long enough.
-                Stage::Ringing => {
-                    finish(ctx, live);
-                    Ok(None)
-                }
-                Stage::Joined(_) if over => {
-                    finish(ctx, live);
-                    Ok(None)
-                }
-                Stage::Joined(_) if !listed => {
-                    finish(ctx, live);
-                    let why = match ours {
-                        true => "The call goes on on another of your devices.",
-                        false => "You are no longer in the call.",
-                    };
-                    notice(ctx, why.into());
-                    Ok(None)
-                }
+                Stage::Ringing => Some(Ok(None)),
+                Stage::Joined(_) if over => Some(Ok(None)),
+                Stage::Joined(_) if !listed => Some(Ok(Some(match ours {
+                    true => "The call goes on on another of your devices.",
+                    false => "You are no longer in the call.",
+                }))),
                 Stage::Joined(joined) => match mesh(ctx, id, joined, call) {
                     Ok(()) => {
                         if !joined.peers.is_empty() {
                             say(ctx, Event::Phase(id, CallPhase::Connecting));
                         }
-                        Ok(Some(live))
+                        None
                     }
-                    Err(error) => fail(ctx, live, error.to_string()).await.map(|()| None),
+                    Err(error) => Some(Err(error.to_string())),
                 },
+            };
+            if let Some(end) = end
+                && let Some(live) = slot.take()
+            {
+                match end {
+                    Ok(why) => {
+                        finish(ctx, live);
+                        if let Some(why) = why {
+                            notice(ctx, why.into());
+                        }
+                    }
+                    Err(why) => fail(ctx, live, why).await?,
+                }
             }
         }
-        other => Ok(other),
+        _ => {}
     }
+    Ok(conversation)
 }
 
 async fn media_changed(
@@ -912,7 +938,14 @@ fn turn(ctx: &Ctx, live: &mut Live, track: Track, on: bool) -> Result<(), Error>
 
 /// Shows an emoji for a moment.
 fn show_reaction(ctx: &Arc<Ctx>, call: Id, from: Id, emoji: String) -> Result<(), Error> {
-    if emoji.is_empty() || emoji.len() > REACTION_BYTES || emoji.chars().any(char::is_alphanumeric)
+    // A keycap is the one emoji made from a digit.
+    let keycap = emoji.strip_suffix('\u{20E3}').is_some_and(|base| {
+        let base = base.trim_end_matches('\u{FE0F}');
+        base.len() == 1 && base.starts_with(|c: char| c.is_ascii_digit() || "#*".contains(c))
+    });
+    if emoji.is_empty()
+        || emoji.len() > REACTION_BYTES
+        || !keycap && emoji.chars().any(char::is_alphanumeric)
     {
         return Err(Error::Invalid("A reaction is one emoji."));
     }

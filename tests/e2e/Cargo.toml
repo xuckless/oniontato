@@ -17,6 +17,8 @@ oniontato-relay.workspace = true
 oniontato-tunnel.workspace = true
 rcgen.workspace = true
 rustls.workspace = true
+oniontato-media = { workspace = true, features = ["synthetic"] }
+oniontato-policy.workspace = true
 oniontato-server.workspace = true
 env_logger.workspace = true
 futures.workspace = true

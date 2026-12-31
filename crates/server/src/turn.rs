@@ -12,7 +12,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch};
 use turn::auth::{AuthHandler, generate_auth_key};
 use turn::relay::RelayAddressGenerator;
-use turn::server::Server;
+pub use turn::server::Server;
 use turn::server::config::{ConnConfig, ServerConfig};
 use webrtc_util::{Conn, Result};
 

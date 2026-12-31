@@ -188,7 +188,17 @@ async fn run(
                     engine.emit.problem(error);
                 }
             }
-            Input::Event(event) => engine.apply(event),
+            Input::Event(event) => {
+                // Removed, suspended or revoked: the server can no longer tell us that our call is over.
+                if let Event::Change(
+                    account,
+                    Change::Connection(state::Connection::Refused { .. }),
+                ) = &event
+                {
+                    engine.job(*account, OrgAction::EndCall);
+                }
+                engine.apply(event);
+            }
             Input::Start(account) => {
                 engine.order.push(account);
                 if let Err(error) = engine.save_order().and_then(|()| engine.start(account)) {

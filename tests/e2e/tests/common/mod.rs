@@ -1,4 +1,6 @@
 //! A server with its admin API, and people with real clients. Everything waits on conditions, never on time.
+// Each test binary uses its own part of this.
+#![allow(dead_code)]
 
 use std::{path::Path, sync::Arc, time::Duration};
 
@@ -139,6 +141,16 @@ impl Person {
         })
     }
 
+    /// Ends this app and starts it again on the same data.
+    pub async fn restart(&mut self) {
+        let mut old = self.client.changes();
+        self.client = Self::client(self._dir.path());
+        // The old engine has let go of the data once its changes end.
+        tokio::time::timeout(PATIENCE, async { while old.next().await.is_some() {} })
+            .await
+            .expect("the old client ends");
+    }
+
     /// Waits until `find` finds something in the state.
     pub async fn until<T>(&self, what: &str, find: impl Fn(&AppState) -> Option<T>) -> T {
         let mut changes = self.client.changes();
@@ -153,8 +165,8 @@ impl Person {
         let Ok(found) = found.await else {
             let state = self.client.state();
             panic!(
-                "{} waited for: {what}\n{:?}\n{:?}\n{:?}",
-                self.name, state.join, state.notices, state.accounts
+                "{} waited for: {what}\n{:?}\n{:?}\n{:?}\n{:?}",
+                self.name, state.join, state.notices, state.call, state.accounts
             );
         };
         found

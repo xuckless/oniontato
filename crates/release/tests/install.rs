@@ -5,123 +5,26 @@
 
 use std::{
     fs,
-    io::{BufRead, BufReader, Write},
-    net::TcpListener,
+    io::Write,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{Arc, Mutex},
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use oniontato_protocol::sign::{Keys, SEED};
 use oniontato_release::sign;
 
+mod common;
+use common::{CHECKER, Key, World, run, write};
+
 const SCRIPT: &str = include_str!("../../../scripts/install.sh");
-const CHECKER: &str = env!("CARGO_BIN_EXE_oniontato-release");
 const OS: &str = if cfg!(target_os = "macos") {
     "macos"
 } else {
     "linux"
 };
 const ARCH: &str = std::env::consts::ARCH;
-/// What the server sends only half of.
-type Cut = Arc<Mutex<Option<String>>>;
-
-fn run(command: &mut Command) {
-    let status = command.status().expect("the command starts");
-    assert!(status.success(), "{command:?}");
-}
-
-fn write(path: &Path, bytes: impl AsRef<[u8]>, mode: u32) {
-    fs::create_dir_all(path.parent().expect("a folder")).expect("folder");
-    fs::write(path, bytes).expect("written");
-    fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("mode");
-}
-
-fn serve(root: PathBuf, cut: Cut) -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
-    let address = format!("http://{}", listener.local_addr().expect("an address"));
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { return };
-            let mut reader = BufReader::new(stream.try_clone().expect("a stream"));
-            let mut request = String::new();
-            if reader.read_line(&mut request).is_err() {
-                continue;
-            }
-            let mut header = String::new();
-            while reader.read_line(&mut header).is_ok_and(|n| n > 2) {
-                header.clear();
-            }
-            let path = request.split(' ').nth(1).unwrap_or_default();
-            let (status, body) = match fs::read(root.join(path.trim_start_matches('/'))) {
-                Ok(body) => ("200 OK", body),
-                Err(_) => ("404 Not Found", Vec::new()),
-            };
-            let half = cut
-                .lock()
-                .expect("the cut")
-                .as_ref()
-                .is_some_and(|name| path.ends_with(name.as_str()));
-            let sent = if half { body.len() / 2 } else { body.len() };
-            let head = format!(
-                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            );
-            // The script may hang up first.
-            let _ = stream.write_all(head.as_bytes());
-            let _ = stream.write_all(&body[..sent]);
-        }
-    });
-    address
-}
-
-/// A release key: the half ssh-keygen holds, and the half `oniontato-release` checks.
-struct Key {
-    ssh: PathBuf,
-    public: String,
-    hybrid: Keys,
-}
-
-struct World {
-    root: tempfile::TempDir,
-    url: String,
-    cut: Cut,
-    old: Key,
-    new: Key,
-}
-
 impl World {
-    fn new() -> Self {
-        let root = tempfile::tempdir().expect("a folder");
-        let cut = Cut::default();
-        let url = serve(root.path().join("site"), Arc::clone(&cut));
-        fs::create_dir_all(root.path().join("home dir")).expect("home");
-        let key = |name: &str| {
-            let ssh = root.path().join(name);
-            run(Command::new("ssh-keygen")
-                .args(["-q", "-t", "ed25519", "-N", "", "-C", "", "-f"])
-                .arg(&ssh));
-            let public = fs::read_to_string(ssh.with_extension("pub")).expect("public");
-            let mut seed = [0; SEED];
-            getrandom::getrandom(&mut seed).expect("randomness");
-            Key {
-                ssh,
-                public: public.trim().to_owned(),
-                hybrid: Keys::from_seed(&seed).expect("a seed"),
-            }
-        };
-        let (old, new) = (key("old"), key("new"));
-        Self {
-            root,
-            url,
-            cut,
-            old,
-            new,
-        }
-    }
-
     fn home(&self) -> PathBuf {
         self.root.path().join("home dir")
     }
@@ -131,10 +34,6 @@ impl World {
             .replace("https://github.com/xuckless/oniontato/releases", &self.url)
             .replace("@SSH_KEY@", &keys.public)
             .replace("@HYBRID_KEY@", &STANDARD.encode(keys.hybrid.public()))
-    }
-
-    fn folder(&self, version: &str) -> PathBuf {
-        self.root.path().join(format!("site/download/v{version}"))
     }
 
     /// Both archives of `version`, whose installer holds `carries`, signed with `signed`, as the newest release.
@@ -153,14 +52,13 @@ impl World {
                 "macos" => files.join(format!("{title}.app/Contents/MacOS")),
                 _ => files.clone(),
             };
-            for program in programs {
-                write(
-                    &programs_in.join(program),
+            for name_of in programs {
+                program(
+                    &programs_in.join(name_of),
                     format!("#!/bin/sh\necho {version}\n"),
-                    0o755,
                 );
             }
-            write(&files.join("icon.svg"), "<svg/>", 0o644);
+            write(&files.join("icon.svg"), "<svg/>");
             fs::copy(CHECKER, files.join("oniontato-release")).expect("the checker");
             fs::create_dir_all(&folder).expect("folder");
             run(Command::new("tar")
@@ -170,49 +68,8 @@ impl World {
                 .arg(&files)
                 .arg("."));
         }
-        write(&folder.join("install.sh"), self.script(carries), 0o644);
+        write(&folder.join("install.sh"), self.script(carries));
         self.seal(version, signed);
-    }
-
-    /// Writes the list of what the folder of `version` holds now, and signs it.
-    fn seal(&self, version: &str, signed: &Key) {
-        let folder = self.folder(version);
-        let mut names: Vec<PathBuf> = fs::read_dir(&folder)
-            .expect("folder")
-            .map(|entry| entry.expect("entry").path())
-            .filter(|path| !path.to_string_lossy().contains("SHA256SUMS"))
-            .collect();
-        names.sort();
-        let list = Command::new(CHECKER)
-            .args(["list", version, "2026-12-31"])
-            .args(names)
-            .output()
-            .expect("the list");
-        assert!(list.status.success());
-        self.sign(version, &list.stdout, signed);
-        self.newest(version);
-    }
-
-    /// Offers the list of `version` as the newest.
-    fn newest(&self, version: &str) {
-        let to = self.root.path().join("site/latest/download");
-        fs::create_dir_all(&to).expect("folder");
-        for file in ["SHA256SUMS", "SHA256SUMS.sig", "SHA256SUMS.hybrid"] {
-            fs::copy(self.folder(version).join(file), to.join(file)).expect("copied");
-        }
-    }
-
-    fn sign(&self, version: &str, list: &[u8], signed: &Key) {
-        let folder = self.folder(version);
-        write(&folder.join("SHA256SUMS"), list, 0o644);
-        let _ = fs::remove_file(folder.join("SHA256SUMS.sig"));
-        run(Command::new("ssh-keygen")
-            .args(["-q", "-Y", "sign", "-n", "oniontato-release", "-f"])
-            .arg(&signed.ssh)
-            .arg(folder.join("SHA256SUMS"))
-            .stderr(Stdio::null()));
-        let hybrid = sign(&signed.hybrid, list).expect("signed");
-        write(&folder.join("SHA256SUMS.hybrid"), hybrid, 0o644);
     }
 
     /// `sh` with these arguments, `input` on its standard input, and nothing of this computer's own settings.
@@ -278,6 +135,11 @@ impl World {
                 .all(|entry| ["app", "server"].contains(&&*entry.file_name().to_string_lossy()))
         })
     }
+}
+
+fn program(path: &Path, text: impl AsRef<[u8]>) {
+    write(path, text);
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("mode");
 }
 
 #[track_caller]
@@ -397,16 +259,14 @@ fn install_update_and_remove_both() {
         );
         // What the app itself adds while it runs.
         let start = world.home().join(".config/autostart/Oniontato.desktop");
-        write(&start, format!("Exec={}\n", program.display()), 0o644);
+        write(&start, format!("Exec={}\n", program.display()));
         write(
             &share.join("applications/com.oniontato.oniontato-handler.desktop"),
             "x",
-            0o644,
         );
         write(
             &world.home().join(".config/mimeapps.list"),
             "[Default Applications]\nx-scheme-handler/oniontato=com.oniontato.oniontato-handler.desktop;\nx-scheme-handler/https=browser.desktop;\n",
-            0o644,
         );
     }
 
@@ -418,8 +278,8 @@ fn install_update_and_remove_both() {
         data("com.oniontato.oniontato"),
         data("com.oniontato.dashboard"),
     );
-    write(&app_data.join("account"), "kept", 0o600);
-    write(&server_data.join("server/oniontato.db"), "kept", 0o600);
+    write(&app_data.join("account"), "kept");
+    write(&server_data.join("server/oniontato.db"), "kept");
 
     let gone = world.kept("app", &["--uninstall"]);
     assert!(
@@ -506,7 +366,7 @@ fn a_failed_update_leaves_what_was_there() {
         (
             "a changed archive",
             |w| {
-                write(&w.folder("1.1.0").join(archive()), "not it", 0o644);
+                write(&w.folder("1.1.0").join(archive()), "not it");
                 SYSTEM.to_owned()
             },
             "does not match the signed list",
@@ -521,7 +381,7 @@ fn a_failed_update_leaves_what_was_there() {
             "a changed list",
             |w| {
                 let changed = sums(w).replace("2026-12-31", "2027-01-01");
-                write(&latest(w, "SHA256SUMS"), changed, 0o644);
+                write(&latest(w, "SHA256SUMS"), changed);
                 SYSTEM.to_owned()
             },
             "not signed with the key",
@@ -538,7 +398,7 @@ fn a_failed_update_leaves_what_was_there() {
             "only the classical signature right",
             |w| {
                 let forged = sign(&w.new.hybrid, sums(w).as_bytes()).expect("signed");
-                write(&latest(w, "SHA256SUMS.hybrid"), forged, 0o644);
+                write(&latest(w, "SHA256SUMS.hybrid"), forged);
                 SYSTEM.to_owned()
             },
             "not signed with the key",
@@ -580,7 +440,7 @@ fn a_failed_update_leaves_what_was_there() {
             |w| {
                 let bin = w.root.path().join("full");
                 let tar = "#!/bin/sh\necho 'No space left on device' >&2\nexit 2\n";
-                write(&bin.join("tar"), tar, 0o755);
+                program(&bin.join("tar"), tar);
                 format!("{}:{SYSTEM}", bin.display())
             },
             "could not unpack",

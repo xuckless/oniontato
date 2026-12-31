@@ -74,7 +74,8 @@ conversation id. Keep several past epochs so late messages still decrypt.
 
 `Client::start(ClientConfig { data_dir, storage_key: [u8; 32], .. }) -> Client` runs its own tokio thread.
 `client.state() -> Arc<AppState>`, `client.changes() -> impl Stream` (coalesced), `client.send(Action)`,
-`client.media(...)` hooks a `CallMedia` factory in. Reducer in `reducer.rs`, pure, unit tested; effects by feature.
+`client.media(...)` hooks a `CallMedia` factory in.
+`quic.rs` dials a server that offered QUIC; `net.rs` chooses between that and TCP. Reducer in `reducer.rs`, pure, unit tested; effects by feature.
 Storage: one SQLite file for each account, every value sealed with the storage key. Reconnect with backoff and jitter. The server
 key is pinned from the invite; on `wss` the served certificate must match `tls_cert_sha256` when it is given. Feature `fixtures`:
 `fixtures::demo()` gives a rich `AppState` for interface tests.
@@ -84,7 +85,7 @@ key is pinned from the invite; on `wss` the served certificate must match `tls_c
 Library plus the binary `oniontato-server` (`serve`, `admin-token`, `backup`). Axum, one SQLite file (WAL) and a blob folder.
 Modules by feature; each request handler checks role and policy in one place. Admin API as in `oniontato-admin-api`;
 the token is made on first start, in a file only the owner may read. Built-in certificate (Let's Encrypt), STUN and TURN on
-the call port, and the tunnel to a relay. Everything is rate limited and size limited. Events live in a per-device mailbox.
+the call port, QUIC on the HTTPS port's number (`quic.rs`), and the tunnel to a relay. Everything is rate limited and size limited. Events live in a per-device mailbox.
 TURN credentials last as long as the call and carry the org's bandwidth cap.
 
 ## relay and tunnel

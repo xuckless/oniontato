@@ -54,6 +54,21 @@ An invite link can list several addresses for one server (domain, the owner's ow
 order. A signed-in app is told where the server is reached now, keeps the new addresses ahead of the old ones and falls
 back on those. If every address it knows has stopped working, it looks in the public directory, below.
 
+### The app over QUIC
+
+A server also takes the app over QUIC, on the UDP port with its HTTPS port's number. Every QUIC stream carries what a
+TCP connection would, so routes, limits, the bandwidth cap and the address lists are the same, and the address lists
+follow a connection that moves to another network. When greeted over TCP, the server offers the port in an answer signed
+for that greeting. The app then moves files over QUIC at once, and its socket from the next connection, greeting over
+both and going on with whichever answers. TCP is there all the while: where UDP never passes, the app behaves as before,
+and where it dies, after a wait of up to 20 seconds. The certificate is held to the same rule as over TCP; nothing is
+resumed and no data goes before the handshake is done.
+
+The offer is made only to an app that came straight here: not through the relay, a tunnel or a proxy, and not yet at the
+router's address, where no UDP port is opened for it. Whoever forwards the HTTPS port by hand forwards UDP with it to get
+QUIC. The dashboard stays on TCP, and so does the certificate authority's check. A server whose call port has the HTTPS
+port's number serves no QUIC.
+
 ### Without a domain
 
 A server with no certificate of its own makes one and keeps it in its data folder. No authority vouches for it, so the
@@ -65,8 +80,8 @@ certificate.
 
 **Who gets an answer under it.** Only this computer (and a proxy the owner named), until the owner chooses a way that
 needs others: *Only my home network*, or people anywhere through the router's port (`direct` in the server's settings,
-off by default, set by the click *People anywhere*). Until then a connection from another computer is closed before TLS, also on a machine with a public
-address. A server with a domain, certificate files or a proxy of its own doesn't go by this.
+off by default, set by the click *People anywhere*). Until then a connection from another computer is closed before TLS, and its QUIC gets no answer,
+also on a machine with a public address. A server with a domain, certificate files or a proxy of its own doesn't go by this.
 
 ### The public directory
 

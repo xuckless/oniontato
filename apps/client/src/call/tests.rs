@@ -1,6 +1,10 @@
 //! The banner and the call window in every phase, with several people and pictures.
 
-use std::sync::{Arc, Mutex};
+use std::{
+    cell::RefCell,
+    rc::Rc,
+    sync::{Arc, Mutex},
+};
 
 use futures::FutureExt as _;
 use oniontato_client_core::{
@@ -15,7 +19,7 @@ use oniontato_policy::{Policy, Value, keys};
 use oniontato_ui_kit::text::{SCREEN_SILENT, clock, now_ms};
 use parallax::gpui::{self, TestAppContext, VisualTestContext};
 
-use super::{Cue, Engine, captures, window};
+use super::{Cue, Engine, captures, follow, window};
 use crate::{
     app_tests::{at, home},
     testing::{Screen, WIDE, open, open_view},
@@ -574,5 +578,73 @@ fn what_is_read_beside_the_call_counts_as_watched(cx: &mut TestAppContext) {
         call.draw();
         assert_eq!(posted(&mut call) > already, rings, "{what}");
         assert_eq!(call.taken().contains(&read), marks, "{what}");
+    }
+}
+
+/// The window that is there for a call, followed as the call changes.
+#[gpui::test]
+fn the_call_window_comes_and_goes_with_the_call(cx: &mut TestAppContext) {
+    let mut app = open(cx, at(OrgPage::Home, |_| {}), WIDE);
+    // The sounds are asked for and not played: tests open no audio device.
+    let cues: Rc<RefCell<Vec<Cue>>> = Default::default();
+    let heard = cues.clone();
+    app.cx.update(|_, cx| {
+        follow(
+            Engine::default(),
+            move |cue, _| {
+                heard.borrow_mut().push(cue);
+                None
+            },
+            cx,
+        );
+    });
+    let call = |phase, id: u8| in_call(phase, |call| call.id = Id([id; 16]));
+    let none = || at(OrgPage::Home, |_| {});
+    let active = CallPhase::Active { since: 1 };
+    // The state, whether a call window is there then, whether it is the one of the row before, and the cue.
+    let rows = [
+        (none(), false, false, None),
+        (call(CallPhase::RingingIn, 1), false, false, Some(Cue::Ring)),
+        (
+            call(CallPhase::Connecting, 1),
+            true,
+            false,
+            Some(Cue::Quiet),
+        ),
+        (call(active.clone(), 1), true, true, Some(Cue::Connected)),
+        (call(active, 2), true, false, None),
+        (none(), false, false, Some(Cue::Ended)),
+        (
+            call(CallPhase::RingingOut, 3),
+            true,
+            false,
+            Some(Cue::Ringback),
+        ),
+        (
+            call(CallPhase::Failed("No answer.".into()), 3),
+            true,
+            true,
+            Some(Cue::Ended),
+        ),
+        (none(), false, false, None),
+    ];
+    let mut before = None;
+    for (row, (state, there, same, cue)) in rows.into_iter().enumerate() {
+        cues.borrow_mut().clear();
+        app.show(state);
+        app.draw();
+        let main = app.cx.update(|window, _| window.window_handle());
+        let others: Vec<_> = app
+            .cx
+            .cx
+            .windows()
+            .into_iter()
+            .filter(|window| *window != main)
+            .collect();
+        assert_eq!(others.len(), usize::from(there), "row {row}");
+        let window = others.first().copied();
+        assert_eq!(window.is_some() && window == before, same, "row {row}");
+        before = window;
+        assert_eq!(*cues.borrow(), Vec::from_iter(cue), "row {row}");
     }
 }

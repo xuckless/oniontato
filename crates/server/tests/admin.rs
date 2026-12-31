@@ -12,7 +12,7 @@ use oniontato_admin_api::server_config::Certificate;
 use oniontato_admin_api::{
     CONTENT_TYPE, CertificateFiles, DashboardAccess, NewOrg, PATH, prost::Message as _,
 };
-use oniontato_server::{App, admin, config::Config, reach::Relayed, router};
+use oniontato_server::{App, admin, config::Config, reach::NoAdmin, router};
 use tempfile::TempDir;
 use tower::ServiceExt as _;
 
@@ -82,6 +82,7 @@ impl Server {
         let mut request = Request::builder()
             .method(method.clone())
             .uri(format!("{PATH}/{path}"))
+            .header(header::HOST, "127.0.0.1:8443")
             .header(header::CONTENT_TYPE, CONTENT_TYPE)
             .extension(ConnectInfo(peer));
         let token = match token {
@@ -100,7 +101,7 @@ impl Server {
         };
         let mut request = request.body(Body::from(body.encode_to_vec())).unwrap();
         if peer.ip().to_string() == "203.0.113.7" {
-            request.extensions_mut().insert(Relayed);
+            request.extensions_mut().insert(NoAdmin);
         }
         router(self.app.clone())
             .oneshot(request)

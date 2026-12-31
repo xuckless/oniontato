@@ -16,8 +16,8 @@ use oniontato_media::{
 };
 use oniontato_policy::keys as settings;
 use oniontato_protocol::{
-    self as protocol, MediaState, call_signal_content::Body as Sealed, client_frame, content,
-    server_frame,
+    self as protocol, MediaState, address, call_signal_content::Body as Sealed, client_frame,
+    content, server_frame,
 };
 use tokio::sync::mpsc;
 
@@ -414,7 +414,8 @@ fn listen(
     })
 }
 
-/// The server leaves the host out when it has no domain: then it is where we reached it.
+/// Where to find the server's STUN and TURN. The server leaves the host out when it has no domain: then it is where we
+/// reached it. So too on a tailnet, which carries calls, whatever public name the server has.
 fn with_host(url: &str, address: &str) -> String {
     let host = address.split_once("://").map_or(address, |(_, rest)| rest);
     let host = host.split('/').next().unwrap_or_default();
@@ -423,7 +424,18 @@ fn with_host(url: &str, address: &str) -> String {
         Some((name, port)) if !port.contains(']') => name,
         _ => host,
     };
-    url.replacen("::", &format!(":{host}:"), 1)
+    let parts = url.split_once(':').and_then(|(scheme, rest)| {
+        let (named, port) = rest.rsplit_once(':')?;
+        Some((scheme, named, port))
+    });
+    match parts {
+        Some((scheme, named, port))
+            if named.is_empty() || address::span(address) == Ok(address::Span::Tailnet) =>
+        {
+            format!("{scheme}:{host}:{port}")
+        }
+        _ => url.to_owned(),
+    }
 }
 
 /// Starts the media engine for a call the server has us in.
@@ -1211,6 +1223,17 @@ mod tests {
                 "stun:other.example:3478",
                 "https://chat.example.com",
                 "stun:other.example:3478",
+            ),
+            // A tailnet carries calls; the name the server has elsewhere may not.
+            (
+                "turn:chat.example.com:3478?transport=udp",
+                "http://100.64.0.1:8443",
+                "turn:100.64.0.1:3478?transport=udp",
+            ),
+            (
+                "stun:chat.example.com:3478",
+                "http://box.tail1234.ts.net:8443",
+                "stun:box.tail1234.ts.net:3478",
             ),
         ] {
             assert_eq!(with_host(url, address), wanted);

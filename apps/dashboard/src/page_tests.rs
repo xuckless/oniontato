@@ -21,7 +21,7 @@ use crate::{
         Here, Link,
         tests::{own_folder, until},
     },
-    settings::{NETWORK_RISK, PLAIN_BACKUP_RISK, PLAIN_HTTP_RISK},
+    settings::{NETWORK_RISK, PLAIN_BACKUP_RISK, PLAIN_HTTP_RISK, WAYS_IN},
 };
 
 /// How many times over the computer is being kept awake.
@@ -238,6 +238,15 @@ pub fn walk(program: &Path, cx: &mut TestAppContext) {
 
     app.page("Server settings");
     app.fill("Bandwidth limit (Mbit/s, 0 is none)", "2");
+    app.says(WAYS_IN[0]);
+    app.fill(
+        "Addresses of your tunnel or proxy (commas between)",
+        "https://chat.example.com, http://100.64.0.1:8443",
+    );
+    app.fill(
+        "Proxy on another computer or container (its IP)",
+        "172.18.0.5",
+    );
     for (control, risk) in [
         ("Let other computers use plain HTTP", PLAIN_HTTP_RISK),
         ("Encrypt backups", PLAIN_BACKUP_RISK),
@@ -263,6 +272,11 @@ pub fn walk(program: &Path, cx: &mut TestAppContext) {
     assert_eq!(written.bandwidth_bps, 2_000_000);
     assert!(written.plain_http_for_others && !written.backup_encrypted);
     assert!(written.start_at_login && written.keep_awake);
+    assert_eq!(
+        written.public_origins,
+        ["https://chat.example.com", "http://100.64.0.1:8443"]
+    );
+    assert_eq!(written.proxy.as_deref(), Some("172.18.0.5"));
     assert_eq!(written.dashboard_access, 1);
 
     // Another dashboard looks after it from outside, with its token.

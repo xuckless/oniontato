@@ -83,6 +83,10 @@ message ServerConfig {
   DashboardAccess dashboard_access = 18;
   // Lets other computers speak plain HTTP to a server without a certificate: only behind a proxy that does TLS.
   bool plain_http_for_others = 19;
+  // A reverse proxy on another address (a container): only it is believed about who a visitor is. Its IP address.
+  optional string proxy = 20;
+  // Origins of the owner's own tunnel or proxy, put in invites: https://, or http:// for loopback and tailnet.
+  repeated string public_origins = 21;
 }
 
 message OrgSummary {

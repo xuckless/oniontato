@@ -6026,6 +6026,7 @@ dependencies = [
  "log",
  "oniontato-admin-api",
  "oniontato-policy",
+ "oniontato-protocol",
  "oniontato-ui-kit",
  "parallax",
  "parallax-app-storage",

@@ -14,6 +14,7 @@ workspace = true
 [dependencies]
 parallax.workspace = true
 oniontato-admin-api.workspace = true
+oniontato-protocol.workspace = true
 oniontato-policy.workspace = true
 oniontato-ui-kit.workspace = true
 parallax-app-storage.workspace = true

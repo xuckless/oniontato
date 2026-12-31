@@ -43,8 +43,8 @@ An org can use both at once.
 
 **How the relay works.** The home server opens an outgoing connection to the relay and keeps it. The relay reads only the
 host name in the TLS handshake and passes the encrypted bytes on; the certificate's private key stays on the home server.
-Whoever controls the domain could in theory issue themselves another certificate, so invite links also carry the server's
-own key and clients check it. The relay does see IP addresses, times and sizes.
+Whoever controls the domain could in theory issue themselves another certificate, so invite links also carry the hash of
+the server's own keys and clients check it. The relay does see IP addresses, times and sizes.
 
 An invite link can list several addresses for one server (domain, the owner's own, relay). The client tries them in
 order. A signed-in app is told where the server is reached now, keeps the new addresses ahead of the old ones and falls
@@ -54,6 +54,10 @@ back on those. An app that was away while every address it knows stopped working
 
 The owner enters the address people use (`public_origins`). `https://` anywhere; `http://` only for this computer and a
 tailnet (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`, `*.ts.net`). Apps hold every address to the same rule.
+
+An app says which address it dialled, and the server signs that back only for an address of its own: its domain, the ones
+entered here, the relay's name, this computer or a tailnet. So a server can't be passed off at someone else's address.
+A way in that isn't listed is refused, and an old address that should keep working after a change stays listed.
 
 | Way in | Enter | Chat, files | Calls | Who besides the org can see what passes |
 |---|---|---|---|---|
@@ -176,8 +180,9 @@ Traffic recorded today may be opened by such a computer later. What stands again
 | Call sound and pictures | each frame AES-128-GCM under a key from MLS, one for each sending device and epoch, inside WebRTC's DTLS-SRTP (not counted on). The first bytes of a frame, which the codec needs, stay readable | yes, with 128-bit keys |
 | App to server, server to relay, file transfers, dashboard | TLS with X25519MLKEM768 first; a peer that lacks it gets a classical exchange. Only for direct and relay connections: behind a tunnel or proxy that ends TLS, the handshake is the provider's | yes, between Oniontato's own programs |
 | Stored records, files, backups, PIN | 256-bit symmetric keys; Argon2 | yes |
-| Signatures: account, device certificate, server key, sign-in, tunnel, call signals, MLS | Ed25519 | **no** |
-| Certificates of the web's authorities | classical | no, and not ours to change |
+| Signatures of our own: account, device certificate, server key, sign-in, tunnel, call signals | Ed25519 and ML-DSA-65, and both must verify. Ids, invite links and safety numbers are hashes over both public keys | yes |
+| Signatures inside MLS: which device sent a message or changed a group | Ed25519. The ML-DSA suite for MLS is still an IETF draft | **no** |
+| Certificates of the web's authorities | classical. On a direct connection the server's own signature also covers the certificate | no, and not ours to change |
 
 A member of a call can derive the other devices' frame keys, so the keys don't say which member sent a frame.
 

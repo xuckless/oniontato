@@ -221,7 +221,7 @@ fn created(app: &App, org: &str, invite: InviteRow, code: String) -> CreatedInvi
         addresses,
         org: org.to_owned(),
         code,
-        server_key: app.key.public().to_vec().into(),
+        server_key: app.key.id().to_vec().into(),
     };
     CreatedInvite {
         invite: Some(invite),
@@ -246,7 +246,7 @@ async fn status(_: Owner, State(app): State<Arc<App>>) -> Answer<Status> {
     Ok(Proto(Status {
         version: env!("CARGO_PKG_VERSION").to_owned(),
         started_at: app.started_at,
-        server_key: hex(&app.key.public()),
+        server_key: hex(&app.key.id()),
         addresses: reach::addresses(&app),
         reach: Some(reach::state(&app)),
         online_devices: app.registry.online_devices(),

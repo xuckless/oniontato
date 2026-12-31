@@ -628,7 +628,7 @@ async fn once(app: &App, kind: &Kind, listening: SocketAddr, folder: &Path) -> (
                 }
                 () = sleep_until(ask_at), if address.is_some() => {
                     let origin = address.as_deref().unwrap_or_default();
-                    let pause = match reach::answers_at(&http, origin, &app.key.public()).await {
+                    let pause = match reach::leads_here(&http, origin, &app.key.id()).await {
                         Ok(()) => {
                             reach::tunnel_state(app, State::Online(Ack {}));
                             (answered, failures) = (true, 0);

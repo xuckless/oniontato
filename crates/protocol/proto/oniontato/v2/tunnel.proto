@@ -8,8 +8,8 @@ package oniontato.v2;
 message TunnelRegister {
   uint32 version = 1;
   string name = 2;       // the wanted label: <name>.<relay domain>
-  bytes key = 3;         // the server's Ed25519 public key
-  bytes signature = 4;   // over "oniontato-tunnel-v1" 0x00 exported(32) key(32) name
+  bytes key = 3;         // the server's public key (crate::sign)
+  bytes signature = 4;   // by it, context TUNNEL: exported(32), then the name
 }
 
 message TunnelAnswer {

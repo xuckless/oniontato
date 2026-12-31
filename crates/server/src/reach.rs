@@ -267,6 +267,17 @@ pub fn addresses(app: &App) -> Vec<String> {
     addresses
 }
 
+/// Whether an app that dialled `origin` is somewhere this server answers: it signs no other address, so nobody can
+/// pass it off at one of their own. This computer and a tailnet need no listing.
+pub(crate) fn answers_at(app: &App, origin: &str) -> bool {
+    address::span(origin).is_ok_and(|span| {
+        span < Span::Anywhere
+            || known(app)
+                .iter()
+                .any(|own| own.eq_ignore_ascii_case(origin))
+    })
+}
+
 /// What signed-in apps are told to keep: never an address that only means something on this computer.
 pub(crate) fn shareable(app: &App) -> Vec<String> {
     let mut shareable = known(app);
@@ -290,11 +301,11 @@ fn relay_is(app: &App, origin: Option<String>) {
     moves(app, |reach| reach.relay = origin);
 }
 
-/// The server's public key, to whoever asks: it is in every invite. An address that answers with it leads here.
+/// The server's id, to whoever asks: it is in every invite. An address that answers with it leads here.
 pub fn routes() -> Router<Arc<App>> {
     Router::new().route(
         KEY_PATH,
-        get(|State(app): State<Arc<App>>| async move { hex(&app.key.public()) }),
+        get(|State(app): State<Arc<App>>| async move { hex(&app.key.id()) }),
     )
 }
 
@@ -308,7 +319,7 @@ pub(crate) fn asker(programs: &Programs) -> Result<reqwest::Client, String> {
 }
 
 /// Whether this very server answers at `origin`, which is one of those it announces itself.
-pub(crate) async fn answers_at(
+pub(crate) async fn leads_here(
     http: &reqwest::Client,
     origin: &str,
     key: &[u8; 32],
@@ -365,7 +376,7 @@ async fn test_own(app: Arc<App>) {
         };
         let mut problem = None;
         for origin in &origins {
-            match answers_at(&http, origin, &app.key.public()).await {
+            match leads_here(&http, origin, &app.key.id()).await {
                 Ok(()) => {
                     problem = None;
                     break;
@@ -734,7 +745,7 @@ async fn tunnel(app: Arc<App>, relay: String, options: Options, slots: Arc<Semap
         set(&app, Way::Relay, Reach::Connecting(Ack {}));
         let config = TunnelConfig {
             relay: relay.clone(),
-            server_key: app.key.signing_key().clone(),
+            server_key: app.key.clone(),
             name: name.clone(),
         };
         let client = Client::connect_with(config, options.clone());

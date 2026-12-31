@@ -8,7 +8,6 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ed25519_dalek::{Signer as _, SigningKey};
 use futures::{SinkExt as _, StreamExt as _};
 use oniontato_admin_api::NewOrg;
 use oniontato_policy::{DAY_MS, HOUR_MS, Value, keys};
@@ -16,7 +15,7 @@ use oniontato_protocol::client_frame::Body as Ask;
 use oniontato_protocol::prost::Message as _;
 use oniontato_protocol::server_frame::Body;
 use oniontato_protocol::{
-    self as protocol, ErrorCode, ModerationAction, PROTOCOL_VERSION, Role, context,
+    self as protocol, ErrorCode, ModerationAction, PROTOCOL_VERSION, Role, context, sign,
 };
 use oniontato_server::app::random;
 use oniontato_server::config::Config;
@@ -76,6 +75,11 @@ impl Server {
     }
 
     async fn with(rates: Rates) -> Self {
+        Self::reached_at(rates, &[]).await
+    }
+
+    /// With these as the server's public addresses.
+    async fn reached_at(rates: Rates, public_origins: &[&str]) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let port = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
@@ -87,6 +91,7 @@ impl Server {
         config.0.listen = listen.to_string();
         config.0.data_dir = dir.path().to_string_lossy().into_owned();
         config.0.max_orgs = 4;
+        config.0.public_origins = public_origins.iter().map(|o| (*o).to_owned()).collect();
         let app = App::new(
             config,
             Db::open_in_memory().unwrap(),
@@ -179,18 +184,25 @@ impl Server {
 
 #[derive(Clone)]
 struct Keys {
-    account: SigningKey,
-    device: SigningKey,
+    account: sign::Keys,
+    device: sign::Keys,
 }
 
-fn key() -> SigningKey {
-    SigningKey::from_bytes(&random().unwrap())
+fn key() -> sign::Keys {
+    sign::Keys::from_seed(&random::<{ sign::SEED }>().unwrap()).unwrap()
 }
 
-fn signed(by: &SigningKey, context: &[u8], parts: &[&[u8]]) -> protocol::prost::bytes::Bytes {
-    let mut input = [context, &[0]].concat();
-    parts.iter().for_each(|part| input.extend_from_slice(part));
-    by.sign(&input).to_bytes().to_vec().into()
+fn signed(by: &sign::Keys, context: &[u8], parts: &[&[u8]]) -> protocol::prost::bytes::Bytes {
+    by.sign(context, parts).unwrap().into()
+}
+
+/// Where each of the two signatures starts.
+const HALVES: [(&str, usize); 2] = [("Ed25519", 0), ("ML-DSA", sign::CLASSICAL_SIGNATURE)];
+
+fn flip(bytes: &mut protocol::prost::bytes::Bytes, at: usize) {
+    let mut changed = bytes.to_vec();
+    changed[at] ^= 1;
+    *bytes = changed.into();
 }
 
 impl Keys {
@@ -210,14 +222,19 @@ impl Keys {
     }
 
     fn id(&self) -> protocol::prost::bytes::Bytes {
-        self.device.verifying_key().to_bytes().to_vec().into()
+        self.device.id().to_vec().into()
+    }
+
+    fn account_key(&self) -> protocol::prost::bytes::Bytes {
+        self.account.public().to_vec().into()
     }
 
     fn cert(&self, org: [u8; 16]) -> protocol::DeviceCert {
-        let device = self.device.verifying_key().to_bytes();
+        let device = self.device.id();
         protocol::DeviceCert {
             device_id: device.to_vec().into(),
             cert: signed(&self.account, context::DEVICE_CERT, &[&org, &device]),
+            key: self.device.public().to_vec().into(),
         }
     }
 }
@@ -271,7 +288,13 @@ impl Sock {
     }
 
     async fn hello(&mut self, org: &str) -> Body {
+        self.hello_at(org, "http://localhost:1").await
+    }
+
+    /// As an app that dialled `address`.
+    async fn hello_at(&mut self, org: &str, address: &str) -> Body {
         self.call(Ask::Hello(protocol::Hello {
+            address: address.into(),
             protocol_version: PROTOCOL_VERSION,
             org: org.into(),
             client_nonce: self.client_nonce.to_vec().into(),
@@ -339,13 +362,13 @@ impl Sock {
         while self.next().await.is_some() {}
     }
 
-    fn auth(&self, device: &SigningKey) -> protocol::prost::bytes::Bytes {
+    fn auth(&self, device: &sign::Keys) -> protocol::prost::bytes::Bytes {
         let c = &self.challenge;
         signed(
             device,
             context::AUTH,
             &[
-                &c.server_key,
+                &sign::id(&c.server_key),
                 &c.org_id,
                 &self.client_nonce,
                 &c.server_nonce,
@@ -363,7 +386,7 @@ impl Sock {
             invite_code: invite.into(),
             username: name.into(),
             display_name: name.into(),
-            account_key: keys.account.verifying_key().to_bytes().to_vec().into(),
+            account_key: keys.account_key(),
             device: Some(keys.cert(self.org())),
             signature: self.auth(&keys.device),
             device_name: "Test".into(),
@@ -601,11 +624,13 @@ async fn a_limit_on_a_source_holds_across_its_sockets() {
     }
     for expected in [None, Some(E::RateLimited)] {
         let mut sock = Sock::open(&server, &home).await;
+        let fresh = Keys::new();
         let open = protocol::LinkOpen {
             link_id: random::<16>().unwrap().to_vec().into(),
-            device_id: Keys::new().id(),
+            device_id: fresh.id(),
             device_name: "New".into(),
             platform: 1,
+            device_key: fresh.device.public().to_vec().into(),
         };
         let reply = sock.call(Ask::LinkOpen(open)).await;
         assert_eq!(code(&reply), expected, "{reply:?}");
@@ -747,7 +772,7 @@ async fn a_bad_registration_is_refused_and_spends_nothing() {
             "a certificate by another account",
             &good,
             "bob",
-            |r| r.account_key = key().verifying_key().to_bytes().to_vec().into(),
+            |r| r.account_key = key().public().to_vec().into(),
             E::BadSignature,
         ),
     ];
@@ -1110,6 +1135,7 @@ fn link_open(id: [u8; 16], keys: &Keys) -> Ask {
         device_id: keys.id(),
         device_name: "Laptop".into(),
         platform: protocol::Platform::Desktop as i32,
+        device_key: keys.device.public().to_vec().into(),
     })
 }
 
@@ -2235,4 +2261,162 @@ async fn roles_guests_and_waiting_devices_leave_with_the_account() {
         .count("users WHERE custom_role IS NOT NULL OR leaves_at IS NOT NULL")
         .await;
     assert_eq!(kept, 0);
+}
+
+/// Sign-in, registration and linking each take both signatures of a key: one broken is as bad as both.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_of_the_two_signatures_alone_gets_nobody_in() {
+    let server = Server::start().await;
+    let home = server.org("home").await;
+    let [mut owner] = server.people(&home, ["olga"]).await;
+    let invite = owner.invite(Role::Member).await;
+    type Spoil = fn(&mut protocol::Register, usize);
+    let spoils: [(&str, Spoil); 2] = [
+        ("sign-in signature", |r, at| flip(&mut r.signature, at)),
+        ("certificate", |r, at| {
+            flip(&mut r.device.as_mut().unwrap().cert, at);
+        }),
+    ];
+    for (half, at) in HALVES {
+        for (what, spoil) in spoils {
+            let mut sock = Sock::open(&server, &home).await;
+            let mut request = sock.registration(&Keys::new(), &invite, "bob");
+            spoil(&mut request, at);
+            let reply = sock.call(Ask::Register(request)).await;
+            assert_eq!(code(&reply), Some(E::BadSignature), "{what}, {half}");
+        }
+
+        let mut sock = Sock::open(&server, &home).await;
+        let mut request = protocol::Authenticate {
+            device_id: owner.keys.id(),
+            signature: sock.auth(&owner.keys.device),
+            client_version: String::new(),
+        };
+        flip(&mut request.signature, at);
+        refused(
+            &sock.call(Ask::Authenticate(request)).await,
+            E::BadSignature,
+        );
+
+        let new = owner.keys.sibling();
+        let id = random().unwrap();
+        let mut waiting = Sock::open(&server, &home).await;
+        done(waiting.call(link_open(id, &new)).await);
+        let mut cert = new.cert(home.id);
+        flip(&mut cert.cert, at);
+        refused(&owner.call(link_offer(id, cert)).await, E::BadSignature);
+    }
+    // A key that isn't the one the device id names.
+    let mut sock = Sock::open(&server, &home).await;
+    let mut request = sock.registration(&Keys::new(), &invite, "bob");
+    request.device.as_mut().unwrap().key = key().public().to_vec().into();
+    refused(&sock.call(Ask::Register(request)).await, E::BadSignature);
+    server.join(&home, &invite, "bob").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_device_list_comes_in_replies_that_each_fit_a_frame() {
+    let server = Server::start().await;
+    let home = server.org("home").await;
+    let [mut owner, bob] = server.people(&home, ["olga", "bob"]).await;
+    let room = conversation(direct(&mut owner, &bob.id).await).conversation_id;
+    // As many devices again as two replies take, with keys and certs of the real sizes.
+    let user = owner.id.to_vec();
+    server
+        .app
+        .db
+        .write(move |c| {
+            let mut insert = c.prepare(
+                "INSERT INTO devices (id, user_id, org_id, key, cert, name, platform, created_at, last_seen_at)
+                 SELECT ?1, ?2, org_id, ?3, ?4, 'Test', 1, 0, 0 FROM users WHERE id = ?2",
+            )?;
+            for _ in 0..200 {
+                insert.execute(rusqlite::params![
+                    random::<32>()?,
+                    user,
+                    vec![1u8; sign::PUBLIC],
+                    vec![2u8; sign::SIGNATURE]
+                ])?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let mut get = protocol::GetConversationDevices {
+        conversation_id: room,
+        after: Default::default(),
+    };
+    let mut seen = Vec::new();
+    loop {
+        let body = owner.call(Ask::GetConversationDevices(get.clone())).await;
+        let Body::ConversationDevices(page) = body else {
+            panic!("{body:?}");
+        };
+        assert!(page.encoded_len() < protocol::MAX_FRAME);
+        seen.extend(
+            page.devices
+                .iter()
+                .map(|one| one.device.as_ref().unwrap().device_id.clone()),
+        );
+        if !page.more {
+            break;
+        }
+        get.after = seen.last().unwrap().clone();
+    }
+    assert!(seen.is_sorted_by(|a, b| a < b), "each once, in order");
+    assert_eq!(seen.len(), 202);
+}
+
+/// The server's signature says where it was dialled, and it gives it only for where it is: otherwise whoever runs
+/// another address could pass it off as theirs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_signs_only_its_own_addresses() {
+    let own = ["https://chat.example.com", "https://chat.example.net:8443"];
+    let server = Server::reached_at(open_rates(), &own).await;
+    let home = server.org("home").await;
+    for (address, signed) in [
+        (own[0], true),
+        (own[1], true),
+        ("https://CHAT.example.com", true),
+        // This computer and a tailnet.
+        ("http://localhost:3000", true),
+        ("http://127.0.0.1:3000", true),
+        ("http://100.64.0.7:3000", true),
+        ("https://chat.example.org", false),
+        ("https://chat.example.com:8443", false),
+        ("https://chat.example.net", false),
+        ("https://chat.example.com/", false),
+        ("", false),
+    ] {
+        let mut sock = Sock::connect(&server.url).await;
+        let reply = sock.hello_at(&home.slug, address).await;
+        let Body::Challenge(c) = reply else {
+            assert!(!signed, "{address}: {reply:?}");
+            refused(&reply, E::Forbidden);
+            continue;
+        };
+        assert!(signed, "{address}");
+        let parts = |at: &'static str| {
+            let tls = [0; 32];
+            [
+                &sock.client_nonce[..],
+                &c.server_nonce,
+                &c.org_id,
+                &tls,
+                at.as_bytes(),
+            ]
+            .concat()
+        };
+        let holds = |signature: &[u8], at: &'static str| {
+            let whole = parts(at);
+            sign::verify(&c.server_key, context::SERVER_HELLO, &[&whole], signature)
+        };
+        assert!(holds(&c.signature, address), "{address}");
+        assert!(!holds(&c.signature, "https://chat.example.org"));
+        for (half, at) in HALVES {
+            let mut broken = c.signature.clone();
+            flip(&mut broken, at);
+            assert!(!holds(&broken, address), "{half}");
+        }
+    }
 }

@@ -44,6 +44,7 @@ pub(crate) async fn start(
             device_id: started.device_id.clone().into(),
             device_name,
             platform: protocol::Platform::Desktop as i32,
+            device_key: started.device_key.into(),
         };
         let opened = reply!(
             socket.call(client_frame::Body::LinkOpen(open)).await?,

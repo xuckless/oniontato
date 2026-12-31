@@ -1,4 +1,4 @@
--- Ids are 16 random bytes; a device's id is its 32 byte Ed25519 key. Times are Unix milliseconds. Roles and
+-- Ids are 16 random bytes; a device's id is the 32 byte hash of its public key. Times are Unix milliseconds. Roles and
 -- platforms are the protocol's numbers.
 
 CREATE TABLE meta (key TEXT PRIMARY KEY, value BLOB NOT NULL);
@@ -55,6 +55,7 @@ CREATE TABLE devices (
     id           BLOB PRIMARY KEY,
     user_id      BLOB NOT NULL REFERENCES users (id) ON DELETE CASCADE,
     org_id       BLOB NOT NULL REFERENCES orgs (id) ON DELETE CASCADE,
+    key          BLOB NOT NULL,
     cert         BLOB NOT NULL,
     name         TEXT NOT NULL,
     platform     INTEGER NOT NULL,
@@ -73,6 +74,7 @@ CREATE TABLE approvals (
     display_name TEXT NOT NULL,
     account_key  BLOB NOT NULL,
     device_id    BLOB NOT NULL UNIQUE,
+    device_key   BLOB NOT NULL,
     cert         BLOB NOT NULL,
     device_name  TEXT NOT NULL,
     platform     INTEGER NOT NULL,

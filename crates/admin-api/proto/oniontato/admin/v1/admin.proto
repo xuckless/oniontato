@@ -36,7 +36,7 @@ message ApiError {
 message Status {
   string version = 1;
   int64 started_at = 2;
-  string server_key = 3;      // hex of the server's Ed25519 identity key
+  string server_key = 3;      // hex of the id of the server's identity key
   repeated string addresses = 4;
   oneof reach {
     oniontato.v2.Ack local_only = 5;  // only this computer and its network

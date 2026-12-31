@@ -45,6 +45,7 @@ message CallNote { bool video = 1; int64 duration_ms = 2; bool missed = 3; }
 message SignedCallSignal {
   bytes content = 1;              // an encoded CallSignalContent
   bytes signature = 2;            // by the sender's device key, see the CALL_SIGNAL context
+  bytes device_key = 3;           // the sender's public key, whose hash is its device id
 }
 message CallSignalContent {
   oneof body {

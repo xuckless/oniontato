@@ -117,12 +117,13 @@ pub(crate) async fn greet(
                 protocol_version: protocol::PROTOCOL_VERSION,
                 org: org.to_owned(),
                 client_nonce: client_nonce.to_vec().into(),
+                address: address.clone(),
             };
             let challenge = reply!(
                 socket.call(client_frame::Body::Hello(hello)).await?,
                 Challenge
             )?;
-            oniontato_crypto::verify_server_hello(&challenge, &client_nonce, server_key)?;
+            oniontato_crypto::verify_server_hello(&challenge, &client_nonce, server_key, address)?;
             if let Some(served) = certificate
                 && !challenge.tls_cert_sha256.is_empty()
                 && served[..] != challenge.tls_cert_sha256[..]

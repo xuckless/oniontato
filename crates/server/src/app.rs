@@ -7,9 +7,8 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use ed25519_dalek::{Signer, SigningKey};
 use oniontato_policy::Policy;
-use oniontato_protocol::{self as protocol, server_frame};
+use oniontato_protocol::{self as protocol, server_frame, sign};
 use rusqlite::OptionalExtension;
 use tokio::sync::{mpsc, watch};
 
@@ -27,7 +26,8 @@ use crate::{Db, Error};
 pub struct App {
     pub cfg: Config,
     pub db: Db,
-    pub key: ServerKey,
+    /// The server's identity: invites pin its id.
+    pub key: sign::Keys,
     pub registry: Registry,
     pub limits: Limits,
     /// The folder of file chunks.
@@ -65,7 +65,7 @@ impl App {
         limits: Limits,
     ) -> Result<Arc<Self>, Error> {
         std::fs::create_dir_all(&blobs)?;
-        let key = ServerKey::load(&db).await?;
+        let key = server_key(&db).await?;
         let tunnels = Tunnels::new(cfg.tunnel());
         Ok(Arc::new(Self {
             cfg,
@@ -158,47 +158,26 @@ pub fn unhex<const N: usize>(text: &str) -> Option<[u8; N]> {
     Some(bytes)
 }
 
-/// The server's Ed25519 identity: invites pin its public half.
-pub struct ServerKey {
-    signing: SigningKey,
-}
-
-impl ServerKey {
-    async fn load(db: &Db) -> Result<Self, Error> {
-        let fresh: [u8; 32] = random()?;
-        let secret = db
-            .write(move |c| {
-                c.execute(
-                    "INSERT OR IGNORE INTO meta (key, value) VALUES ('server_key', ?1)",
-                    [&fresh[..]],
-                )?;
-                let secret: Option<[u8; 32]> = c
-                    .query_row(
-                        "SELECT value FROM meta WHERE key = 'server_key'",
-                        [],
-                        |row| row.get(0),
-                    )
-                    .optional()?;
-                secret.ok_or_else(|| Error::internal("the server key is missing"))
-            })
-            .await?;
-        Ok(Self {
-            signing: SigningKey::from_bytes(&secret),
+/// Made at the first start and kept.
+async fn server_key(db: &Db) -> Result<sign::Keys, Error> {
+    let fresh: [u8; sign::SEED] = random()?;
+    let secret = db
+        .write(move |c| {
+            c.execute(
+                "INSERT OR IGNORE INTO meta (key, value) VALUES ('server_key', ?1)",
+                [&fresh[..]],
+            )?;
+            let secret: Option<[u8; sign::SEED]> = c
+                .query_row(
+                    "SELECT value FROM meta WHERE key = 'server_key'",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            secret.ok_or_else(|| Error::internal("the server key is missing"))
         })
-    }
-
-    pub fn public(&self) -> [u8; 32] {
-        self.signing.verifying_key().to_bytes()
-    }
-
-    /// The private half, for the tunnel to a relay.
-    pub fn signing_key(&self) -> &SigningKey {
-        &self.signing
-    }
-
-    pub fn sign(&self, message: &[u8]) -> [u8; 64] {
-        self.signing.sign(message).to_bytes()
-    }
+        .await?;
+    sign::Keys::from_seed(&secret).ok_or_else(|| Error::internal("the server key is unusable"))
 }
 
 /// What a socket's writer is asked to do.

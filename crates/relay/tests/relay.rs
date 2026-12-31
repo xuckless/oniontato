@@ -15,7 +15,7 @@ use oniontato_relay::{Limits, Names, Relay};
 use oniontato_tunnel::certs::CertFiles;
 use oniontato_tunnel::mux::{self, MuxStream, Opener};
 use oniontato_tunnel::wire::{self, Refusal};
-use oniontato_tunnel::{Client, Options, SigningKey, Status, TunnelConfig};
+use oniontato_tunnel::{Client, Keys, Options, Status, TunnelConfig};
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, ServerConfig};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -106,7 +106,7 @@ impl World {
     fn tunnel(&self, key: u8, name: &str, options: Options) -> Client {
         let config = TunnelConfig {
             relay: format!("https://{DOMAIN}"),
-            server_key: SigningKey::from_bytes(&[key; 32]),
+            server_key: keys(key),
             name: name.to_owned(),
         };
         Client::connect_with(config, options)
@@ -509,7 +509,11 @@ fn signed(stream: &client::TlsStream<TcpStream>, key: u8, name: &str) -> wire::T
         .1
         .export_keying_material([0u8; 32], wire::EXPORTER_LABEL, None)
         .unwrap();
-    wire::register(&SigningKey::from_bytes(&[key; 32]), name, &exported)
+    wire::register(&keys(key), name, &exported).unwrap()
+}
+
+fn keys(seed: u8) -> Keys {
+    Keys::from_seed(&[seed; 64]).unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread")]

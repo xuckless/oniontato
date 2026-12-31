@@ -7,6 +7,7 @@ use oniontato_policy::keys;
 use oniontato_protocol::{
     self as protocol, client_frame,
     prost::{Message as _, bytes::Bytes},
+    sign,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -31,6 +32,8 @@ const TURN_MS: u32 = 100;
 const TURNS_MS: u32 = 5000;
 /// How long a commit or a welcome that should be on its way may take.
 const PATIENCE: Duration = Duration::from_secs(30);
+/// Far more than a conversation has.
+const MOST_DEVICES: usize = 20_000;
 /// As many as fit in one frame, with room to spare.
 const KNOWN_KEYS: usize = 10_000;
 /// By wire value, from `ROLE_GUEST` = 1.
@@ -65,7 +68,7 @@ fn kind(wire: i32) -> ConversationKind {
 #[derive(Serialize, Deserialize)]
 pub(crate) struct StoredMember {
     pub wire: Vec<u8>,
-    /// The account key this person is held to: the first one seen, until the person here checks another. The server
+    /// The id of the account key this person is held to: the first one seen, until the person here checks another. The server
     /// can't change it, so it can't pass off a device of its own as theirs.
     pub key: Vec<u8>,
     /// `key` was compared with them, out of band.
@@ -82,7 +85,7 @@ impl StoredMember {
         Some(Member {
             id: Id::from_slice(&wire.user_id)?,
             role: role(wire.role),
-            trust: match (wire.account_key == self.key, self.verified) {
+            trust: match (wire.account_id == self.key, self.verified) {
                 (false, _) => Trust::KeyChanged,
                 (true, true) => Trust::Verified,
                 (true, false) => Trust::Unverified,
@@ -117,7 +120,7 @@ pub(crate) fn stored_member(db: &Db, user: &[u8]) -> Result<Option<StoredMember>
 pub(crate) fn keep_member(db: &Db, member: &protocol::Member) -> Result<Option<Member>, Error> {
     let old = stored_member(db, &member.user_id)?;
     let (key, verified, blocked) = old.map_or_else(
-        || (member.account_key.to_vec(), false, false),
+        || (member.account_id.to_vec(), false, false),
         |old| (old.key, old.verified, old.blocked),
     );
     let stored = StoredMember {
@@ -140,7 +143,7 @@ pub(crate) fn known_keys(db: &Db) -> Result<Vec<protocol::KnownKey>, Error> {
             let stored: StoredMember = json(&row.value)?;
             Ok(protocol::KnownKey {
                 user_id: row.key.into(),
-                account_key: stored.key.into(),
+                account_id: stored.key.into(),
                 verified: stored.verified,
                 blocked: stored.blocked,
             })
@@ -153,12 +156,12 @@ pub(crate) fn keep_known(db: &Db, known: Vec<protocol::KnownKey>) -> Result<(), 
     for one in known {
         let wire = protocol::Member {
             user_id: one.user_id.clone(),
-            account_key: one.account_key.clone(),
+            account_id: one.account_id.clone(),
             ..Default::default()
         };
         let stored = StoredMember {
             wire: wire.encode_to_vec(),
-            key: one.account_key.to_vec(),
+            key: one.account_id.to_vec(),
             verified: one.verified,
             removed: true,
             blocked: one.blocked,
@@ -254,7 +257,7 @@ pub(crate) fn members_changed(ctx: &Ctx, members: &[protocol::Member]) -> Result
 /// Members by id: people one shares a conversation with are answered whatever the directory shows.
 async fn fetch_these(ctx: &Ctx, user_ids: &[Bytes]) -> Result<Vec<protocol::Member>, Error> {
     let mut found = Vec::new();
-    // The server refuses more than 500 at once.
+    // The server refuses more than a page at once.
     for ids in user_ids.chunks(MEMBERS_PAGE as usize) {
         let list = protocol::ListMembers {
             user_ids: ids.to_vec(),
@@ -594,21 +597,53 @@ fn owner_known(
     let Some(stored) = stored_member(&ctx.db, &device.user_id)? else {
         return Ok(None);
     };
-    Ok((!stored.removed).then_some(stored.key[..] == device.account_key[..]))
+    let pinned = stored.key[..] == sign::id(&device.account_key);
+    Ok((!stored.removed).then_some(pinned))
+}
+
+/// The server's whole device list, however many replies it takes. The epoch is the first reply's: should it move on
+/// meanwhile, a commit made from this list is refused and made again.
+async fn all_devices(ctx: &Ctx, id: Id) -> Result<protocol::ConversationDevices, Error> {
+    let mut get = protocol::GetConversationDevices {
+        conversation_id: id.0.to_vec().into(),
+        after: Default::default(),
+    };
+    let mut all = None::<protocol::ConversationDevices>;
+    loop {
+        let page = reply!(
+            ctx.conn
+                .request(client_frame::Body::GetConversationDevices(get.clone()))
+                .await?,
+            ConversationDevices
+        )?;
+        let last = page
+            .devices
+            .iter()
+            .chain(&page.former)
+            .filter_map(|one| one.device.as_ref())
+            .map(|device| device.device_id.clone())
+            .max();
+        let more = page.more;
+        match &mut all {
+            Some(all) => {
+                all.devices.extend(page.devices);
+                all.former.extend(page.former);
+            }
+            None => all = Some(page),
+        }
+        let all_len = all.as_ref().map_or(0, |all| all.devices.len());
+        match last {
+            // Ids only go up, and the list has an end: a server can't keep this going.
+            Some(last) if more && last > get.after && all_len < MOST_DEVICES => get.after = last,
+            _ => return all.ok_or(Error::Protocol),
+        }
+    }
 }
 
 /// The devices the server lists, each checked to belong to a member as we know them: otherwise the server could put a
 /// device of its own into the group. Remembers whose they are, which is how a message's sender is known.
 pub(crate) async fn devices(ctx: &Ctx, id: Id) -> Result<protocol::ConversationDevices, Error> {
-    let get = protocol::GetConversationDevices {
-        conversation_id: id.0.to_vec().into(),
-    };
-    let mut list = reply!(
-        ctx.conn
-            .request(client_frame::Body::GetConversationDevices(get))
-            .await?,
-        ConversationDevices
-    )?;
+    let mut list = all_devices(ctx, id).await?;
     let identity = ctx
         .core()
         .identity()?
@@ -650,7 +685,7 @@ pub(crate) async fn devices(ctx: &Ctx, id: Id) -> Result<protocol::ConversationD
         let pinned = match device.user_id[..] == me.0 {
             true => device.account_key == identity.account_key,
             false => stored_member(&ctx.db, &device.user_id)?
-                .is_some_and(|stored| stored.key[..] == device.account_key[..]),
+                .is_some_and(|stored| stored.key[..] == sign::id(&device.account_key)),
         };
         let device_id = &device.device.as_ref().ok_or(Error::Protocol)?.device_id;
         let owner = ctx.db.read(Table::Devices, device_id)?;

@@ -112,7 +112,7 @@ pub(super) async fn handle(ctx: Arc<Ctx>, action: OrgAction) -> Result<(), Error
             let wire =
                 protocol::Member::decode(stored.wire.as_slice()).map_err(|_| Error::Protocol)?;
             if ctx.me().is_some_and(|a| a.me != user) {
-                let number = ctx.core().safety_number(&wire.account_key)?;
+                let number = ctx.core().safety_number(&wire.account_id)?;
                 tell(
                     &ctx,
                     FeatureEvent::People(Event::SafetyNumber(user, number)),
@@ -135,10 +135,10 @@ pub(super) async fn handle(ctx: Arc<Ctx>, action: OrgAction) -> Result<(), Error
                 .ok_or(Error::Invalid("That member is gone."))?;
             let wire =
                 protocol::Member::decode(stored.wire.as_slice()).map_err(|_| Error::Protocol)?;
-            let accepted = verified && stored.key != wire.account_key;
+            let accepted = verified && stored.key != wire.account_id;
             if verified {
                 // The server may have changed the key since the person looked.
-                let number = ctx.core().safety_number(&wire.account_key)?;
+                let number = ctx.core().safety_number(&wire.account_id)?;
                 let shown = ctx
                     .me()
                     .and_then(|a| a.members.get(&member)?.safety_number.clone());
@@ -147,7 +147,7 @@ pub(super) async fn handle(ctx: Arc<Ctx>, action: OrgAction) -> Result<(), Error
                         "Open their profile and compare the safety number shown there first.",
                     ));
                 }
-                stored.key = wire.account_key.to_vec();
+                stored.key = wire.account_id.to_vec();
             }
             stored.verified = verified;
             stored.save(&ctx.db, &member.0)?;

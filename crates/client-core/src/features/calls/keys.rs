@@ -146,10 +146,7 @@ impl Keys {
             to,
         };
         let content = content.encode_to_vec();
-        let signed = SignedCallSignal {
-            signature: core.sign_call_signal(&route, &content)?.into(),
-            content: content.into(),
-        };
+        let signed = core.sign_call_signal(&route, &content)?;
         let signed = Zeroizing::new(signed.encode_to_vec());
         Ok(protocol::CallSignal {
             call_id: self.call.0.to_vec().into(),
@@ -179,7 +176,7 @@ impl Keys {
                     from: &signal.device_id,
                     to: me,
                 };
-                core.verify_call_signal(&route, &signed.content, &signed.signature)?;
+                core.verify_call_signal(&route, &signed)?;
                 let content = CallSignalContent::decode(signed.content);
                 content.map(Some).map_err(|_| Error::Protocol)
             }
@@ -394,26 +391,18 @@ mod tests {
             ),
             ("altered content", &ann, Some(route), &altered, false),
         ] {
-            let signature = signed.map_or_else(Vec::new, |signed| {
+            let mut signal = signed.map_or_else(Default::default, |signed| {
                 signer.core.sign_call_signal(&signed, &content).unwrap()
             });
-            let signal = forged(&cat.core, &route, sent, signature);
+            signal.content = sent.to_vec().into();
+            let signal = forged(&cat.core, &route, &signal);
             let opened = keys.open(&ben.core, &ben.device, &signal, 0);
             assert_eq!(opened.is_ok(), taken, "{name}");
         }
     }
 
     /// A signal sealed with the group's call key by whoever holds `core`, saying it goes `route`.
-    fn forged(
-        core: &Core,
-        route: &CallRoute,
-        content: &[u8],
-        signature: Vec<u8>,
-    ) -> protocol::CallSignal {
-        let signed = SignedCallSignal {
-            content: content.to_vec().into(),
-            signature: signature.into(),
-        };
+    fn forged(core: &Core, route: &CallRoute, signed: &SignedCallSignal) -> protocol::CallSignal {
         let key = core.call_key(route.conversation, route.call).unwrap();
         let sealed = key
             .seal(route.from, route.to, &signed.encode_to_vec())

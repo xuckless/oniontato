@@ -545,6 +545,8 @@ async fn each_connection_is_told_the_certificate_it_was_served() {
                 protocol_version: protocol::PROTOCOL_VERSION,
                 org: "home".into(),
                 client_nonce: vec![5; 32].into(),
+                // The same place as the app writes it.
+                address: origin.replacen("ws", "http", 1),
             };
             let frame = protocol::ClientFrame {
                 request_id: 1,

@@ -48,6 +48,11 @@ Small throwaway programs, before any porting.
   account, and says first what the tunnel's provider can see. A lasting address through Tailscale is offered beside it.
 - Live numbers in the dashboard: upload and download speed, throughput, connections, load; a health page that says what to
   do next; the server's log. Kept in memory, for the whole server and never per person.
+- A server that stops and starts well:
+  - Clean stop: it takes no new work, finishes what is being saved, tells the apps it is restarting, then closes.
+  - After a crash the dashboard starts it again, with growing pauses. After several crashes in a row it gives up and says why.
+  - Power cuts: "Sent" is only said once the message is really on disk.
+  - Before a restart, the dashboard says who would be cut off, such as people in a call.
 - The Oniontato relay: an HTTPS address for orgs without a domain. It passes encrypted traffic through unread.
 - Server registration, limits and blocking for the relay.
 - HTTP/3, for servers on home Wi-Fi, where a lost packet shouldn't hold up everyone. Built on `quinn` and a ready-made
@@ -75,6 +80,7 @@ After the core is built and solid, together with the redesign of the screens.
 - One command in a terminal installs the client or the server: `install.sh` for macOS and Linux, `install.ps1` for Windows.
   No signed binaries needed, so this comes first, with the alpha. The script checks each download against a signed list
   of checksums, needs no administrator rights, and can also update and uninstall.
+- Safe updates: back up, update, check that the server is healthy, and go back to the old version and data if it isn't.
 - A download page on GitHub Pages, until there is a domain.
 - Signed installers and updates; reproducible builds, so anyone can check a download against the source.
 - Open specification 1.0, test vectors and a conformance suite for other people's clients.

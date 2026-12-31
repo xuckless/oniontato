@@ -6013,6 +6013,7 @@ name = "oniontato-e2e"
 version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
+ "chacha20poly1305 0.10.1",
  "env_logger",
  "futures",
  "oniontato-admin-api",
@@ -6023,6 +6024,7 @@ dependencies = [
  "oniontato-tunnel",
  "rcgen",
  "reqwest",
+ "rusqlite",
  "rustls",
  "serde_json",
  "sha2 0.10.9",

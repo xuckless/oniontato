@@ -37,9 +37,10 @@ pub async fn upload_key_packages(
         return Err(Error::too_large("At most 100 key packages of 16 KiB each."));
     }
     let (device, now) = (s.device, app.now());
-    let count = app
+    let (had, count) = app
         .db
         .write(move |c| {
+            let had = count(c, device)?;
             for package in &req.key_packages {
                 c.execute(
                     "INSERT INTO key_packages (device_id, data, created_at) VALUES (?1, ?2, ?3)",
@@ -52,9 +53,13 @@ pub async fn upload_key_packages(
                  (SELECT id FROM key_packages WHERE device_id = ?1 ORDER BY id DESC LIMIT ?2)",
                 params![device, MOST as i64],
             )?;
-            count(c, device)
+            Ok((had, count(c, device)?))
         })
         .await?;
+    // Only now can this device be added to a group: whoever was told of it before found nothing to add it with.
+    if had == 0 && count > 0 {
+        conversations::devices_changed(app, s.org, s.user).await?;
+    }
     Ok(server_frame::Body::KeyPackageCount(
         protocol::KeyPackageCount { count },
     ))

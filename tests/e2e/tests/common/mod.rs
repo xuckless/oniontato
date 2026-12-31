@@ -1,5 +1,8 @@
 //! A server with its admin API, and people with real clients. Everything waits on conditions, never on time.
 
+// Each test binary uses its own part of this.
+#![allow(dead_code)]
+
 use std::{path::Path, sync::Arc, time::Duration};
 
 use futures::StreamExt as _;
@@ -117,7 +120,7 @@ impl Server {
 
 pub struct Person {
     pub client: Client,
-    _dir: TempDir,
+    pub dir: TempDir,
     pub name: &'static str,
 }
 
@@ -126,7 +129,7 @@ impl Person {
         let dir = tempfile::tempdir().unwrap();
         Self {
             client: Self::client(dir.path()),
-            _dir: dir,
+            dir,
             name,
         }
     }

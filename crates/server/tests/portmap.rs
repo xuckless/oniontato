@@ -4,20 +4,19 @@
 
 #![allow(clippy::unwrap_used)]
 
-use std::collections::BTreeSet;
+#[path = "../../../tests/e2e/tests/common/router.rs"]
+mod standin;
+
 use std::net::Ipv4Addr;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
-use axum::Router;
-use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode};
-use axum::routing::{get, post};
 use oniontato_admin_api::{Ack, Direct, Tunnel, WayChoice, way_choice::Way};
 use oniontato_server::helper::{self, Programs};
 use oniontato_server::portmap::{self, Outcome};
 use oniontato_server::{App, config::Config, reach, router, turn};
-use tokio::net::{TcpListener, UdpSocket};
+use standin::{Behaviour, Beside, PCP, PUBLIC, Pmp, SILENT, Standin, UDP};
+use tokio::net::UdpSocket;
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 
@@ -27,308 +26,6 @@ fn at(test: u8) -> Ipv4Addr {
     let own = if cfg!(target_os = "macos") { 1 } else { test };
     Ipv4Addr::new(127, 0, 0, own)
 }
-/// Reserved for documentation, so it passes for a public address and is nobody's.
-const PUBLIC: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 5);
-const UDP: u8 = 17;
-const TCP: u8 = 6;
-
-/// How the stand-in answers on the PCP and NAT-PMP port.
-#[derive(Clone, Copy, PartialEq)]
-enum Pmp {
-    Silent,
-    Pcp,
-    /// NAT-PMP alone.
-    Older,
-    /// PCP that says no, to everything or to UDP alone.
-    Refusing {
-        udp_only: bool,
-    },
-}
-
-#[derive(Clone, Copy)]
-struct Behaviour {
-    pmp: Pmp,
-    address: Ipv4Addr,
-    /// Whether it speaks UPnP, and how many of the ports asked for first are somebody else's.
-    upnp: Option<usize>,
-    lifetime: u32,
-    /// How far the outside port is from the inside one (PCP and NAT-PMP).
-    shift: u16,
-    /// Datagrams it lets go by unanswered.
-    deaf: usize,
-}
-
-const PCP: Behaviour = Behaviour {
-    pmp: Pmp::Pcp,
-    address: PUBLIC,
-    upnp: None,
-    lifetime: 3600,
-    shift: 0,
-    deaf: 0,
-};
-const SILENT: Behaviour = Behaviour {
-    pmp: Pmp::Silent,
-    ..PCP
-};
-
-/// What the router holds and was asked.
-#[derive(Default)]
-struct Held {
-    /// Protocol and outside port of each mapping made for us and not given back.
-    open: BTreeSet<(u8, u16)>,
-    asked: usize,
-    taken: usize,
-}
-
-struct Box_ {
-    behaviour: Mutex<Behaviour>,
-    held: Mutex<Held>,
-    web: u16,
-    host: Ipv4Addr,
-}
-
-/// The stand-in's sockets and tasks; all end with it.
-struct Standin {
-    inner: Arc<Box_>,
-    search: u16,
-    tasks: [JoinHandle<()>; 3],
-}
-
-impl Standin {
-    async fn start(host: Ipv4Addr, behaviour: Behaviour) -> Self {
-        // On a Mac this is the queue behind every other test here.
-        let pmp = timeout(PATIENCE * 30, async {
-            loop {
-                match UdpSocket::bind((host, 5351)).await {
-                    Ok(socket) => return socket,
-                    Err(_) => sleep(Duration::from_millis(100)).await,
-                }
-            }
-        })
-        .await
-        .expect("the router's port comes free");
-        let search = UdpSocket::bind((host, 0)).await.unwrap();
-        let web = TcpListener::bind((host, 0)).await.unwrap();
-        let inner = Arc::new(Box_ {
-            behaviour: Mutex::new(behaviour),
-            held: Mutex::default(),
-            web: web.local_addr().unwrap().port(),
-            host,
-        });
-        let at = search.local_addr().unwrap().port();
-        let pages = Router::new()
-            .route("/root.xml", get(|| async { ROOT }))
-            .route("/scpd.xml", get(|| async { scpd() }))
-            .route("/control", post(control))
-            .with_state(Arc::clone(&inner));
-        let tasks = [
-            tokio::spawn(answer_pmp(pmp, Arc::clone(&inner))),
-            tokio::spawn(answer_search(search, Arc::clone(&inner))),
-            tokio::spawn(async move { axum::serve(web, pages).await.unwrap() }),
-        ];
-        Self {
-            inner,
-            search: at,
-            tasks,
-        }
-    }
-
-    fn open(&self) -> usize {
-        self.inner.held.lock().unwrap().open.len()
-    }
-
-    /// Waits until the sockets are free for the next one.
-    async fn stop(self) {
-        for task in self.tasks {
-            task.abort();
-            let _ = task.await;
-        }
-    }
-}
-
-async fn answer_pmp(socket: UdpSocket, router: Arc<Box_>) {
-    let mut request = [0; 1100];
-    loop {
-        let (read, from) = socket.recv_from(&mut request).await.unwrap();
-        let request = &request[..read];
-        let behaviour = {
-            let mut behaviour = router.behaviour.lock().unwrap();
-            if behaviour.deaf > 0 {
-                behaviour.deaf -= 1;
-                continue;
-            }
-            *behaviour
-        };
-        // The lock is let go before the answer is sent.
-        let answer = {
-            let mut held = router.held.lock().unwrap();
-            held.asked += 1;
-            let port = |at: usize| u16::from_be_bytes([request[at], request[at + 1]]);
-            let lasting = |at: usize| request[at..at + 4] != [0; 4];
-            match (behaviour.pmp, request[0]) {
-                (Pmp::Silent, _) => continue,
-                // Version 0, "unsupported version": what an older router says to PCP.
-                (Pmp::Older, 2) => vec![0, 0x80, 0, 1, 0, 0, 0, 1],
-                (Pmp::Older, _) if request[1] == 0 => {
-                    let mut answer = vec![0, 0x80, 0, 0, 0, 0, 0, 1];
-                    answer.extend(behaviour.address.octets());
-                    answer
-                }
-                (Pmp::Older, _) => {
-                    let protocol = if request[1] == 1 { UDP } else { TCP };
-                    let inside = port(4);
-                    let mut outside = inside + behaviour.shift;
-                    if lasting(8) {
-                        held.open.insert((protocol, outside));
-                    } else {
-                        // A deletion names only the inside port; the stand-in gives the same outside.
-                        outside = 0;
-                        held.open.remove(&(protocol, inside + behaviour.shift));
-                    }
-                    let mut answer = vec![0, 0x80 | request[1], 0, 0, 0, 0, 0, 1];
-                    answer.extend(inside.to_be_bytes());
-                    answer.extend(outside.to_be_bytes());
-                    answer.extend(if lasting(8) { behaviour.lifetime } else { 0 }.to_be_bytes());
-                    answer
-                }
-                // PCP's MAP: header, nonce at 24, protocol at 36, ports at 40 and 42.
-                (pmp, _) => {
-                    let (protocol, inside) = (request[36], port(40));
-                    let refused = match pmp {
-                        Pmp::Refusing { udp_only } => !udp_only || protocol == UDP,
-                        _ => false,
-                    };
-                    let lifetime = if lasting(4) { behaviour.lifetime } else { 0 };
-                    if lasting(4) && !refused {
-                        held.open.insert((protocol, inside + behaviour.shift));
-                    } else if !lasting(4) {
-                        held.open.remove(&(protocol, inside + behaviour.shift));
-                    }
-                    let mut answer = vec![2, 0x81, 0, if refused { 2 } else { 0 }];
-                    answer.extend(lifetime.to_be_bytes());
-                    answer.extend(1_u32.to_be_bytes());
-                    answer.extend([0; 12]);
-                    answer.extend(&request[24..42]);
-                    let outside = inside + behaviour.shift;
-                    answer.extend(if lasting(4) { outside } else { 0 }.to_be_bytes());
-                    answer.extend(behaviour.address.to_ipv6_mapped().octets());
-                    answer
-                }
-            }
-        };
-        socket.send_to(&answer, from).await.unwrap();
-    }
-}
-
-async fn answer_search(socket: UdpSocket, router: Arc<Box_>) {
-    let mut request = [0; 1500];
-    loop {
-        let (_, from) = socket.recv_from(&mut request).await.unwrap();
-        if router.behaviour.lock().unwrap().upnp.is_some() {
-            let answer = format!(
-                "HTTP/1.1 200 OK\r\nLOCATION: http://{}:{}/root.xml\r\n\r\n",
-                router.host, router.web
-            );
-            socket.send_to(answer.as_bytes(), from).await.unwrap();
-        }
-    }
-}
-
-const ROOT: &str = r#"<?xml version="1.0"?><root xmlns="urn:schemas-upnp-org:device-1-0"><device><serviceList><service>
-<serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType><controlURL>/control</controlURL>
-<SCPDURL>/scpd.xml</SCPDURL></service></serviceList></device></root>"#;
-
-/// The actions the router knows, each with its arguments.
-fn scpd() -> String {
-    let actions = [
-        ("GetExternalIPAddress", "NewExternalIPAddress"),
-        (
-            "AddPortMapping",
-            "NewRemoteHost NewExternalPort NewProtocol NewInternalPort NewInternalClient NewEnabled \
-             NewPortMappingDescription NewLeaseDuration",
-        ),
-        (
-            "DeletePortMapping",
-            "NewRemoteHost NewExternalPort NewProtocol",
-        ),
-    ];
-    let actions: String = actions
-        .iter()
-        .map(|(name, arguments)| {
-            let arguments: String = arguments
-                .split(' ')
-                .map(|argument| {
-                    format!("<argument><name>{argument}</name><direction>in</direction></argument>")
-                })
-                .collect();
-            format!("<action><name>{name}</name><argumentList>{arguments}</argumentList></action>")
-        })
-        .collect();
-    format!("<?xml version=\"1.0\"?><scpd><actionList>{actions}</actionList></scpd>")
-}
-
-async fn control(
-    State(router): State<Arc<Box_>>,
-    headers: HeaderMap,
-    body: String,
-) -> (StatusCode, String) {
-    let action = headers["SOAPAction"].to_str().unwrap().to_owned();
-    let value = |name: &str| {
-        let after = body.split(&format!("<{name}>")).nth(1)?;
-        after.split('<').next().map(str::to_owned)
-    };
-    let behaviour = *router.behaviour.lock().unwrap();
-    let mut held = router.held.lock().unwrap();
-    held.asked += 1;
-    let envelope = |inner: String| {
-        format!(
-            "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body>{inner}</s:Body></s:Envelope>"
-        )
-    };
-    let mapping = || {
-        let protocol = if value("NewProtocol")? == "UDP" {
-            UDP
-        } else {
-            TCP
-        };
-        Some((protocol, value("NewExternalPort")?.parse().ok()?))
-    };
-    if action.contains("GetExternalIPAddress") {
-        let address = behaviour.address;
-        return (
-            StatusCode::OK,
-            envelope(format!(
-                "<u:GetExternalIPAddressResponse xmlns:u=\"x\"><NewExternalIPAddress>{address}\
-                 </NewExternalIPAddress></u:GetExternalIPAddressResponse>"
-            )),
-        );
-    }
-    if action.contains("AddPortMapping") {
-        if held.taken < behaviour.upnp.unwrap_or_default() {
-            held.taken += 1;
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                envelope(
-                    "<s:Fault><detail><UPnPError><errorCode>718</errorCode><errorDescription>\
-                     ConflictInMappingEntry</errorDescription></UPnPError></detail></s:Fault>"
-                        .into(),
-                ),
-            );
-        }
-        held.open.insert(mapping().unwrap());
-        return (
-            StatusCode::OK,
-            envelope("<u:AddPortMappingResponse xmlns:u=\"x\"/>".into()),
-        );
-    }
-    let mapping = mapping().unwrap();
-    assert!(held.open.remove(&mapping), "only our own are given back");
-    (
-        StatusCode::OK,
-        envelope("<u:DeletePortMappingResponse xmlns:u=\"x\"/>".into()),
-    )
-}
-
 async fn free_udp() -> u16 {
     let socket = UdpSocket::bind("0.0.0.0:0").await.unwrap();
     socket.local_addr().unwrap().port()
@@ -431,6 +128,14 @@ async fn tunnelled(app: &App, expected: Tunnel, name: &str) {
     assert!(passes.await.is_ok(), "{name}: no {expected:?}");
 }
 
+/// The outside port for QUIC, while the router holds one.
+fn quic(outcome: Outcome) -> Option<u16> {
+    match outcome {
+        Outcome::Opened { quic, .. } => quic,
+        _ => None,
+    }
+}
+
 /// Each router is asked once by a fresh server: what comes of it, what the server says of itself, and that the ports
 /// are given back.
 async fn settles(host: Ipv4Addr, rows: &[(&str, Behaviour, Is)]) {
@@ -440,7 +145,11 @@ async fn settles(host: Ipv4Addr, rows: &[(&str, Behaviour, Is)]) {
         let outcome = server.settled().await;
         assert_eq!(is(outcome), *expected, "{name}");
         let opened = matches!(outcome, Outcome::Opened { .. });
-        assert_eq!(standin.open(), if opened { 2 } else { 0 }, "{name}");
+        if opened {
+            // The third, for QUIC, comes after the way in is said.
+            server.outcome(|outcome| quic(outcome).is_some()).await;
+        }
+        assert_eq!(standin.open(), if opened { 3 } else { 0 }, "{name}");
         assert_eq!(outcome.problem().is_none(), opened, "{name}");
         // Without a port the free tunnel stands in, by itself.
         let tunnel = if opened {
@@ -576,7 +285,7 @@ async fn open_ports_follow_the_router() {
 
     standin.inner.held.lock().unwrap().open.clear();
     timeout(PATIENCE, async {
-        while standin.open() < 2 {
+        while standin.open() < 3 {
             sleep(Duration::from_millis(50)).await;
         }
     })
@@ -720,4 +429,99 @@ async fn an_address_leads_back_only_to_the_server_behind_it() {
     server.stop().await;
     other.stop().await;
     standin.stop().await;
+}
+
+/// UDP for QUIC is asked for beside the two ports, over whichever way gave them, and nothing about the way in rests on
+/// it.
+#[tokio::test(flavor = "multi_thread")]
+async fn udp_for_quic_is_asked_for_beside_the_way_in() {
+    let older = Behaviour {
+        pmp: Pmp::Older,
+        ..PCP
+    };
+    let upnp = Behaviour {
+        upnp: Some(0),
+        ..SILENT
+    };
+    for (way, behaviour) in [("PCP", PCP), ("NAT-PMP", older), ("UPnP", upnp)] {
+        for (answer, beside) in [
+            ("given", Beside::Given),
+            ("another number", Beside::Given),
+            ("refused", Beside::Refused),
+            ("silent", Beside::Silent),
+        ] {
+            let name = format!("{way}, {answer}");
+            let shift = u16::from(answer == "another number");
+            let behaviour = Behaviour {
+                beside,
+                shift,
+                ..behaviour
+            };
+            let standin = Standin::start(at(10), behaviour).await;
+            let server = Server::start(&standin).await;
+            let given = beside == Beside::Given;
+            // Either it holds the port, or it has asked and gone without.
+            timeout(PATIENCE, async {
+                while standin.inner.held.lock().unwrap().beside == 0
+                    || given && quic(server.app.portmap.outcome()).is_none()
+                {
+                    sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("it is asked for");
+            let outcome = server.app.portmap.outcome();
+            assert_eq!(is(outcome), Is::Opened, "{name}");
+            let held = {
+                let held = standin.inner.held.lock().unwrap();
+                held.open.iter().filter(|(p, _)| *p == UDP).count()
+            };
+            assert_eq!(held, if given { 2 } else { 1 }, "{name}");
+            assert_eq!(quic(outcome).is_some(), given, "{name}");
+            // What the router gave, whatever number that is: over UPnP the server picks the outside one.
+            if way != "UPnP" {
+                let (web, _) = ports(outcome);
+                assert_eq!(quic(outcome), given.then_some(web), "{name}");
+            }
+            tunnelled(&server.app, Tunnel::None, &name).await;
+            // Asked once: no more for what was said no to.
+            sleep(Duration::from_secs(1)).await;
+            let asked = standin.inner.held.lock().unwrap().beside;
+            // Unanswered, one request is sent three times.
+            assert!(
+                asked <= if beside == Beside::Silent { 3 } else { 1 },
+                "{name}: {asked}"
+            );
+            server.stop().await;
+            assert_eq!(standin.open(), 0, "{name}: given back");
+            standin.stop().await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn udp_for_quic_lost_at_renewal_is_let_go_and_the_way_in_stays() {
+    let short = Behaviour { lifetime: 2, ..PCP };
+    for beside in [Beside::Refused, Beside::Silent] {
+        let standin = Standin::start(at(11), short).await;
+        let server = Server::start(&standin).await;
+        let opened = server.outcome(|outcome| quic(outcome).is_some()).await;
+        let (web, calls) = ports(opened);
+        let mut outcomes = server.app.portmap.outcomes();
+        standin.inner.behaviour.lock().unwrap().beside = beside;
+        server
+            .outcome(|outcome| is(outcome) == Is::Opened && quic(outcome).is_none())
+            .await;
+        becomes(&server.app, Some((PUBLIC, web, calls)), "the way in").await;
+        assert_eq!(standin.open(), 2);
+        // And stays let go.
+        let asked = standin.inner.held.lock().unwrap().beside;
+        outcomes.mark_unchanged();
+        sleep(Duration::from_secs(3)).await;
+        assert_eq!(standin.inner.held.lock().unwrap().beside, asked);
+        assert!(!outcomes.has_changed().unwrap());
+        server.stop().await;
+        assert_eq!(standin.open(), 0);
+        standin.stop().await;
+    }
 }

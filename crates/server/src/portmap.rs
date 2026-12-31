@@ -1,11 +1,15 @@
-//! Asking the home router to open the server's two ports, over PCP, NAT-PMP or UPnP. Only mappings with a lease are
-//! asked for and given back; no other setting of the router is read or changed, and nobody's mapping is replaced.
+//! Asking the home router to open the server's two ports, over PCP, NAT-PMP or UPnP, and beside them, if it gives it,
+//! UDP on the web port for QUIC. Only mappings with a lease are asked for and given back; no other setting of the
+//! router is read or changed, and nobody's mapping is replaced.
 //!
 //! Off -> (wanted) Asking -> Opened or NoAnswer | Refused | Shared.
 //! Opened -> (checked every few minutes; new ports or a new address) Opened, or
 //! -> (two checks in a row fail, the address is shared, or the network is another) ports given back -> Asking.
 //! NoAnswer | Refused | Shared -> (the network is another, or the host asks) Asking.
 //! From anywhere -> (no longer wanted) Off, or (the server stops) end; the ports are given back first.
+//!
+//! The one for QUIC hangs on Opened and changes nothing there: asked once, after the way in is said; refused, or lost
+//! at two renewals in a row, the server offers no QUIC at that address until the next time the two ports are asked.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::num::NonZeroU16;
@@ -68,6 +72,8 @@ struct Near {
     router: Ipv4Addr,
     search: u16,
     here: Ipv4Addr,
+    /// A stand-in has no internet side: its outside may be this computer, and any other is dialled by nobody.
+    standin: bool,
 }
 
 impl Router {
@@ -86,6 +92,7 @@ impl Router {
             router,
             search,
             here,
+            standin: matches!(self, Self::At { .. }),
         })
     }
 }
@@ -100,6 +107,8 @@ pub enum Outcome {
     Opened {
         address: SocketAddr,
         call: u16,
+        /// The outside UDP port that leads to QUIC, while the router holds one.
+        quic: Option<u16>,
         /// Whether a request to `address` went out and came back to this server.
         checked: bool,
     },
@@ -196,6 +205,23 @@ impl Lease {
         }
     }
 
+    /// UDP to `port`, asked the way this one was given: what the router said no to isn't tried another way.
+    async fn udp_beside(&self, near: Near, port: u16) -> Option<Lease> {
+        match self {
+            Self::Mapped(_) => {
+                let inside = NonZeroU16::new(port)?;
+                let mapped = pmp(near, InternetProtocol::Udp, inside).await;
+                mapped.ok().map(Self::Mapped)
+            }
+            Self::Upnp { gateway, here, .. } => {
+                let here = SocketAddr::new(here.ip(), port);
+                add(gateway.clone(), PortMappingProtocol::UDP, here)
+                    .await
+                    .ok()
+            }
+        }
+    }
+
     /// Gives it back. A router that doesn't answer drops it when the lease ends.
     async fn close(self) {
         let closed = match self {
@@ -239,17 +265,25 @@ impl Lease {
     }
 }
 
-/// Over PCP or NAT-PMP, and else UPnP.
-async fn map(near: Near, protocol: InternetProtocol, port: u16) -> Result<Lease, Outcome> {
-    let inside = NonZeroU16::new(port).ok_or(Outcome::Refused)?;
+/// Over PCP, or NAT-PMP where the router knows only that.
+async fn pmp(
+    near: Near,
+    protocol: InternetProtocol,
+    inside: NonZeroU16,
+) -> Result<PortMapping, MappingFailure> {
     let options = PortMappingOptions {
         external_port: Some(inside),
         lifetime_seconds: Some(LEASE),
         timeout_config: Some(TRIES),
     };
     let router = GatewayAddress::IpV4(near.router);
-    let mapped = PortMapping::new(router, near.here.into(), protocol, inside, options).await;
-    let failure = match mapped {
+    PortMapping::new(router, near.here.into(), protocol, inside, options).await
+}
+
+/// Over PCP or NAT-PMP, and else UPnP.
+async fn map(near: Near, protocol: InternetProtocol, port: u16) -> Result<Lease, Outcome> {
+    let inside = NonZeroU16::new(port).ok_or(Outcome::Refused)?;
+    let failure = match pmp(near, protocol, inside).await {
         Ok(mapping) => return Ok(Lease::Mapped(mapping)),
         Err(failure) => failure,
     };
@@ -283,7 +317,15 @@ async fn upnp(near: Near, protocol: InternetProtocol, port: u16) -> Result<Lease
         .ok()
         .filter(|gateway| gateway.addr.ip() == IpAddr::V4(near.router))
         .ok_or(Outcome::NoAnswer)?;
-    let here = SocketAddr::from((near.here, port));
+    add(gateway, protocol, SocketAddr::from((near.here, port))).await
+}
+
+/// A mapping to `here` on the router that was found.
+async fn add(
+    gateway: Gateway<Tokio>,
+    protocol: PortMappingProtocol,
+    here: SocketAddr,
+) -> Result<Lease, Outcome> {
     for _ in 0..PORTS_ASKED {
         let pick = u16::from_le_bytes(random().map_err(|_| Outcome::Refused)?);
         let outside = UPNP_PORTS.start + pick % (UPNP_PORTS.end - UPNP_PORTS.start);
@@ -319,11 +361,25 @@ fn shared(router: Ipv4Addr, seen: Option<Ipv4Addr>) -> bool {
     !public(router) || seen.is_some_and(|seen| public(seen) && seen != router)
 }
 
+impl Near {
+    /// [`shared`], as this router's word is taken.
+    fn shares(self, address: Ipv4Addr, seen: Option<Ipv4Addr>) -> bool {
+        !(self.standin && address.is_loopback()) && shared(address, seen)
+    }
+
+    /// Whether `address` may be dialled, to see that it leads back.
+    fn dials(self, address: Ipv4Addr) -> bool {
+        !self.standin || address.is_loopback()
+    }
+}
+
 /// Both ports, open.
 struct Opened {
     near: Near,
     web: Lease,
     calls: Lease,
+    /// For QUIC, and whether its last renewal went unanswered.
+    quic: Option<(Lease, bool)>,
     address: Ipv4Addr,
     checked: bool,
 }
@@ -340,13 +396,18 @@ impl Opened {
         Outcome::Opened {
             address: SocketAddr::new(self.address.into(), self.web.outside()),
             call: self.calls.outside(),
+            quic: self.quic.as_ref().map(|(lease, _)| lease.outside()),
             checked: self.checked,
         }
     }
 
     /// How long until they are looked after again.
     fn pause(&self) -> Duration {
-        let lasts = self.web.lasts().min(self.calls.lasts());
+        let quic = self
+            .quic
+            .as_ref()
+            .map_or(u32::MAX, |(lease, _)| lease.lasts());
+        let lasts = self.web.lasts().min(self.calls.lasts()).min(quic);
         Duration::from_secs(u64::from(lasts / 2).max(1)).min(CHECK)
     }
 
@@ -358,10 +419,18 @@ impl Opened {
         let address = self.web.address(self.near).await.ok_or(Lost::Missed)?;
         if address != self.address {
             // What the internet sees is asked anew with the router's new address.
-            if shared(address, directory::seen(app).await) {
+            if self.near.shares(address, directory::seen(app).await) {
                 return Err(Lost::Shared);
             }
             (self.address, self.checked) = (address, false);
+        }
+        // Whatever becomes of this one, the way in stands.
+        if let Some((mut lease, missed)) = self.quic.take() {
+            match lease.renew().await {
+                true => self.quic = Some((lease, false)),
+                false if !missed => self.quic = Some((lease, true)),
+                false => lease.close().await,
+            }
         }
         Ok(())
     }
@@ -369,6 +438,9 @@ impl Opened {
     async fn close(self) {
         self.web.close().await;
         self.calls.close().await;
+        if let Some((lease, _)) = self.quic {
+            lease.close().await;
+        }
     }
 }
 
@@ -389,11 +461,12 @@ async fn open(
         }
     };
     let why = match web.address(near).await {
-        Some(address) if !shared(address, seen) => {
+        Some(address) if !near.shares(address, seen) => {
             return Ok(Opened {
                 near,
                 web,
                 calls,
+                quic: None,
                 address,
                 checked: false,
             });
@@ -471,8 +544,13 @@ impl Portmap {
 /// its own network, while the router is the way.
 fn announce(app: &App, outcome: Outcome, home: Option<SocketAddr>) {
     let (outside, relay) = match outcome {
-        Outcome::Opened { address, call, .. } => (
-            Some(origin(address)),
+        Outcome::Opened {
+            address,
+            call,
+            quic,
+            ..
+        } => (
+            Some((origin(address), quic)),
             Some(SocketAddr::new(address.ip(), call).to_string()),
         ),
         _ => (None, None),
@@ -527,8 +605,9 @@ async fn moved(router: Router, near: Option<Near>) {
     }
 }
 
-/// Holds the ports open while they are wanted. Returns once the server stops and they are given back.
-pub(crate) async fn run(app: Arc<App>, web: u16) {
+/// Holds the ports open while they are wanted. Returns once the server stops and they are given back. `quic` says
+/// that the server takes QUIC on UDP `web`.
+pub(crate) async fn run(app: Arc<App>, web: u16, quic: bool) {
     let mut stopping = app.stopping.subscribe();
     let mut asked = app.portmap.asked.subscribe();
     let calls = u16::try_from(app.cfg.call_port).unwrap_or(0);
@@ -558,6 +637,12 @@ pub(crate) async fn run(app: Arc<App>, web: u16) {
             }
         };
         announce(&app, opened.outcome(), home);
+        // After the way in is said, so that it never waits for this.
+        if quic && calls != web {
+            let lease = opened.web.udp_beside(opened.near, web).await;
+            opened.quic = lease.map(|lease| (lease, false));
+            announce(&app, opened.outcome(), home);
+        }
         let mut missed = false;
         let stopped = loop {
             let pause = match missed {
@@ -568,7 +653,7 @@ pub(crate) async fn run(app: Arc<App>, web: u16) {
             tokio::select! {
                 () = asked_to_stop(&mut stopping) => break true,
                 // Tried again after every check, until it passes once.
-                true = leads_back(&app, &outside), if !opened.checked => {
+                true = leads_back(&app, &outside), if !opened.checked && opened.near.dials(opened.address) => {
                     opened.checked = true;
                     announce(&app, opened.outcome(), home);
                     continue;

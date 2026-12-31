@@ -295,10 +295,10 @@ pub fn walk(program: &Path, cx: &mut TestAppContext) {
     app.page("Server settings");
     app.fill("Bandwidth limit (Mbit/s, 0 is none)", "2");
     app.says(WAYS_IN[0]);
-    // Names that resolve nowhere: the server asks them after the restart below.
+    // They lead nowhere: the server asks them after the restart below.
     app.fill(
         "Addresses of your tunnel or proxy (commas between)",
-        "https://chat.invalid, http://100.64.0.1:8443",
+        "https://chat.invalid, http://localhost:1",
     );
     app.fill(
         "Proxy on another computer or container (its IP)",
@@ -330,7 +330,7 @@ pub fn walk(program: &Path, cx: &mut TestAppContext) {
     assert!(written.start_at_login && written.keep_awake);
     assert_eq!(
         written.public_origins,
-        ["https://chat.invalid", "http://100.64.0.1:8443"]
+        ["https://chat.invalid", "http://localhost:1"]
     );
     assert_eq!(written.proxy.as_deref(), Some("172.18.0.5"));
     assert_eq!(written.dashboard_access, 1);

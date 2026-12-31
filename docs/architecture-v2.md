@@ -48,7 +48,7 @@ the server's own keys and clients check it. The relay does see IP addresses, tim
 
 An invite link can list several addresses for one server (domain, the owner's own, relay). The client tries them in
 order. A signed-in app is told where the server is reached now, keeps the new addresses ahead of the old ones and falls
-back on those. An app that was away while every address it knows stopped working can't find the server again by itself.
+back on those. If every address it knows has stopped working, it looks in the public directory, below.
 
 ### Without a domain
 
@@ -63,6 +63,26 @@ certificate.
 needs others: *Only my home network*, or people anywhere through the router's port (`direct` in the server's settings,
 off by default). Until then a connection from another computer is closed before TLS, also on a machine with a public
 address. A server with a domain, certificate files or a proxy of its own doesn't go by this.
+
+### The public directory
+
+While the host lets people in by a way the server keeps open (a tunnel, or the router's port), the server posts where it
+is reached in the BitTorrent DHT: a public network anyone can join, with nobody of ours in it. An owner's domain or proxy
+alone posts nothing. The entry (BEP44, one fixed size) holds the addresses and a time, sealed with a key made for this
+alone and signed with another. Both public halves of what is needed to find and read it go in invite links and to signed-in
+apps. An app asks only when every address it knows has failed, at once and then ever more rarely, only asks and never
+serves, and forgets the network afterwards. The server posts again every hour and when its addresses change. When the
+host stops letting people in, nothing more is posted and the entry fades within hours.
+
+**The entry is only a hint.** Its signature (Ed25519) is not post-quantum. Nothing is believed because of it: an address
+from it is held to the same rules as one from a link, and the server's answer under the key pinned by the invite decides.
+
+**What others learn.**
+
+- Nodes of the network see the server's directory key, the size of its entry, and the internet address of whoever posts
+  it or asks for it. So the server's home address is known to them as the poster, and an app's as an asker.
+- Everyone who ever had an invite, or was signed in, can read the entry, **also people who were removed**. They learn
+  where the server is now. Changing the reading key after removing someone is not built yet.
 
 ### Behind your own tunnel or proxy
 

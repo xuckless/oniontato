@@ -27,6 +27,7 @@ fs2.workspace = true
 futures.workspace = true
 getrandom.workspace = true
 log.workspace = true
+mainline.workspace = true
 prost.workspace = true
 rcgen.workspace = true
 reqwest.workspace = true

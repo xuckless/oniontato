@@ -350,6 +350,7 @@ async fn a_join_that_is_not_finished_leaves_nothing_on_disk() {
     ann.join(owner).await;
     let (address, task) = silent_server().await;
     let nowhere = InviteLink {
+        directory: None,
         addresses: vec![address],
         org: "home".into(),
         code: "code".into(),

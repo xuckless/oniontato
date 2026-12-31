@@ -2,17 +2,24 @@
 
 mod common;
 
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use common::{PATIENCE, Person, Seat, Server, free_port, readdressed};
+use common::{PATIENCE, Person, Seat, Server, free_port, lan, read_invite, readdressed};
 use futures::{SinkExt as _, StreamExt as _};
+use mainline::{Dht, MutableItem, SigningKey, Testnet};
+use oniontato_admin_api::Direct;
 use oniontato_client_core::action::OrgAction;
-use oniontato_client_core::state::{Body, Join, Message, Transfer};
-use oniontato_client_core::{Action, Id};
-use oniontato_protocol::{ClientFrame, WS_PATH, client_frame, prost::Message as _};
+use oniontato_client_core::state::{Body, Connection, Join, Message, Transfer};
+use oniontato_client_core::{Action, Id, use_test_directory};
+use oniontato_protocol::directory::{ENTRY, open, seal};
+use oniontato_protocol::{
+    ClientFrame, Directory, DirectoryEntry, WS_PATH, client_frame, prost::Message as _,
+};
+use oniontato_server::app::system_ms;
+use oniontato_server::directory::Nodes;
 use rcgen::{CertificateParams, KeyPair};
 use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
@@ -399,4 +406,129 @@ async fn a_file_transfer_to_a_swapped_certificate_says_nothing() {
     .await
     .expect("the upload tries");
     assert_eq!(*between.taken.lock().unwrap(), b"");
+}
+
+/// A network of the directory's kind on this computer, which the server posts in and the apps ask.
+struct Network(Testnet);
+
+impl Network {
+    fn new() -> Self {
+        let network = Self(Testnet::builder(5).build().unwrap());
+        use_test_directory(&network.0.bootstrap);
+        network
+    }
+
+    /// Waits until a stranger to the server, who has its invite, finds `address` in its entry.
+    async fn has(&self, directory: &Directory, address: &str) {
+        let key: [u8; 32] = directory.key.as_ref().try_into().unwrap();
+        let asking = Dht::builder()
+            .bootstrap(&self.0.bootstrap)
+            .bind_address(Ipv4Addr::LOCALHOST)
+            .build()
+            .unwrap()
+            .as_async();
+        tokio::time::timeout(PATIENCE, async {
+            loop {
+                let item = asking.get_mutable_most_recent(&key, None).await;
+                let entry = item.and_then(|item| {
+                    assert_eq!(item.value().len(), ENTRY, "every entry has one size");
+                    open(&directory.reading_key, &key, item.value(), system_ms())
+                });
+                if entry.is_some_and(|entry| entry.addresses == [address]) {
+                    return;
+                }
+            }
+        })
+        .await
+        .expect("the entry is posted");
+    }
+
+    /// Puts a server where apps on other computers would reach it: the owner's choice, a new port, posting.
+    async fn opened(&self, server: &mut Server) -> String {
+        let port = free_port();
+        let origin = format!("https://{}", SocketAddr::new(lan(), port));
+        server
+            .restart_as(|config| {
+                config.0.listen = format!("0.0.0.0:{port}");
+                config.0.public_origins = vec![origin.clone()];
+                config.0.direct = Direct::Router as i32;
+            })
+            .await;
+        let nodes = Nodes::At(self.0.bootstrap.clone());
+        server.app.directory.post_to(nodes);
+        origin
+    }
+}
+
+/// An app that was away while the server's address changed finds it again, and so does an invite made before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_moved_is_found_again() {
+    let network = Network::new();
+    let mut server = Server::start().await;
+    let closed = server.org("home").await;
+    assert_eq!(read_invite(&closed).directory, None, "nobody is let in yet");
+
+    let first = network.opened(&mut server).await;
+    let link = server.invite("home").await;
+    let directory = read_invite(&link).directory.expect("where to look");
+    network.has(&directory, &first).await;
+    let mut ann = Seat::new("ann", link).await;
+    let old_invite = server.invite("home").await;
+    ann.person.stop();
+
+    let second = network.opened(&mut server).await;
+    network.has(&directory, &second).await;
+    ann.person.start();
+    let ben = Seat::new("ben", old_invite).await;
+    ann.sees("being online again, and ben", |a| {
+        let ben = a.members.values().any(|m| m.username == "ben");
+        (a.connection == Connection::Online && ben).then_some(())
+    })
+    .await;
+    a_file_arrives(&ben, &ann, ["ben", "ann"], "found you").await;
+}
+
+/// The entry is a hint only: one that points at somebody else leads to nobody, also when whoever wrote it holds the
+/// server's directory key.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_false_entry_leads_to_nobody() {
+    let network = Network::new();
+    let mut server = Server::start().await;
+    server.org("home").await;
+    network.opened(&mut server).await;
+    let link = server.invite("home").await;
+    let directory = read_invite(&link).directory.expect("where to look");
+    // Somebody else's server, under this one's directory keys.
+    let mut other = Server::start().await;
+    other.org("home").await;
+    let elsewhere = network.opened(&mut other).await;
+    let signer: [u8; 32] = server
+        .app
+        .db
+        .read(|c| {
+            let sql = "SELECT value FROM meta WHERE key = 'directory_key'";
+            Ok(c.query_row(sql, [], |row| row.get(0))?)
+        })
+        .await
+        .unwrap();
+    server.stop().await;
+    let entry = DirectoryEntry {
+        addresses: vec![elsewhere.clone()],
+        time: system_ms(),
+    };
+    let key: [u8; 32] = directory.key.as_ref().try_into().unwrap();
+    let sealed = seal(&directory.reading_key, &key, entry, [1; 24]).unwrap();
+    let posting = Dht::builder()
+        .bootstrap(&network.0.bootstrap)
+        .bind_address(Ipv4Addr::LOCALHOST)
+        .build()
+        .unwrap()
+        .as_async();
+    let later = system_ms() / 1000 + 1;
+    let item = MutableItem::new(SigningKey::from_bytes(&signer), &sealed, later, None);
+    posting.put_mutable(item, None).await.unwrap();
+    network.has(&directory, &elsewhere).await;
+
+    let why = refused(link).await;
+    assert!(why.contains("Not connected"), "{why}");
 }

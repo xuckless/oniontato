@@ -1,0 +1,130 @@
+//! The server's entry in the public directory (the BitTorrent DHT): where it is reached, so that apps find it again
+//! after its addresses changed. Posted while the host lets people in, and left to fade otherwise.
+//!
+//! Idle -> (a way in is open and has an address) -> Posted -> (every [`AGAIN`], or a new address) Posted; a failed
+//! post is tried again after growing pauses; Posted -> (no way in) -> Idle, and the entry fades by itself.
+
+use std::net::Ipv4Addr;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use mainline::{Dht, MutableItem, SigningKey};
+use oniontato_protocol::directory::seal;
+use oniontato_protocol::{self as protocol, DirectoryEntry};
+use tokio::sync::Notify;
+use tokio::time::{sleep, timeout};
+
+use crate::app::{App, random};
+use crate::reach;
+
+/// The network's nodes forget an entry after about two hours.
+const AGAIN: Duration = Duration::from_secs(60 * 60);
+const RETRY: Duration = Duration::from_secs(60);
+const POST: Duration = Duration::from_secs(30);
+
+/// Which network to post in.
+#[derive(Clone, Debug)]
+pub enum Nodes {
+    /// The public one, which anyone can join.
+    Public,
+    /// One a test made on this computer.
+    At(Vec<String>),
+}
+
+pub struct Directory {
+    /// Made for this alone: the seed the entry is signed with, and the key it is sealed with.
+    signing: [u8; 32],
+    reading: [u8; 32],
+    nodes: OnceLock<Nodes>,
+    changed: Notify,
+}
+
+impl Directory {
+    pub(crate) fn new(signing: [u8; 32], reading: [u8; 32]) -> Self {
+        Self {
+            signing,
+            reading,
+            nodes: OnceLock::new(),
+            changed: Notify::new(),
+        }
+    }
+
+    /// Until this is said, nothing is posted.
+    pub fn post_to(&self, nodes: Nodes) {
+        // Said once; a second say is the same program's.
+        let _ = self.nodes.set(nodes);
+        self.changed();
+    }
+
+    /// The addresses may be others now.
+    pub(crate) fn changed(&self) {
+        self.changed.notify_one();
+    }
+
+    fn public_key(&self) -> [u8; 32] {
+        SigningKey::from_bytes(&self.signing)
+            .verifying_key()
+            .to_bytes()
+    }
+}
+
+/// What invites and signed-in apps are given while the host lets people in: where to look, and how to read it. Never
+/// logged.
+pub(crate) fn share(app: &App) -> Option<protocol::Directory> {
+    reach::lets_people_in(app).then(|| protocol::Directory {
+        key: app.directory.public_key().to_vec().into(),
+        reading_key: app.directory.reading.to_vec().into(),
+    })
+}
+
+async fn post(app: &App, nodes: &Nodes, addresses: Vec<String>) -> Result<(), String> {
+    let directory = &app.directory;
+    let entry = DirectoryEntry {
+        addresses,
+        time: app.now(),
+    };
+    let nonce = random().map_err(|error| error.to_string())?;
+    let sealed = seal(&directory.reading, &directory.public_key(), entry, nonce)
+        .ok_or("the entry could not be sealed")?;
+    // Made for this one post and dropped, so it never becomes a node that serves others.
+    let mut dht = Dht::builder();
+    if let Nodes::At(nodes) = nodes {
+        dht.bootstrap(nodes).bind_address(Ipv4Addr::LOCALHOST);
+    }
+    let dht = dht.build().map_err(|error| error.to_string())?.as_async();
+    let signer = SigningKey::from_bytes(&directory.signing);
+    // Later posts carry higher numbers, also after a restart.
+    let item = MutableItem::new(signer, &sealed, app.now() / 1000, None);
+    timeout(POST, dht.put_mutable(item, None))
+        .await
+        .map_err(|_| "no answer in time")?
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+pub(crate) async fn run(app: Arc<App>) {
+    let mut retry = RETRY;
+    loop {
+        let addresses = reach::shareable(&app);
+        let wanted = reach::lets_people_in(&app) && !addresses.is_empty();
+        let wait = match app.directory.nodes.get().filter(|_| wanted) {
+            None => AGAIN,
+            Some(nodes) => match post(&app, nodes, addresses).await {
+                Ok(()) => {
+                    retry = RETRY;
+                    AGAIN
+                }
+                Err(error) => {
+                    log::warn!("posting the server's addresses in the directory: {error}");
+                    let wait = retry;
+                    retry = (retry * 2).min(AGAIN);
+                    wait
+                }
+            },
+        };
+        tokio::select! {
+            () = sleep(wait) => {}
+            () = app.directory.changed.notified() => retry = RETRY,
+        }
+    }
+}

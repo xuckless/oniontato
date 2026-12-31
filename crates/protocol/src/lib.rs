@@ -3,6 +3,7 @@
 #![allow(clippy::doc_markdown, clippy::large_enum_variant)]
 
 pub mod address;
+pub mod directory;
 pub mod sign;
 pub use prost;
 include!(concat!(env!("OUT_DIR"), "/oniontato.v2.rs"));
@@ -32,6 +33,8 @@ pub mod context {
     pub const DEVICE_CERT: &[u8] = b"oniontato-device-cert-v3";
     /// Server key signs: the TLS exporter value(32) of its connection to the relay, then the name it asks for.
     pub const TUNNEL: &[u8] = b"oniontato-tunnel-v2";
+    /// Associated data of a sealed directory entry, before the directory's public key.
+    pub const DIRECTORY: &[u8] = b"oniontato-directory-v1";
     /// HPKE info for the linking bundle.
     pub const LINK: &[u8] = b"oniontato-link-v2";
     /// Device key signs: call_id(16) conversation_id(16) epoch(8, big endian) from_device(32) to_device(32), then the

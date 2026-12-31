@@ -49,6 +49,8 @@ getrandom = "0.2"
 image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 jiff = "1"
 libwebrtc = "0.5.2"
+# The public BitTorrent DHT (BEP44), where a server posts where it is.
+mainline = "8"
 log = "0.4"
 nokhwa = { version = "0.10.11", features = ["input-native"] }
 prost = "0.14"

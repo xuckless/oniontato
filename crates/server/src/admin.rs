@@ -222,6 +222,7 @@ fn created(app: &App, org: &str, invite: InviteRow, code: String) -> CreatedInvi
         org: org.to_owned(),
         code,
         server_key: app.key.id().to_vec().into(),
+        directory: crate::directory::share(app),
     };
     CreatedInvite {
         invite: Some(invite),

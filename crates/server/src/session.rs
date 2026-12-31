@@ -204,6 +204,7 @@ impl Issued {
             policy: self.policy.to_wire(),
             keeps: Some(jobs::keeps(&app.cfg)),
             addresses: crate::reach::shareable(app),
+            directory: crate::directory::share(app),
         };
         Entry::SignedIn(Box::new(self.signed), Box::new(reply))
     }

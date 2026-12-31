@@ -31,6 +31,7 @@ use crate::{
     client::Job,
     ctx::{Ctx, Error, random, reply},
     db::{Db, Table},
+    directory::{self, Looks},
     event::{Change, Emit},
     join::Facts,
     state::Connection,
@@ -143,6 +144,27 @@ pub(crate) async fn greet(
         }
     }
     Err(failed.unwrap_or(Error::Offline))
+}
+
+/// The server at an address it was known by, else where the directory says it is now.
+pub(crate) async fn find(
+    addresses: &[String],
+    org: &str,
+    server_key: &[u8],
+    directory: Option<&protocol::Directory>,
+    looks: &mut Looks,
+) -> Result<Greeted, Error> {
+    let failed = match greet(addresses, org, server_key).await {
+        Ok(greeted) => return Ok(greeted),
+        Err(failed) => failed,
+    };
+    let Some(directory) = directory.filter(|_| looks.due()) else {
+        return Err(failed);
+    };
+    let mut found = directory::look(directory).await;
+    // What failed a moment ago is not asked again.
+    found.retain(|address| !addresses.contains(address));
+    greet(&found, org, server_key).await.map_err(|_| failed)
 }
 
 /// Said only to an org that asks for a minimum: otherwise the app's version is nobody's business.
@@ -490,10 +512,18 @@ impl Farewell {
             }
         };
         let mut backoff = 1;
+        let mut looks = Looks::default();
         loop {
             let facts = &self.facts;
             let told = async {
-                let mut greeted = greet(&facts.addresses, &facts.org, &facts.server_key).await?;
+                let mut greeted = find(
+                    &facts.addresses,
+                    &facts.org,
+                    &facts.server_key,
+                    facts.directory().as_ref(),
+                    &mut looks,
+                )
+                .await?;
                 // Still waiting for an admin: the request is what there is to take back.
                 let goodbye = match sign_in(facts, &core, &mut greeted).await? {
                     Some(_) => client_frame::Body::SignOut(protocol::SignOut {}),
@@ -523,11 +553,13 @@ impl Link {
     /// Connecting -> Waiting -> Online | Refused.
     pub(crate) async fn run(mut self, mut wire: Wire) {
         let mut backoff = 1;
+        let mut looks = Looks::default();
         loop {
             self.report(Connection::Connecting);
-            let Err(error) = self.session(&mut wire).await;
+            let Err(error) = self.session(&mut wire, &mut looks).await;
             if wire.live.send_replace(None).is_some() {
                 backoff = 1;
+                looks = Looks::default();
             }
             let refused = matches!(error, Error::Crypto(_) | Error::Invalid(_))
                 || error.code().is_some_and(|code| FINAL.contains(&code));
@@ -587,16 +619,22 @@ impl Link {
         }
     }
 
-    async fn session(&mut self, wire: &mut Wire) -> Result<std::convert::Infallible, Error> {
+    async fn session(
+        &mut self,
+        wire: &mut Wire,
+        looks: &mut Looks,
+    ) -> Result<std::convert::Infallible, Error> {
         if wire.moved.has_changed().unwrap_or(false) {
             self.facts
                 .addresses
                 .clone_from(&wire.moved.borrow_and_update());
         }
-        let mut greeted = greet(
+        let mut greeted = find(
             &self.facts.addresses,
             &self.facts.org,
             &self.facts.server_key,
+            self.facts.directory().as_ref(),
+            looks,
         )
         .await?;
         let session = loop {
@@ -607,6 +645,7 @@ impl Link {
         };
         self.facts.token.clone_from(&session.token);
         self.facts.learn(&session.addresses);
+        self.facts.keep_directory(session.directory.as_ref());
         let http = match greeted.pin.take() {
             Some(pin) => trust::pinned_http(pin)?,
             None => self.http.clone(),
@@ -655,6 +694,7 @@ impl Link {
                         // Where to come back to, should this socket drop.
                         if let server_frame::Body::Addresses(moved) = &body {
                             self.facts.learn(&moved.addresses);
+                            self.facts.keep_directory(moved.directory.as_ref());
                         }
                         let _ = self.jobs.send(Job::Push(Box::new(body)));
                     }

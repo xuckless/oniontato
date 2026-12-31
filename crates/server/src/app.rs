@@ -16,6 +16,7 @@ use crate::approvals::Lobby;
 use crate::bandwidth::{Pace, Pacer};
 use crate::calls::Calls;
 use crate::config::Config;
+use crate::directory::Directory;
 use crate::helper::Tunnels;
 use crate::limits::{Limits, Rate};
 use crate::linking::Links;
@@ -28,6 +29,8 @@ pub struct App {
     pub db: Db,
     /// The server's identity: invites pin its id.
     pub key: sign::Keys,
+    /// The server's place in the public directory, where apps look when every address has failed.
+    pub directory: Directory,
     pub registry: Registry,
     pub limits: Limits,
     /// The folder of file chunks.
@@ -66,11 +69,16 @@ impl App {
     ) -> Result<Arc<Self>, Error> {
         std::fs::create_dir_all(&blobs)?;
         let key = server_key(&db).await?;
+        let directory = Directory::new(
+            kept_secret(&db, "directory_key").await?,
+            kept_secret(&db, "directory_reading_key").await?,
+        );
         let tunnels = Tunnels::new(cfg.tunnel());
         Ok(Arc::new(Self {
             cfg,
             db,
             key,
+            directory,
             registry: Registry::default(),
             limits,
             blobs,
@@ -158,25 +166,26 @@ pub fn unhex<const N: usize>(text: &str) -> Option<[u8; N]> {
     Some(bytes)
 }
 
-/// Made at the first start and kept.
+/// Random bytes made at the first start and kept in the database, so a backup holds them.
+async fn kept_secret<const N: usize>(db: &Db, name: &'static str) -> Result<[u8; N], Error> {
+    let fresh: [u8; N] = random()?;
+    db.write(move |c| {
+        c.execute(
+            "INSERT OR IGNORE INTO meta (key, value) VALUES (?1, ?2)",
+            (name, &fresh[..]),
+        )?;
+        let secret: Option<[u8; N]> = c
+            .query_row("SELECT value FROM meta WHERE key = ?1", [name], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        secret.ok_or_else(|| Error::internal(format!("{name} is missing")))
+    })
+    .await
+}
+
 async fn server_key(db: &Db) -> Result<sign::Keys, Error> {
-    let fresh: [u8; sign::SEED] = random()?;
-    let secret = db
-        .write(move |c| {
-            c.execute(
-                "INSERT OR IGNORE INTO meta (key, value) VALUES ('server_key', ?1)",
-                [&fresh[..]],
-            )?;
-            let secret: Option<[u8; sign::SEED]> = c
-                .query_row(
-                    "SELECT value FROM meta WHERE key = 'server_key'",
-                    [],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            secret.ok_or_else(|| Error::internal("the server key is missing"))
-        })
-        .await?;
+    let secret: [u8; sign::SEED] = kept_secret(db, "server_key").await?;
     sign::Keys::from_seed(&secret).ok_or_else(|| Error::internal("the server key is unusable"))
 }
 

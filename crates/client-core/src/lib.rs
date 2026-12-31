@@ -10,6 +10,7 @@ mod client;
 mod conversations;
 mod ctx;
 mod db;
+mod directory;
 mod event;
 mod features;
 #[cfg(any(test, feature = "fixtures"))]
@@ -25,6 +26,8 @@ mod trust_tests;
 
 pub use action::Action;
 pub use client::{Client, ClientConfig, MediaEvents, MediaFactory};
+#[cfg(feature = "test-roots")]
+pub use directory::use_test_directory;
 pub use state::AppState;
 #[cfg(feature = "test-roots")]
 pub use trust::{set_test_clock, trust_test_root};

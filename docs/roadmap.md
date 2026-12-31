@@ -46,6 +46,9 @@ Small throwaway programs, before any porting.
 - Privacy levels in the client.
 - Full setup in one or two clicks: name the org, press one button, get a working invite. It uses a free tunnel that needs no
   account, and says first what the tunnel's provider can see. A lasting address through Tailscale is offered beside it.
+- A home server without a domain, an account or a server of ours: its own certificate at an IP address, its whereabouts in
+  the public BitTorrent directory, and the router's port opened by itself where the router lets it. Later: a new reading
+  key for the directory after someone is removed.
 - Live numbers in the dashboard: upload and download speed, throughput, connections, load; a health page that says what to
   do next; the server's log. Kept in memory, for the whole server and never per person.
 - A server that stops and starts well:

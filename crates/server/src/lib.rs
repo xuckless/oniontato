@@ -13,6 +13,7 @@ pub mod conversations;
 pub mod db;
 pub mod delivery;
 pub mod devices;
+pub mod directory;
 pub mod error;
 pub mod files;
 pub mod helper;

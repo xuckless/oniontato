@@ -9,6 +9,7 @@ use tokio::time::timeout;
 use crate::{
     Id, conversations,
     ctx::{Ctx, Error, now, reply},
+    directory::Looks,
     event::{Emit, Event},
     join::{self, Begun, Facts, Joined},
     net,
@@ -28,7 +29,14 @@ pub(crate) async fn start(
     let result = async {
         let to = join::invite(&invite)?;
         let mut begun = Begun::new(&dir, &key, session_only)?;
-        let greeted = net::greet(&to.addresses, &to.org, &to.server_key).await?;
+        let greeted = net::find(
+            &to.addresses,
+            &to.org,
+            &to.server_key,
+            to.directory.as_ref(),
+            &mut Looks::default(),
+        )
+        .await?;
         let greeted_org = Id::from_slice(&greeted.challenge.org_id)
             .ok_or(Error::Protocol)?
             .0;
@@ -69,7 +77,7 @@ pub(crate) async fn start(
         conversations::keep_known(&begun.db, known)?;
         begun.db.persist(&mut begun.core)?;
         let org = greeted.challenge.org.unwrap_or_default();
-        Facts {
+        let mut facts = Facts {
             addresses: to.addresses,
             org: to.org,
             server_key: to.server_key.to_vec(),
@@ -78,8 +86,11 @@ pub(crate) async fn start(
             user_id: identity.user_id.try_into().map_err(|_| Error::Protocol)?,
             device_id: identity.device_id,
             ..Facts::default()
-        }
-        .save(&begun.db)?;
+        };
+        facts.keep_directory(to.directory.as_ref());
+        // The one that answered goes first: it may be one the directory gave.
+        facts.learn(std::slice::from_ref(&greeted.address));
+        facts.save(&begun.db)?;
         Ok(begun.done())
     }
     .await;

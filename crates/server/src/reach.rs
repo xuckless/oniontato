@@ -34,6 +34,7 @@ use crate::Error;
 use crate::app::{App, asked_to_stop, hex};
 use crate::bandwidth::{Pace, Paced};
 use crate::config::Config;
+use crate::directory;
 use crate::helper::{self, Programs};
 use crate::tls::{self, CertHash};
 
@@ -303,14 +304,24 @@ pub(crate) fn shareable(app: &App) -> Vec<String> {
     shareable
 }
 
+/// Whether the host lets people anywhere in by a way the server keeps open: only then is it posted in the directory.
+pub(crate) fn lets_people_in(app: &App) -> bool {
+    app.cfg.direct() == Direct::Router || reading(app).tunnel.chosen != Tunnel::None as i32
+}
+
 /// Changes where the server is, and tells whoever is signed in when that changes what they should keep.
 fn moves(app: &App, change: impl FnOnce(&mut Reachability)) {
     let before = shareable(app);
     change(&mut writing(app));
     let addresses = shareable(app);
     if addresses != before {
+        app.directory.changed();
+        let directory = directory::share(app);
         app.registry
-            .push_all(server_frame::Body::Addresses(Addresses { addresses }));
+            .push_all(server_frame::Body::Addresses(Addresses {
+                addresses,
+                directory,
+            }));
     }
 }
 
@@ -812,6 +823,7 @@ pub async fn serve_with(app: Arc<App>, router: Router<()>, options: Options) -> 
     ));
     ways.spawn(helper::run(Arc::clone(&app), local));
     ways.spawn(test_own(Arc::clone(&app)));
+    ways.spawn(directory::run(Arc::clone(&app)));
     if let Some(relay) = app.cfg.relay.clone() {
         ways.spawn(tunnel(Arc::clone(&app), relay, options, slots, to));
     }

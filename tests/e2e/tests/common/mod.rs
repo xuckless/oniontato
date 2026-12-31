@@ -213,13 +213,16 @@ impl Server {
     }
 
     async fn answers(&self) {
-        tokio::time::timeout(PATIENCE, async {
-            while self.http.get(self.url("status")).send().await.is_err() {
+        let url = self.url("status");
+        let mut failed = None;
+        let answered = tokio::time::timeout(PATIENCE, async {
+            while let Err(error) = self.http.get(&url).send().await {
+                failed = Some(error);
                 tokio::task::yield_now().await;
             }
         })
-        .await
-        .expect("the server answers");
+        .await;
+        assert!(answered.is_ok(), "the server answers at {url}: {failed:?}");
     }
 
     /// Stops at once, as when the power fails.
@@ -268,7 +271,7 @@ impl Server {
     /// Ends the server and waits for its port to close.
     pub async fn stop(&mut self) {
         self.crash();
-        let listen = self.app.cfg.listen.clone();
+        let listen = self.local();
         tokio::time::timeout(PATIENCE, async {
             while tokio::net::TcpStream::connect(&listen).await.is_ok() {
                 tokio::task::yield_now().await;
@@ -276,10 +279,20 @@ impl Server {
         })
         .await
         .expect("the port closes");
+        // Its database is free to be replaced, as when its process has ended.
+        let mut databases = held(self.dir.path());
+        databases.retain(|name| name.contains(".db"));
+        assert!(databases.is_empty(), "still held: {databases:?}");
+    }
+
+    /// Where this computer reaches the server: one that listens to all is not dialled as `0.0.0.0`, which Windows
+    /// refuses.
+    fn local(&self) -> String {
+        local(&self.app.cfg.listen)
     }
 
     fn url(&self, path: &str) -> String {
-        format!("http://{}/admin/api/{path}", self.app.cfg.listen)
+        format!("http://{}/admin/api/{path}", self.local())
     }
 
     /// One admin request, as the dashboard makes it.
@@ -324,6 +337,10 @@ impl Server {
     }
 }
 
+fn local(listen: &str) -> String {
+    listen.replace("0.0.0.0", "127.0.0.1")
+}
+
 /// One admin request to the server listening at `listen` over the data folder `dir`.
 pub async fn admin_at<T: Proto + Default>(
     http: &reqwest::Client,
@@ -333,8 +350,7 @@ pub async fn admin_at<T: Proto + Default>(
     path: &str,
     body: impl Proto,
 ) -> Result<T, (u16, ApiError)> {
-    // Asked as this computer, also when the server listens to all.
-    let listen = listen.replace("0.0.0.0", "127.0.0.1");
+    let listen = local(listen);
     let answer = http
         .request(method, format!("http://{listen}/admin/api/{path}"))
         .bearer_auth(admin::token(dir).unwrap())
@@ -395,16 +411,22 @@ pub fn free_port() -> u16 {
     }
 }
 
-/// What this process has deleted under `dir` and still holds open. Windows refuses to delete what is held, so there
-/// it would have stayed on the disk. Only Linux can tell; elsewhere the list is empty.
-pub fn deleted_but_held(dir: &Path) -> Vec<String> {
+/// What this process holds open under `dir`; a deleted file's name ends in " (deleted)". Windows neither deletes nor
+/// replaces what is held. Only Linux can tell; elsewhere the list is empty.
+fn held(dir: &Path) -> Vec<String> {
     std::fs::read_dir("/proc/self/fd")
         .into_iter()
         .flatten()
         .filter_map(|fd| std::fs::read_link(fd.ok()?.path()).ok())
         .filter_map(|held| held.strip_prefix(dir).ok()?.to_str().map(str::to_owned))
-        .filter(|name| name.ends_with(" (deleted)"))
         .collect()
+}
+
+/// What would have stayed on a Windows disk: deleted under `dir`, and still held.
+pub fn deleted_but_held(dir: &Path) -> Vec<String> {
+    let mut held = held(dir);
+    held.retain(|name| name.ends_with(" (deleted)"));
+    held
 }
 
 /// A client's engine over this folder, as a restart finds it.

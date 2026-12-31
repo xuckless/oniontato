@@ -1492,13 +1492,13 @@ async fn members_take_their_data_along_and_delete_their_account_if_the_org_lets_
 
 /// Ends the server as a restart would: nothing gets in, and who was connected is cut off.
 async fn end(server: &mut Server) {
-    server.stop().await;
     let org = server
         .app
         .db
         .read(|c| Ok(c.query_row("SELECT id FROM orgs", [], |row| row.get::<_, [u8; 16]>(0))?))
         .await
         .unwrap();
+    server.stop().await;
     server.app.registry.close_org(&org);
 }
 

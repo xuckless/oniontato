@@ -108,10 +108,19 @@ impl Db {
         })
     }
 
-    /// Lets another open the file for an update, as the death of this process would: for tests, which crash a server
-    /// whose memory stays.
+    /// Lets go of the file, as the death of this process would: for tests, which crash a server whose memory stays.
     pub fn let_go(&self) {
+        if let Err(error) = self.close() {
+            log::error!("closing the database: {error}");
+        }
         *lock(&self.held) = Held::Nothing;
+    }
+
+    /// Closes the database for every clone: Windows neither replaces nor deletes a file that is held. What still asks
+    /// finds an empty database.
+    fn close(&self) -> rusqlite::Result<()> {
+        *lock(&self.conn) = Connection::open_in_memory()?;
+        Ok(())
     }
 
     /// The update waiting to be judged, if opening made one. Judge it with [`Db::passed`] or [`Db::failed`].
@@ -131,12 +140,11 @@ impl Db {
         Ok(())
     }
 
-    /// Closes the database, for every clone, and puts back what was there before the update.
+    /// Closes the database and puts back what was there before the update.
     pub(crate) fn failed(&self, trial: Trial, why: Error) -> Error {
-        match Connection::open_in_memory() {
-            Ok(empty) => *lock(&self.conn) = empty,
-            // Without closing it nothing may be put back; the next start does it.
-            Err(_) => return why,
+        // Without closing it nothing may be put back; the next start does it.
+        if self.close().is_err() {
+            return why;
         }
         trial.failed(why).into()
     }

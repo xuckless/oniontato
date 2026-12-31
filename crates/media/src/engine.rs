@@ -436,7 +436,10 @@ impl Mesh {
             }
         }
         self.peers.clear();
-        self.captures = Default::default();
+        std::mem::take(&mut self.captures)
+            .into_iter()
+            .flatten()
+            .for_each(Capture::end);
         if self.factory.is_platform_adm_active() {
             self.factory.release_platform_adm();
         }
@@ -976,6 +979,7 @@ struct Engine {
     factory: PeerConnectionFactory,
     commands: UnboundedSender<Command>,
     shared: Arc<Shared>,
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 /// A call's media. `max_height` and `max_fps` of 0 mean 1080 and 30.
@@ -1082,7 +1086,7 @@ fn start(config: MediaConfig, backing: Backing, ask: Ask) -> Result<Box<dyn Call
         commands: commands.clone(),
         shared: shared.clone(),
     };
-    std::thread::Builder::new()
+    let thread = std::thread::Builder::new()
         .name("call-media".into())
         .spawn(move || runtime.block_on(mesh.run(inbox)))
         .map_err(|e| Error::Failed(e.to_string()))?;
@@ -1091,6 +1095,7 @@ fn start(config: MediaConfig, backing: Backing, ask: Ask) -> Result<Box<dyn Call
         factory,
         commands,
         shared,
+        thread: Some(thread),
     }))
 }
 
@@ -1199,6 +1204,7 @@ impl CallMedia for Engine {
 impl Drop for Engine {
     fn drop(&mut self) {
         self.hang_up();
+        capture::wait_for(self.thread.take());
     }
 }
 

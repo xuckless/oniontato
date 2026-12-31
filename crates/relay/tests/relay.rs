@@ -41,7 +41,6 @@ const CARRIERS: [(&str, Option<Duration>); 2] =
 struct World {
     dir: tempfile::TempDir,
     ca: pki::Authority,
-    listener: std::net::TcpListener,
     address: SocketAddr,
     limits: Limits,
     relay: Option<JoinHandle<()>>,
@@ -62,42 +61,47 @@ impl World {
         let dir = tempfile::tempdir().unwrap();
         let ca = pki::Authority::new();
         ca.issue(dir.path(), "relay", &[DOMAIN]);
-        // Held for as long as the world lasts, so that a restarted relay finds its port still its own.
-        let (listener, _) = both_ports();
+        let (listener, udp) = both_ports();
         let address = listener.local_addr().unwrap();
         let mut world = Self {
             dir,
             ca,
-            listener,
             address,
             limits,
             relay: None,
             stop: None,
         };
-        world.run().await;
+        world.run((listener, udp));
         world
+    }
+
+    /// The ports of the relay before, which may still hold them for a moment.
+    async fn ports_again(&self) -> (std::net::TcpListener, UdpSocket) {
+        soon(async {
+            loop {
+                let udp = UdpSocket::bind(self.address);
+                match (std::net::TcpListener::bind(self.address), udp) {
+                    (Ok(listener), Ok(udp)) => {
+                        listener.set_nonblocking(true).unwrap();
+                        udp.set_nonblocking(true).unwrap();
+                        return (listener, udp);
+                    }
+                    _ => sleep(Duration::from_millis(10)).await,
+                }
+            }
+        })
+        .await
     }
 
     fn names(&self) -> Names {
         Names::open(&self.dir.path().join("relay.db")).unwrap()
     }
 
-    async fn run(&mut self) {
+    fn run(&mut self, (listener, udp): (std::net::TcpListener, UdpSocket)) {
         let [cert, key] = ["relay.pem", "relay.key"].map(|file| self.dir.path().join(file));
         let certificate = Arc::new(CertFiles::open(cert, key).unwrap());
         let relay = Relay::new(DOMAIN, certificate, self.names(), self.limits.clone()).unwrap();
-        let listener = TcpListener::from_std(self.listener.try_clone().unwrap()).unwrap();
-        // A relay that was here a moment ago may still hold the port.
-        let udp = timeout(PATIENCE, async {
-            loop {
-                match UdpSocket::bind(self.address) {
-                    Ok(udp) => return udp,
-                    Err(_) => sleep(Duration::from_millis(10)).await,
-                }
-            }
-        })
-        .await
-        .expect("the UDP port is free");
+        let listener = TcpListener::from_std(listener).unwrap();
         let (stop, stopped) = oneshot::channel();
         self.stop = Some(stop);
         self.relay = Some(tokio::spawn(async move {
@@ -116,7 +120,8 @@ impl World {
         let relay = self.relay.take().unwrap();
         relay.abort();
         let _ = relay.await;
-        self.run().await;
+        let ports = self.ports_again().await;
+        self.run(ports);
     }
 
     fn trusting(&self) -> ClientConfig {
@@ -202,8 +207,11 @@ impl World {
         let mut tls = self.trusting();
         tls.alpn_protocols = vec![alpn.to_vec()];
         let host = ServerName::try_from(format!("{name}.{DOMAIN}")).unwrap();
-        let tcp = TcpStream::connect(address).await?;
-        TlsConnector::from(Arc::new(tls)).connect(host, tcp).await
+        soon(async {
+            let tcp = TcpStream::connect(address).await?;
+            TlsConnector::from(Arc::new(tls)).connect(host, tcp).await
+        })
+        .await
     }
 
     async fn visit(&self, name: &str) -> client::TlsStream<TcpStream> {
@@ -217,11 +225,14 @@ impl World {
     async fn dial(&self) -> client::TlsStream<TcpStream> {
         let mut tls = self.trusting();
         tls.alpn_protocols = vec![wire::ALPN.to_vec()];
-        let tcp = TcpStream::connect(self.address).await.unwrap();
-        TlsConnector::from(Arc::new(tls))
-            .connect(ServerName::try_from(DOMAIN).unwrap(), tcp)
-            .await
-            .unwrap()
+        soon(async {
+            let tcp = TcpStream::connect(self.address).await.unwrap();
+            TlsConnector::from(Arc::new(tls))
+                .connect(ServerName::try_from(DOMAIN).unwrap(), tcp)
+                .await
+                .unwrap()
+        })
+        .await
     }
 }
 
@@ -285,6 +296,16 @@ async fn serve(mut stream: server::TlsStream<oniontato_tunnel::TunnelStream>) {
             let _ = stream.write_all(&alpn).await;
             let _ = stream.shutdown().await;
         }
+    }
+}
+
+/// No wait here is without an end: one that never comes fails the test, and says where.
+#[track_caller]
+fn soon<T>(what: impl Future<Output = T>) -> impl Future<Output = T> {
+    let at = std::panic::Location::caller();
+    async move {
+        let done = timeout(PATIENCE, what).await;
+        done.unwrap_or_else(|_| panic!("waited for ever at {at}"))
     }
 }
 
@@ -630,7 +651,7 @@ async fn a_hostile_home_server_is_refused_and_bounded() {
 }
 
 async fn open(opener: &Opener) -> MuxStream {
-    let mut stream = opener.open().await.unwrap();
+    let mut stream = soon(opener.open()).await.unwrap();
     // The other side learns of a stream with its first write.
     stream.write_all(&[wire::PING]).await.unwrap();
     stream.flush().await.unwrap();
@@ -679,7 +700,7 @@ async fn a_post_quantum_hello_in_pieces_gets_through() {
     let group = visit.get_ref().1.negotiated_key_exchange_group();
     assert_eq!(group.unwrap().name(), rustls::NamedGroup::X25519MLKEM768);
     visit.write_all(b"ex").await.unwrap();
-    assert_eq!(visit.read_u8().await.unwrap(), b'x');
+    assert_eq!(soon(visit.read_u8()).await.unwrap(), b'x');
     forwarding.abort();
 }
 
@@ -715,7 +736,7 @@ async fn a_hostile_visitor_is_bounded() {
     // Idle: one exchange, then nothing.
     let mut idle = world.visit("potato").await;
     idle.write_all(b"ex").await.unwrap();
-    assert_eq!(idle.read_u8().await.unwrap(), b'x');
+    assert_eq!(soon(idle.read_u8()).await.unwrap(), b'x');
     assert!(closed(idle).await, "idle for too long");
 
     // Two visitors are all this name takes at once.
@@ -861,7 +882,7 @@ async fn a_home_server_that_changes_address_keeps_its_tunnel_and_visitors() {
     let home = world.home_with(1, "potato", through(&world, &path)).await;
     let mut visit = world.visit("potato").await;
     visit.write_all(b"ex").await.unwrap();
-    assert_eq!(visit.read_u8().await.unwrap(), b'x');
+    assert_eq!(soon(visit.read_u8()).await.unwrap(), b'x');
     let mut changes = home.client.status_changes();
     changes.mark_unchanged();
 

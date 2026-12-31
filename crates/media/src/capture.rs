@@ -4,6 +4,7 @@ use std::sync::{
     Arc, Mutex, PoisonError,
     atomic::{AtomicBool, Ordering},
 };
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use libwebrtc::desktop_capturer::{
@@ -90,12 +91,32 @@ pub(crate) fn names() -> (Vec<String>, Vec<String>) {
     (camera_names(&cameras()), screens.unwrap_or_default())
 }
 
-/// A running capture. Dropping it stops the thread.
-pub(crate) struct Capture(Arc<AtomicBool>);
+/// Waits a while for a thread that was told to end: one still inside libwebrtc when the process exits takes the process
+/// down with it (seen on Windows). Not for ever: it may sit in the system's question about a camera.
+pub(crate) fn wait_for(thread: Option<JoinHandle<()>>) {
+    let until = Instant::now() + Duration::from_secs(2);
+    while thread.as_ref().is_some_and(|thread| !thread.is_finished()) && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A running capture. Dropping it stops the thread, without waiting: the call goes on meanwhile.
+pub(crate) struct Capture {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Capture {
+    /// Stops it and waits for the thread, once the call is over.
+    pub(crate) fn end(mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        wait_for(self.thread.take());
+    }
+}
 
 impl Drop for Capture {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Relaxed);
     }
 }
 
@@ -174,7 +195,7 @@ pub(crate) fn start(
         shared: shared.clone(),
     };
     let stopped = stop.clone();
-    std::thread::spawn(move || {
+    let thread = std::thread::spawn(move || {
         let camera = |access| {
             shared.emit(MediaEvent::Device {
                 kind: DeviceKind::Camera,
@@ -211,7 +232,10 @@ pub(crate) fn start(
             shared.emit(MediaEvent::Stopped { source: own });
         }
     });
-    Capture(stop)
+    Capture {
+        stop,
+        thread: Some(thread),
+    }
 }
 
 fn camera(name: Option<String>, sink: Sink, stop: &AtomicBool) -> Result<(), Error> {

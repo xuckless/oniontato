@@ -313,6 +313,15 @@ fn the_microphone_is_not_said_to_be_on_before_it_is(cx: &mut TestAppContext) {
     }
 }
 
+/// `cargo nextest run -p oniontato --features synthetic-devices` checks the other half.
+#[gpui::test]
+fn a_build_with_stand_in_devices_says_so_in_the_call(cx: &mut TestAppContext) {
+    let (mut screen, _media) = call_window(cx, in_call(CallPhase::Connecting, |_| {}));
+    let stand_in = cfg!(feature = "synthetic-devices");
+    assert_eq!(screen.says("Test sound and picture"), stand_in);
+    screen.close();
+}
+
 #[gpui::test]
 fn the_banner_answers_and_declines(cx: &mut TestAppContext) {
     let answer = |video| mine(OrgAction::AnswerCall { video });

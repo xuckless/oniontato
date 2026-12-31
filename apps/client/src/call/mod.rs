@@ -14,6 +14,10 @@ use oniontato_client_core::{
     state::{Call, CallPhase},
 };
 use oniontato_media::CallMedia;
+#[cfg(not(feature = "synthetic-devices"))]
+use oniontato_media::engine as media_engine;
+#[cfg(feature = "synthetic-devices")]
+use oniontato_media::synthetic as media_engine;
 use oniontato_ui_kit::text::clock;
 use parallax::{
     gpui::{Task, WindowHandle},
@@ -21,6 +25,11 @@ use parallax::{
 };
 
 use crate::store;
+
+#[cfg(all(feature = "synthetic-devices", not(debug_assertions)))]
+compile_error!(
+    "synthetic-devices stands in for the camera and the microphone: never in a release build"
+);
 
 pub use banner::CallBanner;
 use sound::Cue;
@@ -52,7 +61,7 @@ pub fn init(cx: &mut App) {
     // Tests have no core: they set the state themselves, and no engine is ever made.
     if let Some(client) = store::client_of(cx) {
         client.media(Arc::new(move |config, events| {
-            let media: Arc<dyn CallMedia> = Arc::from(oniontato_media::engine(config)?);
+            let media: Arc<dyn CallMedia> = Arc::from(media_engine(config)?);
             media.events(Box::new(move |event| events(event)));
             *made.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::downgrade(&media));
             Ok(media)

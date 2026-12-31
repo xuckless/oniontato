@@ -47,6 +47,9 @@ const DEVICES: [Choosable; 4] = [
     (DeviceKind::Screen, "Screen", |d| &d.screens),
 ];
 
+/// Said in a build with `synthetic-devices`, so that nobody takes it for the real app.
+const STAND_IN: &str = "Test sound and picture";
+
 /// The devices a call opens: what each is called, what is said while it opens, what going without it means, and its
 /// place in the system's privacy settings.
 const OPENED: [(DeviceKind, [&str; 4]); 3] = [
@@ -688,6 +691,10 @@ impl Render for CallWindow {
                 .children(panel),
         )
         .children(notice)
+        .children(
+            cfg!(feature = "synthetic-devices")
+                .then(|| div().flex().justify_center().child(note(STAND_IN))),
+        )
         .children(
             missing_devices(call)
                 .filter(|_| !failed)

@@ -11,6 +11,11 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# For trying calls on real computers: a test pattern and a tone in place of the camera, the screen and the
+# microphone, and no sound played. No release build has it.
+synthetic-devices = ["oniontato-media/synthetic"]
+
 [dependencies]
 parallax.workspace = true
 dirs.workspace = true

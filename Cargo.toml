@@ -51,7 +51,8 @@ log = "0.4"
 nokhwa = { version = "0.10.11", features = ["input-native"] }
 prost = "0.14"
 qrcode = { version = "0.14", default-features = false }
-reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+# No provider of its own: its built-in one is ring, which has no ML-KEM. Whoever builds a client installs aws-lc first.
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls-webpki-roots-no-provider"] }
 rusqlite = { version = "0.41", features = ["bundled"] }
 rustix = { version = "1", features = ["process"] }
 serde = { version = "1", features = ["derive"] }

@@ -51,8 +51,8 @@ impl std::fmt::Debug for TunnelConfig {
 /// Everything that only tests and unusual setups change.
 #[derive(Clone, Debug)]
 pub struct Options {
-    /// Trusted roots and provider for the relay's certificate. `None`: the system's roots.
-    pub tls: Option<Arc<ClientConfig>>,
+    /// Trusted roots for the relay's certificate. `None`: the system's.
+    pub roots: Option<Arc<RootCertStore>>,
     /// Dial this instead of resolving the relay's host name, which is still the one verified.
     pub dial: Option<SocketAddr>,
     /// The first wait before dialling again; it doubles up to `max_backoff`.
@@ -67,7 +67,7 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
-            tls: None,
+            roots: None,
             dial: None,
             min_backoff: Duration::from_secs(1),
             max_backoff: Duration::from_secs(30),
@@ -238,19 +238,17 @@ async fn run(
         });
     };
     let prepared = parse_relay(&config.relay).and_then(|relay| {
-        let mut tls = match &options.tls {
-            Some(tls) => ClientConfig::clone(tls),
-            None => {
-                let mut roots = RootCertStore::empty();
-                roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
-                ClientConfig::builder_with_provider(Arc::new(
-                    rustls::crypto::aws_lc_rs::default_provider(),
-                ))
-                .with_safe_default_protocol_versions()?
-                .with_root_certificates(roots)
-                .with_no_client_auth()
-            }
-        };
+        let roots = options.roots.clone().unwrap_or_else(|| {
+            let mut roots = RootCertStore::empty();
+            roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+            Arc::new(roots)
+        });
+        let mut tls = ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
         tls.alpn_protocols = vec![wire::ALPN.to_vec()];
         Ok((relay, Arc::new(tls)))
     });

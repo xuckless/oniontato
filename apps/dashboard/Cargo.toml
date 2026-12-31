@@ -23,6 +23,7 @@ parallax-system.workspace = true
 parallax-tray-icon.workspace = true
 env_logger.workspace = true
 log.workspace = true
+rustls.workspace = true
 reqwest = { workspace = true, features = ["blocking"] }
 serde_json.workspace = true
 

@@ -94,7 +94,7 @@ impl World {
 
     fn options(&self) -> Options {
         Options {
-            tls: Some(Arc::new(self.trusting())),
+            roots: Some(Arc::new(self.ca.roots())),
             dial: Some(self.address),
             min_backoff: Duration::from_millis(20),
             max_backoff: Duration::from_millis(200),
@@ -153,10 +153,20 @@ impl World {
         name: &str,
         alpn: &[u8],
     ) -> std::io::Result<client::TlsStream<TcpStream>> {
+        self.try_visit_at(self.address, name, alpn).await
+    }
+
+    /// [`World::try_visit`] by way of `address`.
+    async fn try_visit_at(
+        &self,
+        address: SocketAddr,
+        name: &str,
+        alpn: &[u8],
+    ) -> std::io::Result<client::TlsStream<TcpStream>> {
         let mut tls = self.trusting();
         tls.alpn_protocols = vec![alpn.to_vec()];
         let host = ServerName::try_from(format!("{name}.{DOMAIN}")).unwrap();
-        let tcp = TcpStream::connect(self.address).await?;
+        let tcp = TcpStream::connect(address).await?;
         TlsConnector::from(Arc::new(tls)).connect(host, tcp).await
     }
 
@@ -552,6 +562,52 @@ async fn open(opener: &Opener) -> MuxStream {
     stream.write_all(&[wire::PING]).await.unwrap();
     stream.flush().await.unwrap();
     stream
+}
+
+/// Forwards one connection to `to`, what the visitor says first in small pieces with a pause after each, so that the
+/// other side reads it in as many goes.
+async fn dripping(to: SocketAddr) -> (SocketAddr, JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let (visitor, _) = listener.accept().await.unwrap();
+        let relay = TcpStream::connect(to).await.unwrap();
+        relay.set_nodelay(true).unwrap();
+        let (mut from_visitor, mut to_visitor) = visitor.into_split();
+        let (mut from_relay, mut to_relay) = relay.into_split();
+        let up = async {
+            let (mut chunk, mut sent) = ([0; 100], 0);
+            while let Ok(read @ 1..) = from_visitor.read(&mut chunk).await {
+                to_relay.write_all(&chunk[..read]).await.unwrap();
+                sent += read;
+                if sent < 4096 {
+                    sleep(Duration::from_millis(2)).await;
+                }
+            }
+        };
+        tokio::select! {
+            () = up => {}
+            _ = tokio::io::copy(&mut from_relay, &mut to_visitor) => {}
+        }
+    });
+    (address, task)
+}
+
+/// A post-quantum ClientHello is larger than one packet: the relay still finds the name in it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_post_quantum_hello_in_pieces_gets_through() {
+    let world = World::start(Limits::default()).await;
+    let _home = world.home(1, "potato").await;
+    let (address, forwarding) = dripping(world.address).await;
+    let mut visit = world
+        .try_visit_at(address, "potato", b"http/1.1")
+        .await
+        .unwrap();
+    let group = visit.get_ref().1.negotiated_key_exchange_group();
+    assert_eq!(group.unwrap().name(), rustls::NamedGroup::X25519MLKEM768);
+    visit.write_all(b"ex").await.unwrap();
+    assert_eq!(visit.read_u8().await.unwrap(), b'x');
+    forwarding.abort();
 }
 
 #[tokio::test(flavor = "multi_thread")]

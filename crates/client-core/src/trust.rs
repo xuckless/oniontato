@@ -59,6 +59,7 @@ pub(crate) fn connector() -> Option<Connector> {
     if !roots().is_empty() {
         let mut store = rustls::RootCertStore::empty();
         store.add_parsable_certificates(roots().into_iter().map(Into::into));
+        // The same provider as the installed one, which the library takes when there is no connector.
         let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let config = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
@@ -73,8 +74,15 @@ pub(crate) fn connector() -> Option<Connector> {
 /// How the app names itself on the socket and over HTTP.
 pub(crate) const AGENT: &str = "oniontato";
 
+/// aws-lc for every TLS connection of this process: its first key exchange is the post-quantum X25519MLKEM768.
+pub(crate) fn install_provider() {
+    // Already installed is fine.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
+
 /// For file transfers.
 pub(crate) fn http() -> reqwest::Client {
+    install_provider();
     let builder = || reqwest::Client::builder().user_agent(AGENT);
     #[cfg(feature = "test-roots")]
     {

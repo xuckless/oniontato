@@ -20,6 +20,9 @@ message Text {
   repeated Attachment attachments = 3;
   repeated bytes mentions = 4;    // user ids
   bool mentions_everyone = 5;
+  bool edited = 6;                // set by the server in history it changed after an edit
+  optional uint64 thread_seq = 7; // the message whose thread this belongs to
+  bool forwarded = 8;
 }
 message Attachment {
   bytes file_id = 1;

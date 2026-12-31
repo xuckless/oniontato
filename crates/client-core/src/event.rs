@@ -10,8 +10,8 @@ use crate::{
     features::FeatureEvent,
     join::Joined,
     state::{
-        Account, Connection, Conversation, Join, Keeps, Link, LocalSettings, Lock, Member, Message,
-        Older,
+        Account, Aside, Connection, Conversation, Join, Keeps, Link, LocalSettings, Lock, Member,
+        Message, Older,
     },
 };
 
@@ -82,6 +82,7 @@ pub(crate) enum Change {
         conversation: Id,
         message: Id,
     },
+    Aside(Aside),
     Typing {
         conversation: Id,
         user: Id,

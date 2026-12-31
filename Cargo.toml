@@ -94,6 +94,9 @@ unwrap_used = "warn"
 [profile.dev]
 debug = "line-tables-only"
 
+# Unoptimised cryptography takes over a second for one commit of a large group, which tests and daily use both feel.
+[profile.dev.package."*"]
+opt-level = 2
 # The PIN hash is slow on purpose; unoptimised it is unbearable.
 [profile.dev.package.argon2]
 opt-level = 3

@@ -113,8 +113,13 @@ CREATE TABLE key_packages (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     device_id  BLOB NOT NULL REFERENCES devices (id) ON DELETE CASCADE,
     data       BLOB NOT NULL,
-    created_at INTEGER NOT NULL
+    created_at INTEGER NOT NULL,
+    -- Claimed for the commit that ends this epoch of this conversation. Everyone who makes that commit gets the same
+    -- package, since only one of them wins.
+    claimed_conversation BLOB,
+    claimed_epoch INTEGER
 );
+CREATE INDEX key_packages_by_claim ON key_packages (claimed_conversation);
 CREATE INDEX key_packages_by_device ON key_packages (device_id);
 
 CREATE TABLE audit_log (

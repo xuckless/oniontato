@@ -2,6 +2,8 @@
 // Each test binary uses its own part of this.
 #![allow(dead_code)]
 
+pub mod meddler;
+
 use std::{path::Path, sync::Arc, time::Duration};
 
 use futures::StreamExt as _;
@@ -11,25 +13,36 @@ use oniontato_admin_api::{
 use oniontato_client_core::{
     AccountId, Action, AppState, Client, ClientConfig, Id,
     action::OrgAction,
-    state::{Account, Body, Connection, Conversation, Message},
+    state::{
+        Account, Body, Connection, Conversation, ConversationKind, Delivery, Link, Membership,
+        Message,
+    },
 };
-use oniontato_server::{App, admin, config::Config, reach, router};
+use oniontato_policy::Value as Setting;
+use oniontato_server::{
+    App, Db, admin,
+    config::Config,
+    limits::{Limits, Rates},
+    reach, router,
+};
 use oniontato_tunnel::Options;
 use tempfile::TempDir;
-use tokio::task::JoinHandle;
+use tokio::runtime::Runtime;
 
 pub const PATIENCE: Duration = Duration::from_secs(10);
 
 pub struct Server {
     pub app: Arc<App>,
     pub dir: TempDir,
-    task: JoinHandle<()>,
+    /// Its own, so that a crash ends everything it does.
+    runtime: Option<Runtime>,
+    options: Options,
     http: reqwest::Client,
 }
 
 impl Drop for Server {
     fn drop(&mut self) {
-        self.task.abort();
+        self.crash();
     }
 }
 
@@ -41,12 +54,14 @@ impl Server {
     /// A server whose configuration `configure` may change (it gets the data folder), dialling its relay as `options`
     /// say.
     pub async fn start_with(configure: impl FnOnce(&mut Config, &Path), options: Options) -> Self {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        Self::start_in(tempfile::tempdir().unwrap(), port, configure, options).await
+        let dir = tempfile::tempdir().unwrap();
+        Self::open(dir, free_port(), configure, options, Rates::default()).await
+    }
+
+    /// A server with its own rate limits.
+    pub async fn start_limited(rates: Rates) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        Self::open(dir, free_port(), |_, _| {}, Options::default(), rates).await
     }
 
     /// A server over a data folder that may hold one already.
@@ -56,6 +71,16 @@ impl Server {
         configure: impl FnOnce(&mut Config, &Path),
         options: Options,
     ) -> Self {
+        Self::open(dir, port, configure, options, Rates::default()).await
+    }
+
+    async fn open(
+        dir: TempDir,
+        port: u16,
+        configure: impl FnOnce(&mut Config, &Path),
+        options: Options,
+        rates: Rates,
+    ) -> Self {
         // `RUST_LOG=warn` shows what both sides say; a second start keeps the first logger.
         let _ = env_logger::builder().is_test(true).try_init();
         let mut config = Config::default();
@@ -63,33 +88,78 @@ impl Server {
         config.0.data_dir = dir.path().to_string_lossy().into_owned();
         config.0.max_orgs = 4;
         configure(&mut config, dir.path());
-        let app = App::open(config, dir.path()).await.unwrap();
-        let serving = app.clone();
-        let task = tokio::spawn(async move {
-            reach::serve_with(serving.clone(), router(serving), options)
-                .await
-                .unwrap()
-        });
+        let (app, runtime) = Self::run(config, dir.path(), rates, options.clone()).await;
         let server = Self {
             app,
             dir,
-            task,
+            runtime: Some(runtime),
+            options,
             http: reqwest::Client::new(),
         };
+        server.answers().await;
+        server
+    }
+
+    async fn run(
+        config: Config,
+        dir: &Path,
+        rates: Rates,
+        options: Options,
+    ) -> (Arc<App>, Runtime) {
+        let runtime = Runtime::new().unwrap();
+        let dir = dir.to_owned();
+        let app = runtime
+            .spawn(async move {
+                let db = Db::open(&dir.join("oniontato.db")).unwrap();
+                App::new(config, db, dir.join("blobs"), Limits::new(rates))
+                    .await
+                    .unwrap()
+            })
+            .await
+            .unwrap();
+        let serving = app.clone();
+        runtime.spawn(async move {
+            // The port may still be held by the one before.
+            while reach::serve_with(serving.clone(), router(serving.clone()), options.clone())
+                .await
+                .is_err()
+            {
+                tokio::task::yield_now().await;
+            }
+        });
+        (app, runtime)
+    }
+
+    async fn answers(&self) {
         tokio::time::timeout(PATIENCE, async {
-            while server.http.get(server.url("status")).send().await.is_err() {
+            while self.http.get(self.url("status")).send().await.is_err() {
                 tokio::task::yield_now().await;
             }
         })
         .await
         .expect("the server answers");
-        server
     }
 
-    /// Ends the server: nobody new gets in. Sockets that are open have to be closed by the caller.
+    /// Stops at once, as when the power fails.
+    pub fn crash(&mut self) {
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_background();
+        }
+    }
+
+    /// Starts again on the same data folder and port.
+    pub async fn restart(&mut self) {
+        self.crash();
+        let config = Config(self.app.cfg.0.clone());
+        let rates = self.app.limits.rates;
+        let (app, runtime) = Self::run(config, self.dir.path(), rates, self.options.clone()).await;
+        (self.app, self.runtime) = (app, Some(runtime));
+        self.answers().await;
+    }
+
+    /// Ends the server and waits for its port to close.
     pub async fn stop(&mut self) {
-        self.task.abort();
-        let _ = (&mut self.task).await;
+        self.crash();
         let listen = self.app.cfg.listen.clone();
         tokio::time::timeout(PATIENCE, async {
             while tokio::net::TcpStream::connect(&listen).await.is_ok() {
@@ -147,10 +217,20 @@ impl Server {
     }
 }
 
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
 /// A client's engine over this folder, as a restart finds it.
 pub struct Person {
     pub client: Client,
     pub dir: TempDir,
+    /// Where the stand-in of a stopped app lives. Its engine writes there, so the folder lasts as long as it does.
+    pub away: Option<TempDir>,
     pub name: &'static str,
 }
 
@@ -165,8 +245,22 @@ impl Person {
         Self {
             client: Self::client(dir.path()),
             dir,
+            away: None,
             name,
         }
+    }
+
+    /// Quits the app; until [`Person::start`] another one runs in its place, on an empty folder.
+    pub fn stop(&mut self) {
+        let empty = tempfile::tempdir().unwrap();
+        self.client = Self::client(empty.path());
+        self.away = Some(empty);
+    }
+
+    /// Opens the app again on the same folder.
+    pub fn start(&mut self) {
+        self.stop();
+        self.client = Self::client(self.dir.path());
     }
 
     pub fn client(dir: &Path) -> Client {
@@ -177,14 +271,15 @@ impl Person {
         })
     }
 
+    /// From the next start, this device believes it to be `ahead_ms` later than it is.
+    pub fn set_clock(&self, ahead_ms: i64) {
+        oniontato_client_core::set_test_clock(self.dir.path(), ahead_ms);
+    }
+
     /// Ends this app and starts it again on the same data.
     pub async fn restart(&mut self) {
-        let mut old = self.client.changes();
-        self.client = Self::client(self.dir.path());
-        // The old engine has let go of the data once its changes end.
-        tokio::time::timeout(PATIENCE, async { while old.next().await.is_some() {} })
-            .await
-            .expect("the old client ends");
+        // The old engine lets go of the data before the new one reads it: two at once would lose what one of them takes.
+        self.start();
     }
 
     /// Waits until `find` finds something in the state.
@@ -289,6 +384,220 @@ impl Person {
                 .cloned()
         })
         .await
+    }
+}
+
+/// Links `new`'s device to the account `from` holds, and returns the account there.
+pub async fn link(new: &Person, from: &Person, account: AccountId, invite: String) -> AccountId {
+    new.client.send(Action::StartLink {
+        invite,
+        session_only: false,
+    });
+    let code = new
+        .until("the link code", |s| match &s.link {
+            Link::Showing { code, .. } => Some(code.clone()),
+            _ => None,
+        })
+        .await;
+    from.client.send(Action::ReadLinkCode { account, code });
+    from.until("the question", |s| {
+        matches!(s.link, Link::Confirm { .. }).then_some(())
+    })
+    .await;
+    from.client.send(Action::ApproveLink);
+    new.until("the second device", |s| s.accounts.first().map(|a| a.id))
+        .await
+}
+
+/// Someone in one org, with what tests do most.
+pub struct Seat {
+    pub person: Person,
+    pub account: AccountId,
+}
+
+impl Seat {
+    pub async fn new(name: &'static str, link: String) -> Self {
+        let person = Person::new(name);
+        let account = person.join(link).await;
+        Self { person, account }
+    }
+
+    /// The first is the org's owner; everyone knows everyone when this returns.
+    pub async fn org<const N: usize>(server: &Server, names: [&'static str; N]) -> [Self; N] {
+        let mut link = server.org("home").await;
+        let mut seats = Vec::new();
+        for name in names {
+            seats.push(Self::new(name, link).await);
+            link = server.invite("home").await;
+        }
+        for seat in &seats {
+            for name in names {
+                seat.id(name).await;
+            }
+        }
+        seats.try_into().ok().unwrap()
+    }
+
+    pub fn act(&self, action: OrgAction) {
+        self.person.act(self.account, action);
+    }
+
+    pub async fn id(&self, name: &str) -> Id {
+        self.person.member(self.account, name).await
+    }
+
+    /// Waits until `find` finds something in the account.
+    pub async fn sees<T>(&self, what: &str, find: impl Fn(&Account) -> Option<T>) -> T {
+        self.person
+            .until(what, |s| find(in_account(s, self.account)?))
+            .await
+    }
+
+    /// Waits for a notice with these words, and dismisses it.
+    pub async fn told(&self, words: &str) {
+        let id = self
+            .person
+            .until(&format!("the notice {words:?}"), |s| {
+                let notice = s.notices.iter().find(|n| n.text.contains(words));
+                notice.map(|n| n.id)
+            })
+            .await;
+        self.person.client.send(Action::DismissNotice(id));
+        self.person
+            .until("the notice to go", |s| {
+                s.notices.iter().all(|n| n.id != id).then_some(())
+            })
+            .await;
+    }
+
+    /// Changes the org's settings, as an admin, and waits until they are in force here.
+    pub async fn set(&self, settings: &[(&str, Setting)]) {
+        let changes: Vec<_> = settings
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), value.clone()))
+            .collect();
+        self.act(OrgAction::ChangePolicy(changes));
+        self.has(settings).await;
+    }
+
+    pub async fn has(&self, settings: &[(&str, Setting)]) {
+        self.sees("the settings", |a| {
+            settings
+                .iter()
+                .all(|(key, value)| a.policy.get(key).as_ref() == Some(value))
+                .then_some(())
+        })
+        .await;
+    }
+
+    /// Opens a conversation this account may read, and returns when it can send there.
+    pub async fn enters(&self, conversation: Id) {
+        self.sees("the keys", |a| {
+            let c = a.conversations.iter().find(|c| c.id == conversation)?;
+            (c.membership == Membership::Joined).then_some(())
+        })
+        .await;
+        self.act(OrgAction::Open(
+            oniontato_client_core::state::OrgPage::Conversation(conversation),
+        ));
+        self.sees("the timeline", |a| a.timelines.get(&conversation).map(drop))
+            .await;
+    }
+
+    pub async fn direct(&self, name: &str) -> Id {
+        let other = self.id(name).await;
+        self.act(OrgAction::OpenDirect(other));
+        let direct = self
+            .sees("the direct chat", |a| {
+                let direct = |c: &&Conversation| {
+                    c.kind == ConversationKind::Direct && c.members.contains(&other)
+                };
+                a.conversations.iter().find(direct).map(|c| c.id)
+            })
+            .await;
+        self.enters(direct).await;
+        direct
+    }
+
+    /// Makes a group (`readable` is None) or a channel, with these members.
+    pub async fn makes(&self, name: &str, readable: Option<bool>, members: &[&str]) -> Id {
+        let mut ids = Vec::new();
+        for member in members {
+            ids.push(self.id(member).await);
+        }
+        self.act(OrgAction::CreateConversation {
+            kind: match readable {
+                None => ConversationKind::Group,
+                Some(_) => ConversationKind::Channel,
+            },
+            name: name.into(),
+            topic: String::new(),
+            private: false,
+            announcement: false,
+            server_readable: readable == Some(true),
+            members: ids,
+        });
+        let made = self.named(name).await;
+        self.enters(made).await;
+        made
+    }
+
+    pub async fn named(&self, title: &str) -> Id {
+        self.sees(&format!("the conversation {title}"), |a| {
+            a.conversations
+                .iter()
+                .find(|c| c.title == title)
+                .map(|c| c.id)
+        })
+        .await
+    }
+
+    /// Waits for a message in an open timeline.
+    pub async fn finds(
+        &self,
+        conversation: Id,
+        what: &str,
+        is: impl Fn(&Message) -> bool,
+    ) -> Message {
+        self.sees(what, |a| {
+            let timeline = a.timelines.get(&conversation)?;
+            timeline.messages.iter().find(|m| is(m)).cloned()
+        })
+        .await
+    }
+
+    pub async fn reads(&self, conversation: Id, text: &str) -> Message {
+        self.finds(conversation, &format!("the message {text:?}"), |m| {
+            said(m) == Some(text)
+        })
+        .await
+    }
+
+    /// Says something and waits until the server took it or refused.
+    pub async fn says(&self, conversation: Id, text: &str) -> Message {
+        self.person.say(self.account, conversation, text);
+        self.finds(conversation, &format!("an answer to {text:?}"), |m| {
+            said(m) == Some(text) && m.delivery != Delivery::Sending
+        })
+        .await
+    }
+
+    /// The texts of an open timeline, oldest first; None for what can't be read or was deleted.
+    pub fn timeline(&self, conversation: Id) -> Vec<Option<String>> {
+        let state = self.person.client.state();
+        let account = in_account(&state, self.account).unwrap();
+        let messages = &account.timelines[&conversation].messages;
+        messages
+            .iter()
+            .map(|m| said(m).map(str::to_owned))
+            .collect()
+    }
+}
+
+pub fn said(message: &Message) -> Option<&str> {
+    match &message.body {
+        Body::Text { text, .. } => Some(text),
+        _ => None,
     }
 }
 

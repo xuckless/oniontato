@@ -117,6 +117,7 @@ struct Upload {
     conversation: [u8; 16],
     text: String,
     reply_to: Option<u64>,
+    forwarded: bool,
     files: Vec<Outgoing>,
 }
 
@@ -148,6 +149,20 @@ fn save(ctx: &Ctx, message: Id, upload: &Upload) -> Result<(), Error> {
     ctx.db.write(Table::Extra, &row(message), 0, &bytes)
 }
 
+/// What the message says, with these attachments.
+fn said(
+    ctx: &Ctx,
+    upload: &Upload,
+    attachments: Vec<protocol::Attachment>,
+) -> Result<protocol::Content, Error> {
+    let (conversation, text) = (Id(upload.conversation), upload.text.clone());
+    let mut content = messages::text(ctx, conversation, text, upload.reply_to, attachments)?;
+    if let Some(protocol::content::Body::Text(text)) = &mut content.body {
+        text.forwarded = upload.forwarded;
+    }
+    Ok(content)
+}
+
 /// Whether this message still has files to upload.
 pub(crate) fn pending(ctx: &Ctx, message: Id) -> bool {
     matches!(ctx.db.read(Table::Extra, &row(message)), Ok(Some(_)))
@@ -173,15 +188,16 @@ fn name(path: &Path) -> String {
         .map_or_else(|| "file".into(), |name| name.to_string_lossy().into_owned())
 }
 
-/// Shows the message at once, then uploads its files.
-pub(crate) fn send(
-    ctx: &Arc<Ctx>,
+/// Shows the message at once and keeps what its upload needs, without waiting for anything. [`start`] uploads.
+pub(crate) fn keep(
+    ctx: &Ctx,
+    key: Id,
     conversation: Id,
     text: String,
     reply_to: Option<u64>,
+    forwarded: bool,
     paths: Vec<PathBuf>,
 ) -> Result<(), Error> {
-    let key = Id(random()?);
     let mut files = Vec::with_capacity(paths.len());
     let mut shown = Vec::with_capacity(paths.len());
     for path in paths {
@@ -201,24 +217,30 @@ pub(crate) fn send(
             sent: None,
         });
     }
-    let content = messages::text(ctx, conversation, text.clone(), reply_to, shown)?;
     let upload = Upload {
         conversation: conversation.0,
         text,
         reply_to,
+        forwarded,
         files,
     };
+    let content = said(ctx, &upload, shown)?;
     // Before the message shows, so that it is never one without what a retry needs.
     save(ctx, key, &upload)?;
-    messages::compose(ctx, conversation, key, content)?;
-    start(ctx, key);
+    if let Err(error) = messages::compose(ctx, conversation, key, content) {
+        ctx.db.remove(Table::Extra, &row(key))?;
+        return Err(error);
+    }
     Ok(())
 }
 
-fn start(ctx: &Arc<Ctx>, message: Id) {
+pub(crate) fn start(ctx: &Arc<Ctx>, message: Id) {
     let task = ctx.clone();
     ctx.transfers.start(message, async move {
-        if let Err(error) = run(&task, message).await {
+        // Without a server it stays `Sending`, and starts again at the next sign-in.
+        if let Err(error) = run(&task, message).await
+            && !matches!(error, Error::Offline)
+        {
             let why = error.to_string();
             let failed = load(&task, message).and_then(|upload| match upload {
                 Some(upload) => messages::mark(&task, Id(upload.conversation), message, Some(why)),
@@ -239,7 +261,9 @@ pub(crate) fn retry(ctx: &Arc<Ctx>, conversation: Id, message: Id) -> Result<(),
 }
 
 fn cancel(ctx: &Ctx, conversation: Id, message: Id) -> Result<(), Error> {
-    if ctx.transfers.stop(message) {
+    // One that waits for the server has no transfer to stop.
+    if pending(ctx, message) {
+        ctx.transfers.stop(message);
         messages::mark(
             ctx,
             conversation,
@@ -273,16 +297,22 @@ pub(crate) fn forget(ctx: &Ctx, message: Id) -> Result<(), Error> {
     ctx.db.remove(Table::Extra, &row(message))
 }
 
-/// After a start: no upload survives the app closing, and neither does the plain part of a download.
-pub(crate) fn interrupted(ctx: &Ctx) -> Result<(), Error> {
+/// After a sign-in: every message still being sent gets its files uploaded. One that failed or was cancelled waits to
+/// be retried.
+pub(crate) fn resume(ctx: &Arc<Ctx>) -> Result<(), Error> {
     for row in ctx.db.page(Table::Extra, UPLOAD, i64::MAX, 1000)?.0 {
         if let Some(key) = row.key.get(UPLOAD.len()..).and_then(Id::from_slice)
             && let Some(upload) = load(ctx, key)?
+            && messages::sending(ctx, Id(upload.conversation), key)
         {
-            let why = "The upload was interrupted.".to_owned();
-            messages::mark(ctx, Id(upload.conversation), key, Some(why))?;
+            start(ctx, key);
         }
     }
+    Ok(())
+}
+
+/// After a start: the plain part of a download doesn't survive the app closing.
+pub(crate) fn interrupted(ctx: &Ctx) -> Result<(), Error> {
     // There may be no downloads.
     for folder in std::fs::read_dir(folder(&ctx.dir, ctx.account))
         .into_iter()
@@ -492,13 +522,7 @@ async fn run(ctx: &Ctx, message: Id) -> Result<(), Error> {
         attachments.push(attachment);
     }
     let conversation = Id(pending.conversation);
-    let content = messages::text(
-        ctx,
-        conversation,
-        pending.text,
-        pending.reply_to,
-        attachments,
-    )?;
+    let content = said(ctx, &pending, attachments)?;
     ctx.db.remove(Table::Extra, &row(message))?;
     messages::post(ctx, conversation, message, content).await
 }

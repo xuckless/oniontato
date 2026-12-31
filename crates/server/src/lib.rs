@@ -26,6 +26,7 @@ pub mod members;
 pub mod orgs;
 pub mod policy;
 pub mod reach;
+pub mod reports;
 pub mod roles;
 pub mod session;
 pub mod socket;

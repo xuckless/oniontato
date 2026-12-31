@@ -278,7 +278,9 @@ async fn an_app_that_was_away_learns_the_new_address_by_an_old_one() {
     let a = ann.join(server.org("home").await).await;
 
     // Ann's app is closed, and the server moves.
-    let Person { client, dir, name } = ann;
+    let Person {
+        client, dir, name, ..
+    } = ann;
     let mut ended = client.changes();
     drop(client);
     while futures::StreamExt::next(&mut ended).await.is_some() {}
@@ -288,6 +290,7 @@ async fn an_app_that_was_away_learns_the_new_address_by_an_old_one() {
     let _server = Server::start_in(data, port, after, Options::default()).await;
 
     let mut ann = Person {
+        away: None,
         client: Person::client(dir.path()),
         dir,
         name,

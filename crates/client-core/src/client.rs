@@ -5,6 +5,7 @@ use std::{
     collections::BTreeMap,
     path::PathBuf,
     sync::{Arc, Mutex, PoisonError},
+    thread::JoinHandle,
     time::Duration,
 };
 
@@ -22,17 +23,17 @@ use crate::{
     AccountId, Action, Id,
     action::OrgAction,
     conversations,
-    ctx::{Ctx, Error},
+    ctx::{Ctx, Due, Error},
     db::{Db, Table},
     event::{Change, Emit, Event, Input},
     features, join, lock, messages,
-    net::{Conn, Link},
+    net::{Conn, Farewell, Link},
     reducer,
     state::{self, AppState, Join, LocalSettings, Lock, OrgPage, Privacy, Route},
 };
 
-const EXPIRY_EVERY: Duration = Duration::from_secs(5);
 const TYPING_SHOWS: Duration = Duration::from_secs(6);
+/// How long stopping an account waits for its server to hear that a call is over.
 const SIGN_OUT_WAIT: Duration = Duration::from_secs(5);
 
 pub struct ClientConfig {
@@ -54,6 +55,8 @@ pub(crate) enum Job {
     Connected(Box<protocol::Challenge>, Box<protocol::Session>),
     Push(Box<server_frame::Body>),
     Action(OrgAction),
+    /// A lasting action, written down under the key; see `messages::accept`.
+    Accepted(Id, OrgAction),
 }
 
 /// The handle the interface holds. Dropping it stops the engine.
@@ -61,6 +64,7 @@ pub struct Client {
     input: mpsc::UnboundedSender<Input>,
     states: watch::Receiver<Arc<AppState>>,
     media: Arc<Mutex<Option<MediaFactory>>>,
+    engine: Option<JoinHandle<()>>,
 }
 
 impl Client {
@@ -71,12 +75,18 @@ impl Client {
         let (publish, states) = watch::channel(Arc::new(AppState::default()));
         let media = Arc::new(Mutex::new(None));
         let (emit, factory) = (Emit(input.clone()), media.clone());
-        std::thread::spawn(move || {
+        let engine = std::thread::spawn(move || {
+            #[cfg(feature = "test-roots")]
+            crate::trust::use_test_clock(&config.data_dir);
             match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
             {
-                Ok(runtime) => runtime.block_on(run(config, queue, publish, emit, factory)),
+                Ok(runtime) => {
+                    runtime.block_on(run(config, queue, publish, emit, factory));
+                    // A look-up of the server's name may hang; quitting doesn't wait for it.
+                    runtime.shutdown_background();
+                }
                 Err(error) => log::error!("the engine did not start: {error}"),
             }
         });
@@ -84,6 +94,7 @@ impl Client {
             input,
             states,
             media,
+            engine: Some(engine),
         }
     }
 
@@ -115,6 +126,14 @@ impl Client {
 impl Drop for Client {
     fn drop(&mut self) {
         let _ = self.input.send(Input::Stop);
+        // Its files are closed when this returns.
+        if self
+            .engine
+            .take()
+            .is_some_and(|engine| engine.join().is_err())
+        {
+            log::error!("the engine ended badly");
+        }
     }
 }
 
@@ -269,6 +288,10 @@ impl Engine {
             true => self.apply(Event::Lock(Lock::Locked)),
             false => self.start_all(),
         }
+        // Devices signed out here that their servers haven't heard of yet.
+        for (row, farewell) in Farewell::all(&self.local)? {
+            tokio::spawn(farewell.say(self.local.clone(), row, self.config.storage_key));
+        }
         Ok(())
     }
 
@@ -335,6 +358,7 @@ impl Engine {
             media: self.media.clone(),
             states: self.publish.subscribe(),
             sending: tokio::sync::Mutex::default(),
+            due: watch::Sender::default(),
             call: tokio::sync::Mutex::default(),
             transfers: features::files::Transfers::default(),
             call_keys: Mutex::default(),
@@ -345,6 +369,12 @@ impl Engine {
         loaded.session_only = session_only;
         self.apply(Event::Account(Box::new(loaded)));
         features::files::interrupted(&ctx)?;
+        // What was accepted last time, before anything new is.
+        messages::resume(&ctx, |action| {
+            let action = Action::Org(account, action.clone());
+            self.publish
+                .send_modify(|s| reducer::act(Arc::make_mut(s), &action));
+        })?;
         let (jobs, queue) = mpsc::unbounded_channel();
         let link = Link {
             account,
@@ -518,8 +548,17 @@ impl Engine {
 
     fn job(&self, account: AccountId, action: OrgAction) {
         if let Some(running) = self.accounts.get(&account) {
+            let job = if messages::lasting(&action) {
+                // On disk before anything else happens, so that neither a busy worker nor the end of the app loses it.
+                match messages::accept(&running.ctx, &action) {
+                    Ok(key) => Job::Accepted(key, action),
+                    Err(error) => return self.emit.problem(error),
+                }
+            } else {
+                Job::Action(action)
+            };
             // The worker lives as long as its entry here.
-            let _ = running.jobs.send(Job::Action(action));
+            let _ = running.jobs.send(job);
         }
     }
 
@@ -542,15 +581,27 @@ impl Engine {
         });
     }
 
-    /// Tells the server if it can, then wipes this device's copy.
+    /// Wipes this device's copy, and tells the server now or once it can be reached.
     async fn sign_out(&mut self, account: AccountId) -> Result<(), Error> {
         let Some(running) = self.accounts.remove(&account) else {
             return Ok(());
         };
-        if running.ctx.conn.online() {
-            let body = client_frame::Body::SignOut(protocol::SignOut {});
-            // The local wipe happens whatever the server says.
-            let _ = timeout(SIGN_OUT_WAIT, running.ctx.conn.request(body)).await;
+        if self.kept.contains_key(&account) {
+            // What leaves no trace here can't leave a note for later: the server hears it now or not at all.
+            if running.ctx.conn.online() {
+                let body = client_frame::Body::SignOut(protocol::SignOut {});
+                let _ = timeout(SIGN_OUT_WAIT, running.ctx.conn.request(body)).await;
+            }
+        } else {
+            match Farewell::keep(&running.ctx, &self.local) {
+                Ok((row, farewell)) => drop(tokio::spawn(farewell.say(
+                    self.local.clone(),
+                    row,
+                    self.config.storage_key,
+                ))),
+                // The wipe goes on.
+                Err(error) => self.emit.problem(error),
+            }
         }
         Self::stop(running).await;
         join::remove(&self.config.data_dir, account);
@@ -561,18 +612,43 @@ impl Engine {
     }
 }
 
-/// Takes one account's jobs in order, and removes messages whose time is up.
+/// Whether pushed events may be applied: Open -> (one failed for now) Held -> (signed in again) Open. Held ones come
+/// again; applying a later one first would acknowledge them all.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Intake {
+    Open,
+    Held,
+}
+
+/// Takes one account's jobs in order, does what is due, and removes messages whose time is up.
 async fn work(ctx: Arc<Ctx>, mut jobs: mpsc::UnboundedReceiver<Job>) {
-    let mut expiry = tokio::time::interval(EXPIRY_EVERY);
+    let mut intake = Intake::Open;
     loop {
         // `asked`: the person did this, so they hear how it failed.
         let (result, asked) = tokio::select! {
             job = jobs.recv() => {
                 let Some(job) = job else { return };
-                let asked = matches!(job, Job::Action(_));
-                (do_job(&ctx, job).await, asked)
+                let asked = matches!(job, Job::Action(_) | Job::Accepted(..));
+                let events = matches!(&job, Job::Push(body) if matches!(**body, server_frame::Body::Events(_)));
+                match job {
+                    Job::Connected(..) => intake = Intake::Open,
+                    _ if events && intake == Intake::Held => continue,
+                    _ => {}
+                }
+                let connects = matches!(job, Job::Connected(..));
+                let catches_up = events || connects;
+                let mut result = do_job(&ctx, job).await;
+                if connects && result.is_ok() {
+                    result = features::files::resume(&ctx);
+                }
+                if catches_up && matches!(result, Err(Error::Offline | Error::Storage(_))) {
+                    intake = Intake::Held;
+                    ctx.conn.reconnect();
+                }
+                (result, asked)
             }
-            _ = expiry.tick() => (messages::expire(&ctx), false),
+            due = ctx.next_due() => (do_due(&ctx, due).await, false),
+            () = tokio::time::sleep(messages::next_expiry(&ctx)) => (messages::expire(&ctx), false),
         };
         match result {
             Err(error) if asked => ctx.emit.problem(error),
@@ -582,41 +658,67 @@ async fn work(ctx: Arc<Ctx>, mut jobs: mpsc::UnboundedReceiver<Job>) {
     }
 }
 
+async fn do_due(ctx: &Ctx, due: Due) -> Result<(), Error> {
+    // The next connection looks at everything again.
+    if !ctx.conn.online() {
+        return Ok(());
+    }
+    let done = match due {
+        Due::Reconcile(conversation) => conversations::reconcile(ctx, conversation).await,
+        Due::Rejoin(conversation) => conversations::rejoin(ctx, conversation).await,
+        Due::Flush => Ok(()),
+    };
+    // Also after a failure: a commit of ours may have been accepted before it.
+    messages::flush(ctx).await?;
+    done
+}
+
 /// Where this would say something, a call included.
 fn speaks_in(ctx: &Ctx, action: &OrgAction) -> Option<Id> {
     use OrgAction as A;
     match action {
         A::Send { conversation, .. }
+        | A::SendInThread { conversation, .. }
         | A::Edit { conversation, .. }
+        | A::Retry { conversation, .. }
         | A::React { conversation, .. }
-        | A::StartCall { conversation, .. } => Some(*conversation),
+        | A::StartCall { conversation, .. }
+        | A::Forward {
+            to: conversation, ..
+        } => Some(*conversation),
         A::AnswerCall { .. } => ctx.state().call.as_ref().map(|call| call.conversation),
         _ => None,
     }
 }
 
+/// Refuses what would be said where it must not be. The text is not lost: it goes back to the composer.
+pub(crate) fn allowed(ctx: &Ctx, action: &OrgAction) -> Result<(), Error> {
+    let Some(conversation) = speaks_in(ctx, action) else {
+        return Ok(());
+    };
+    let refused = conversations::may_speak(ctx, conversation);
+    if refused.is_err()
+        && let OrgAction::Send { text, .. } = action
+    {
+        let text = text.clone();
+        ctx.emit
+            .change(ctx.account, Change::Draft { conversation, text });
+    }
+    refused
+}
+
 pub(crate) async fn do_job(ctx: &Arc<Ctx>, job: Job) -> Result<(), Error> {
     use OrgAction as A;
+    if let Job::Action(action) = &job {
+        allowed(ctx, action)?;
+    }
     match job {
         Job::Connected(challenge, session) => {
             features::calls::connected(ctx).await;
             join::connected(ctx, *challenge, *session).await
         }
         Job::Push(body) => push(ctx, *body).await,
-        Job::Action(action)
-            if speaks_in(ctx, &action)
-                .is_some_and(|c| conversations::may_speak(ctx, c).is_err()) =>
-        {
-            let Some(conversation) = speaks_in(ctx, &action) else {
-                return Ok(());
-            };
-            // Not lost: the text goes back to the composer.
-            if let A::Send { text, .. } = action {
-                ctx.emit
-                    .change(ctx.account, Change::Draft { conversation, text });
-            }
-            conversations::may_speak(ctx, conversation)
-        }
+        Job::Accepted(key, action) => messages::carry_out(ctx, key, action).await,
         Job::Action(action) => match action {
             A::Open(OrgPage::Conversation(conversation)) => messages::open(ctx, conversation),
             A::OpenDirect(_)
@@ -626,28 +728,19 @@ pub(crate) async fn do_job(ctx: &Arc<Ctx>, job: Job) -> Result<(), Error> {
             | A::JoinChannel(_)
             | A::Leave(_)
             | A::DeleteConversation(_)
+            | A::Pin { .. }
             | A::Mute { .. } => conversations::handle(ctx, action).await,
-            A::Send {
-                conversation,
-                text,
-                reply_to,
-                files,
-            } if !files.is_empty() => {
-                features::files::send(ctx, conversation, text, reply_to, files)
-            }
             A::Retry {
                 conversation,
                 message,
             } if features::files::pending(ctx, message) => {
                 features::files::retry(ctx, conversation, message)
             }
-            A::Send { .. }
-            | A::SetDraft { .. }
-            | A::Retry { .. }
-            | A::Edit { .. }
-            | A::Delete { .. }
+            A::Retry { .. }
             | A::Remove { .. }
             | A::React { .. }
+            | A::OpenAside { .. }
+            | A::ShowMessage { .. }
             | A::LoadOlder(_)
             | A::MarkRead(_) => messages::handle(ctx, action).await,
             _ => {
@@ -669,7 +762,11 @@ async fn push(ctx: &Arc<Ctx>, body: server_frame::Body) -> Result<(), Error> {
         B::Events(events) => messages::apply(ctx, events.events).await,
         B::Member(member) => conversations::members_changed(ctx, std::slice::from_ref(&member)),
         B::MemberRemoved(user) => conversations::member_removed(ctx, &user),
-        B::Policy(policy) => join::set_policy(ctx, policy.settings).await,
+        B::Policy(policy) => {
+            join::set_policy(ctx, policy.settings).await?;
+            // It may show or hide who is online.
+            conversations::fetch_members(ctx).await
+        }
         B::KeyPackageCount(left) => join::key_packages(ctx, left.count).await,
         B::Addresses(moved) => join::moved(ctx, &moved.addresses),
         B::Typing(typing) => {

@@ -76,15 +76,19 @@ pub(crate) async fn publish(app: &App, org: [u8; 16]) -> Result<Arc<Policy>, Err
 
 /// The org's settings, cached until [`update`] changes them.
 pub async fn of(app: &App, org: [u8; 16]) -> Result<Arc<Policy>, Error> {
-    if let Some(policy) = app
-        .policies
+    if let Some(policy) = cached(app, org) {
+        return Ok(policy);
+    }
+    refresh(app, org).await
+}
+
+/// [`of`], if it was asked for since the server started. Signing in asks for it.
+pub(crate) fn cached(app: &App, org: [u8; 16]) -> Option<Arc<Policy>> {
+    app.policies
         .read()
         .unwrap_or_else(PoisonError::into_inner)
         .get(&org)
-    {
-        return Ok(Arc::clone(policy));
-    }
-    refresh(app, org).await
+        .cloned()
 }
 
 pub fn require_role(s: &Session, lowest: Role) -> Result<(), Error> {

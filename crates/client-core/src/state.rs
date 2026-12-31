@@ -106,7 +106,7 @@ pub enum Route {
     AppSettings,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum OrgPage {
     /// The list, with nothing chosen.
     #[default]
@@ -194,6 +194,40 @@ pub struct Account {
     pub policy: Arc<oniontato_policy::Policy>,
     pub keeps: Keeps,
     pub search: Search,
+    /// The list beside the conversation, when one is open.
+    pub aside: Option<Aside>,
+    /// For those who receive reports, once asked for; newest first.
+    pub reports: Vec<Report>,
+}
+
+/// Messages picked out of one conversation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Aside {
+    pub conversation: Id,
+    pub kind: AsideKind,
+    /// Oldest first; pins: newest pin first.
+    pub messages: Vec<Message>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum AsideKind {
+    Pins,
+    /// The message with this seq and what was said under it.
+    Thread(u64),
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Report {
+    pub id: Id,
+    pub conversation: Id,
+    pub seq: u64,
+    /// In an encrypted conversation this and `text` are only the reporter's word.
+    pub author: Id,
+    pub reporter: Id,
+    pub reason: String,
+    /// Empty when the reporter didn't send it.
+    pub text: String,
+    pub created_at: i64,
 }
 
 /// How long the server keeps what no org setting governs, in hours. Both are 0 until the server has said.
@@ -220,7 +254,18 @@ pub enum Connection {
     },
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    serde::Serialize,
+    serde::Deserialize,
+)]
 pub enum Role {
     Guest,
     #[default]
@@ -259,7 +304,7 @@ pub enum Trust {
     KeyChanged,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ConversationKind {
     #[default]
     Direct,
@@ -286,9 +331,14 @@ pub struct Conversation {
     pub muted: bool,
     pub last_message: Option<Preview>,
     pub typing: Vec<Id>,
+    /// As chosen here; `account.policy.timer(..)` of it is the timer in force.
     pub disappear_after_ms: i64,
+    /// Seqs, newest pin first.
+    pub pinned: Vec<u64>,
     pub active_call: Option<Id>,
     pub draft: String,
+    /// Encrypted, and no other member has a device in its group yet: messages stay `Sending` until one does.
+    pub unreached: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -333,12 +383,22 @@ pub struct Message {
     pub sent_at: i64,
     pub body: Body,
     pub reply_to: Option<u64>,
+    /// The seq of the message whose thread this belongs to.
+    pub thread: Option<u64>,
+    pub forwarded: bool,
     pub edited: bool,
     /// Emoji, and who.
     pub reactions: Vec<(String, Vec<Id>)>,
     pub delivery: Delivery,
     pub disappears_at: Option<i64>,
     pub mentions_me: bool,
+}
+
+impl Message {
+    /// Where it stands in a timeline: by the server's time and number. Those it hasn't accepted come after all it has.
+    pub(crate) fn order(&self) -> (bool, i64, u64) {
+        (self.seq == 0, self.sent_at, self.seq)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -455,7 +515,19 @@ pub struct Search {
     pub members: Vec<Id>,
     /// Conversation, message key, and the text around the match.
     pub messages: Vec<(Id, Id, String)>,
+    /// Matches in server-readable channels that this device doesn't hold; `OrgAction::ShowMessage` loads up to one.
+    pub on_server: Vec<Found>,
     pub running: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Found {
+    pub conversation: Id,
+    pub seq: u64,
+    pub sender: Id,
+    pub sent_at: i64,
+    /// The text around the match.
+    pub text: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]

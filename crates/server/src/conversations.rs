@@ -3,20 +3,22 @@
 use std::sync::Arc;
 
 use oniontato_admin_api::{ChannelRow, NewChannel};
-use oniontato_policy::{Policy, keys};
+use oniontato_policy::{DAY_MS, Policy, keys};
 use oniontato_protocol::{
-    self as protocol, ConversationKind as Kind, Event, Protection, Role, conversation_devices,
-    event, server_frame,
+    self as protocol, ConversationKind as Kind, ErrorCode, Event, Protection, Role,
+    conversation_devices, event, server_frame,
 };
 use rusqlite::{Connection, Row, ToSql, params};
 
 use crate::app::{App, hex, random};
+use crate::limits::per_hour;
 use crate::mailbox::{self, Post};
 use crate::members::{role_from, valid_name};
 use crate::session::Session;
-use crate::{Error, Reply, audit, policy};
+use crate::{Error, Reply, audit, keys as key_packages, policy};
 
 const TOPIC_MAX: usize = 500;
+const REJOINS_PER_HOUR: u32 = 60;
 
 pub(crate) fn id16(bytes: &[u8]) -> Result<[u8; 16], Error> {
     bytes
@@ -34,21 +36,30 @@ enum Op {
     Add,
     Remove,
     Delete,
+    Pin,
 }
 
 #[derive(Clone, Copy)]
 enum Right {
     Anyone,
+    /// Who made it, and moderators.
+    Moderators,
     /// Who made it, and admins.
     Managers,
     Nobody,
 }
 
 /// What members of each kind may do, in the order of [`Op`]. Leaving is always allowed.
-const RIGHTS: [(Kind, [Right; 4]); 3] = [
+const RIGHTS: [(Kind, [Right; 5]); 3] = [
     (
         Kind::Direct,
-        [Right::Anyone, Right::Nobody, Right::Nobody, Right::Anyone],
+        [
+            Right::Anyone,
+            Right::Nobody,
+            Right::Nobody,
+            Right::Anyone,
+            Right::Anyone,
+        ],
     ),
     (
         Kind::Group,
@@ -57,6 +68,7 @@ const RIGHTS: [(Kind, [Right; 4]); 3] = [
             Right::Anyone,
             Right::Managers,
             Right::Managers,
+            Right::Anyone,
         ],
     ),
     (
@@ -66,6 +78,7 @@ const RIGHTS: [(Kind, [Right; 4]); 3] = [
             Right::Managers,
             Right::Managers,
             Right::Managers,
+            Right::Moderators,
         ],
     ),
 ];
@@ -113,6 +126,14 @@ impl Room {
         !self.announcement || role >= Role::Moderator || self.created_by == Some(user)
     }
 
+    /// A message's number, if the conversation got that far.
+    pub(crate) fn message(&self, seq: u64) -> Result<i64, Error> {
+        i64::try_from(seq)
+            .ok()
+            .filter(|seq| (1..=self.last_seq).contains(seq))
+            .ok_or_else(|| Error::not_found("There is no such message."))
+    }
+
     fn permit(&self, s: &Session, op: Op) -> Result<(), Error> {
         let right = RIGHTS
             .iter()
@@ -120,6 +141,7 @@ impl Room {
             .map_or(Right::Nobody, |(_, row)| row[op as usize]);
         let allowed = match right {
             Right::Anyone => true,
+            Right::Moderators => self.created_by == Some(s.user) || s.role >= Role::Moderator,
             Right::Managers => self.created_by == Some(s.user) || s.role >= Role::Admin,
             Right::Nobody => false,
         };
@@ -158,6 +180,7 @@ impl Room {
             created_at: self.created_at,
             disappear_after_ms: self.disappear_after_ms,
             my_role: my_role as i32,
+            pinned_seqs: pins(c, self.id)?,
         })
     }
 }
@@ -194,6 +217,26 @@ fn member_ids(c: &Connection, conversation: [u8; 16]) -> Result<Vec<[u8; 16]>, E
     )?;
     let rows = statement.query_map([conversation], |row| row.get(0))?;
     Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// Newest pin first.
+fn pins(c: &Connection, conversation: [u8; 16]) -> Result<Vec<u64>, Error> {
+    let mut statement = c.prepare_cached(
+        "SELECT seq FROM pins WHERE conversation_id = ?1 ORDER BY pinned_at DESC, seq DESC",
+    )?;
+    let rows = statement.query_map([conversation], |row| {
+        Ok(row.get::<_, i64>(0)?.cast_unsigned())
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// How long the user has been in the org.
+pub(crate) fn member_for(c: &Connection, user: [u8; 16], now: i64) -> Result<i64, Error> {
+    let joined_at: i64 =
+        c.query_row("SELECT joined_at FROM users WHERE id = ?1", [user], |row| {
+            row.get(0)
+        })?;
+    Ok(now - joined_at)
 }
 
 fn devices_of(c: &Connection, user: [u8; 16]) -> Result<Vec<[u8; 32]>, Error> {
@@ -233,12 +276,44 @@ pub(crate) fn peers(c: &Connection, user: [u8; 16]) -> Result<Vec<[u8; 16]>, Err
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
-pub(crate) fn channel_count(c: &Connection, org: [u8; 16]) -> Result<u32, Error> {
+/// Whether the org lets these two write to each other directly.
+pub(crate) fn check_direct(
+    c: &Connection,
+    policy: &Policy,
+    a: [u8; 16],
+    b: [u8; 16],
+) -> Result<(), Error> {
+    let allowed = match policy.text(keys::CHANNELS_DIRECT_MESSAGES).as_str() {
+        "everyone" => true,
+        "shared_channels" => c.query_row(
+            "SELECT EXISTS (SELECT 1 FROM conversations WHERE kind = ?3
+             AND id IN (SELECT conversation_id FROM conversation_members WHERE user_id = ?1)
+             AND id IN (SELECT conversation_id FROM conversation_members WHERE user_id = ?2))",
+            params![a, b, Kind::Channel as i32],
+            |row| row.get(0),
+        )?,
+        _ => false,
+    };
+    if allowed {
+        Ok(())
+    } else {
+        Err(Error::policy(
+            keys::CHANNELS_DIRECT_MESSAGES,
+            "This org does not allow this direct message.",
+        ))
+    }
+}
+
+fn count(c: &Connection, org: [u8; 16], kind: Kind) -> Result<u32, Error> {
     Ok(c.query_row(
         "SELECT count(*) FROM conversations WHERE org_id = ?1 AND kind = ?2",
-        params![org, Kind::Channel as i32],
+        params![org, kind as i32],
         |row| row.get(0),
     )?)
+}
+
+pub(crate) fn channel_count(c: &Connection, org: [u8; 16]) -> Result<u32, Error> {
+    count(c, org, Kind::Channel)
 }
 
 /// The conversation as each member now sees it, for all their devices.
@@ -295,6 +370,7 @@ fn add(c: &Connection, room: &Room, user: [u8; 16]) -> Result<(), Error> {
 
 /// Takes a user out. An empty direct or group chat ends; an empty channel starts a new group for whoever comes next.
 fn remove(c: &Connection, room: &Room, user: [u8; 16], now: i64) -> Result<Vec<Post>, Error> {
+    let devices = devices_of(c, user)?;
     let gone = c.execute(
         "DELETE FROM conversation_members WHERE conversation_id = ?1 AND user_id = ?2",
         params![room.id, user],
@@ -303,15 +379,17 @@ fn remove(c: &Connection, room: &Room, user: [u8; 16], now: i64) -> Result<Vec<P
         return Ok(Vec::new());
     }
     if member_ids(c, room.id)?.is_empty() {
-        let end = if room.kind == Kind::Channel {
-            "UPDATE conversations SET epoch = 0 WHERE id = ?1"
+        if room.kind == Kind::Channel {
+            start_over(c, room.id)?;
         } else {
-            "DELETE FROM conversations WHERE id = ?1"
-        };
-        c.execute(end, [room.id])?;
+            c.execute("DELETE FROM conversations WHERE id = ?1", [room.id])?;
+            key_packages::spend(c, room.id, i64::MAX)?;
+        }
+    } else if room.epoch > 0 {
+        lose(c, room.id, &devices)?;
     }
     let mut posts = changed(c, room.id, now)?;
-    posts.push(left(room.id, devices_of(c, user)?, now));
+    posts.push(left(room.id, devices, now));
     Ok(posts)
 }
 
@@ -341,7 +419,33 @@ fn channel_named(c: &Connection, org: [u8; 16], name: &str) -> Result<Option<Roo
         .find(|room| room.name.to_lowercase() == name.to_lowercase()))
 }
 
-fn insert(c: &Connection, room: &Room, direct_key: Option<&[u8]>) -> Result<(), Error> {
+/// How many of each kind an org may have; 0 is no limit.
+const CAPS: [(Kind, &str, &str); 2] = [
+    (
+        Kind::Channel,
+        keys::CHANNELS_MAX_CHANNELS,
+        "This org has as many channels as it allows.",
+    ),
+    (
+        Kind::Group,
+        keys::CHANNELS_MAX_GROUPS,
+        "This org has as many group chats as it allows.",
+    ),
+];
+
+fn insert(
+    c: &Connection,
+    policy: &Policy,
+    room: &Room,
+    direct_key: Option<&[u8]>,
+) -> Result<(), Error> {
+    for (_, key, message) in CAPS.into_iter().filter(|(kind, ..)| *kind == room.kind) {
+        if let Some(most) = policy.limit(key)
+            && u64::from(count(c, room.org, room.kind)?) >= most
+        {
+            return Err(Error::policy(key, message));
+        }
+    }
     if room.kind == Kind::Channel && channel_named(c, room.org, &room.name)?.is_some() {
         return Err(Error::conflict(
             "There is already a channel with that name.",
@@ -427,6 +531,9 @@ pub async fn create_conversation(
     if channel && req.private {
         policy::require_on(app, s.org, keys::CHANNELS_PRIVATE_ALLOWED).await?;
     }
+    if channel && req.announcement {
+        policy::require_on(app, s.org, keys::CHANNELS_ANNOUNCEMENTS_ALLOWED).await?;
+    }
     let mut others = req
         .member_ids
         .iter()
@@ -470,17 +577,7 @@ pub async fn create_conversation(
                     "A direct chat has exactly one other person.",
                 ));
             };
-            let allowed = match policy.text(keys::CHANNELS_DIRECT_MESSAGES).as_str() {
-                "everyone" => true,
-                "shared_channels" => peers(c, user)?.contains(&other),
-                _ => false,
-            };
-            if !allowed {
-                return Err(Error::policy(
-                    keys::CHANNELS_DIRECT_MESSAGES,
-                    "This org does not allow this direct message.",
-                ));
-            }
+            check_direct(c, &policy, user, other)?;
             let key = [user.min(other), user.max(other)].concat();
             if let Some(old) = select(c, "direct_key = ?1 AND ?2", &key, &true)?.pop() {
                 room = old;
@@ -488,7 +585,7 @@ pub async fn create_conversation(
             direct_key = Some(key);
         }
         if select(c, "id = ?1 AND ?2", &room.id, &true)?.is_empty() {
-            insert(c, &room, direct_key.as_deref())?;
+            insert(c, &policy, &room, direct_key.as_deref())?;
             if room.kind == Kind::Channel {
                 audit::record(c, room.org, &username, "created a channel", room.created_at)?;
             }
@@ -511,13 +608,29 @@ pub async fn update_conversation(
     let conversation = id16(&req.conversation_id)?;
     let name = req.name.as_deref().map(valid_name).transpose()?;
     let topic = req.topic.as_deref().map(valid_topic).transpose()?;
-    if req.disappear_after_ms.is_some_and(|ms| ms < 0) {
-        return Err(Error::bad_request("A timer cannot be negative."));
+    let policy = policy::of(app, s.org).await?;
+    if req
+        .disappear_after_ms
+        .is_some_and(|ms| policy.timer(ms) != ms)
+    {
+        return Err(Error::policy(
+            keys::MESSAGES_DISAPPEARING,
+            "This org doesn't allow that disappearing timer.",
+        ));
     }
     let (s, now) = (s.clone(), app.now());
     let conversation = mailbox::commit(app, move |c| {
         let room = joined(c, conversation, s.user)?;
         room.permit(&s, Op::Update)?;
+        if req.announcement == Some(true)
+            && !room.announcement
+            && !policy.flag(keys::CHANNELS_ANNOUNCEMENTS_ALLOWED)
+        {
+            return Err(Error::policy(
+                keys::CHANNELS_ANNOUNCEMENTS_ALLOWED,
+                "This is turned off in this org.",
+            ));
+        }
         if room.kind == Kind::Channel
             && let Some(name) = &name
             && channel_named(c, room.org, name)?.is_some_and(|other| other.id != room.id)
@@ -619,6 +732,7 @@ pub async fn delete_conversation(
         room.permit(&s, Op::Delete)?;
         let gone = left(room.id, audience(c, room.id)?, now);
         c.execute("DELETE FROM conversations WHERE id = ?1", [room.id])?;
+        key_packages::spend(c, room.id, i64::MAX)?;
         if room.kind == Kind::Channel {
             audit::record(c, room.org, &s.username, "deleted a channel", now)?;
         }
@@ -628,6 +742,71 @@ pub async fn delete_conversation(
     Ok(server_frame::Body::Ack(protocol::Ack {}))
 }
 
+pub async fn pin_message(app: &Arc<App>, s: &Session, req: protocol::PinMessage) -> Reply {
+    let conversation = id16(&req.conversation_id)?;
+    let (s, now) = (s.clone(), app.now());
+    let conversation = mailbox::commit(app, move |c| {
+        let room = joined(c, conversation, s.user)?;
+        room.permit(&s, Op::Pin)?;
+        let seq = room.message(req.seq)?;
+        if req.pinned {
+            c.execute(
+                "INSERT OR IGNORE INTO pins (conversation_id, seq, pinned_at) VALUES (?1, ?2, ?3)",
+                params![room.id, seq, now],
+            )?;
+            let most = policy::load(c, s.org)?.number(keys::MESSAGES_PINS_PER_CHANNEL);
+            if i64::try_from(pins(c, room.id)?.len()).unwrap_or(i64::MAX) > most {
+                return Err(Error::policy(
+                    keys::MESSAGES_PINS_PER_CHANNEL,
+                    "This conversation has as many pins as the org allows.",
+                ));
+            }
+        } else {
+            c.execute(
+                "DELETE FROM pins WHERE conversation_id = ?1 AND seq = ?2",
+                params![room.id, seq],
+            )?;
+        }
+        Ok((room.wire(c, s.user)?, changed(c, room.id, now)?))
+    })
+    .await?;
+    Ok(server_frame::Body::Conversation(conversation))
+}
+
+/// The devices of the current members, and those no longer listed that an accepted commit was made for.
+const DEVICES: [&str; 2] = [
+    "SELECT u.id, u.account_key, d.id, d.cert FROM conversation_members m
+     JOIN users u ON u.id = m.user_id JOIN devices d ON d.user_id = u.id
+     WHERE m.conversation_id = ?1 AND d.revoked_at IS NULL AND NOT EXISTS
+         (SELECT 1 FROM lost_devices l WHERE l.conversation_id = ?1 AND l.device_id = d.id)
+     ORDER BY u.id, d.id",
+    "SELECT u.id, u.account_key, d.id, d.cert FROM group_devices g
+     JOIN devices d ON d.id = g.device_id JOIN users u ON u.id = d.user_id
+     WHERE g.conversation_id = ?1 AND (d.revoked_at IS NOT NULL OR NOT EXISTS
+         (SELECT 1 FROM conversation_members m WHERE m.conversation_id = ?1 AND m.user_id = u.id)
+         OR EXISTS (SELECT 1 FROM lost_devices l WHERE l.conversation_id = ?1 AND l.device_id = d.id))
+     ORDER BY u.id, d.id",
+];
+
+fn devices_listed(
+    c: &Connection,
+    sql: &str,
+    conversation: [u8; 16],
+) -> Result<Vec<conversation_devices::One>, Error> {
+    let mut statement = c.prepare_cached(sql)?;
+    let rows = statement.query_map([conversation], |row| {
+        Ok(conversation_devices::One {
+            user_id: row.get::<_, Vec<u8>>(0)?.into(),
+            account_key: row.get::<_, Vec<u8>>(1)?.into(),
+            device: Some(protocol::DeviceCert {
+                device_id: row.get::<_, Vec<u8>>(2)?.into(),
+                cert: row.get::<_, Vec<u8>>(3)?.into(),
+            }),
+        })
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
 pub async fn get_conversation_devices(
     app: &Arc<App>,
     s: &Session,
@@ -635,26 +814,12 @@ pub async fn get_conversation_devices(
 ) -> Reply {
     let conversation = id16(&req.conversation_id)?;
     let user = s.user;
-    let (epoch, devices) = app
+    let (epoch, devices, former) = app
         .db
         .read(move |c| {
             let epoch = joined(c, conversation, user)?.epoch;
-            let mut statement = c.prepare(
-                "SELECT u.id, u.account_key, d.id, d.cert FROM conversation_members m
-                 JOIN users u ON u.id = m.user_id JOIN devices d ON d.user_id = u.id
-                 WHERE m.conversation_id = ?1 AND d.revoked_at IS NULL ORDER BY u.id, d.id",
-            )?;
-            let rows = statement.query_map([conversation], |row| {
-                Ok(conversation_devices::One {
-                    user_id: row.get::<_, Vec<u8>>(0)?.into(),
-                    account_key: row.get::<_, Vec<u8>>(1)?.into(),
-                    device: Some(protocol::DeviceCert {
-                        device_id: row.get::<_, Vec<u8>>(2)?.into(),
-                        cert: row.get::<_, Vec<u8>>(3)?.into(),
-                    }),
-                })
-            })?;
-            Ok((epoch, rows.collect::<Result<Vec<_>, _>>()?))
+            let [current, former] = DEVICES.map(|sql| devices_listed(c, sql, conversation));
+            Ok((epoch, current?, former?))
         })
         .await?;
     Ok(server_frame::Body::ConversationDevices(
@@ -662,6 +827,7 @@ pub async fn get_conversation_devices(
             conversation_id: req.conversation_id,
             devices,
             epoch: epoch.cast_unsigned(),
+            former,
         },
     ))
 }
@@ -671,7 +837,8 @@ pub(crate) async fn member_joined(app: &App, org: [u8; 16], user: [u8; 16]) -> R
     let now = app.now();
     mailbox::commit(app, move |c| {
         let mut posts = Vec::new();
-        for name in policy::load(c, org)?.list(keys::CHANNELS_DEFAULT_CHANNELS) {
+        let policy = policy::load(c, org)?;
+        for name in policy.list(keys::CHANNELS_DEFAULT_CHANNELS) {
             let room = match channel_named(c, org, &name)? {
                 Some(room) => room,
                 None => {
@@ -690,7 +857,11 @@ pub(crate) async fn member_joined(app: &App, org: [u8; 16], user: [u8; 16]) -> R
                         created_at: now,
                         created_by: None,
                     };
-                    insert(c, &room, None)?;
+                    match insert(c, &policy, &room, None) {
+                        // No room for another channel: joining goes on without it.
+                        Err(error) if error.code() == ErrorCode::Policy => continue,
+                        result => result?,
+                    }
                     room
                 }
             };
@@ -731,6 +902,111 @@ pub(crate) async fn devices_changed(app: &App, org: [u8; 16], user: [u8; 16]) ->
     .await
 }
 
+/// Nobody holds the group's keys any more: the next device makes a new one.
+fn start_over(c: &Connection, conversation: [u8; 16]) -> Result<(), Error> {
+    for sql in [
+        "UPDATE conversations SET epoch = 0 WHERE id = ?1",
+        "DELETE FROM commits WHERE conversation_id = ?1",
+        "DELETE FROM lost_devices WHERE conversation_id = ?1",
+        "DELETE FROM mailbox WHERE conversation_id = ?1 AND seq = -1",
+    ] {
+        c.execute(sql, [conversation])?;
+    }
+    key_packages::spend(c, conversation, i64::MAX)
+}
+
+/// These devices need to be taken out of the group before they can be in it again.
+fn lose(c: &Connection, conversation: [u8; 16], devices: &[[u8; 32]]) -> Result<(), Error> {
+    for sql in [
+        "INSERT OR IGNORE INTO lost_devices (conversation_id, device_id) VALUES (?1, ?2)",
+        "DELETE FROM mailbox WHERE conversation_id = ?1 AND device_id = ?2 AND seq = -1",
+    ] {
+        for device in devices {
+            c.execute(sql, params![conversation, device])?;
+        }
+    }
+    if listed(c, conversation)?.is_empty() {
+        start_over(c, conversation)?;
+    }
+    Ok(())
+}
+
+/// The devices that a commit must make the group's leaves, sorted.
+pub(crate) fn listed(c: &Connection, conversation: [u8; 16]) -> Result<Vec<[u8; 32]>, Error> {
+    let mut statement = c.prepare_cached(
+        "SELECT d.id FROM conversation_members m JOIN devices d ON d.user_id = m.user_id
+         WHERE m.conversation_id = ?1 AND d.revoked_at IS NULL AND d.id NOT IN
+         (SELECT device_id FROM lost_devices WHERE conversation_id = ?1) ORDER BY d.id",
+    )?;
+    let rows = statement.query_map([conversation], |row| row.get(0))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+pub async fn rejoin_group(app: &Arc<App>, s: &Session, req: protocol::RejoinGroup) -> Reply {
+    app.rate("rejoin", &s.device, per_hour(REJOINS_PER_HOUR))?;
+    let conversation = id16(&req.conversation_id)?;
+    let (user, device, now) = (s.user, s.device, app.now());
+    mailbox::commit(app, move |c| {
+        let room = joined(c, conversation, user)?;
+        lose(c, room.id, &[device])?;
+        Ok(((), changed(c, room.id, now)?))
+    })
+    .await?;
+    Ok(server_frame::Body::Ack(protocol::Ack {}))
+}
+
+/// Devices whose commits or welcomes are about to be deleted undelivered can't follow their groups any more. The others
+/// are told to take them out; [`found_again`] then has them added anew.
+pub(crate) async fn lose_devices(app: &App) -> Result<(), Error> {
+    let now = app.now();
+    mailbox::commit(app, move |c| {
+        let orgs: Vec<[u8; 16]> = c
+            .prepare("SELECT id FROM orgs")?
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        let mut posts = Vec::new();
+        for org in orgs {
+            let days = policy::load(c, org)?.number(keys::RETENTION_UNDELIVERED_DAYS);
+            let lost: Vec<([u8; 16], [u8; 32])> = c
+                .prepare(
+                    "SELECT DISTINCT m.conversation_id, m.device_id FROM mailbox m
+                     JOIN conversations v ON v.id = m.conversation_id
+                     WHERE m.seq = -1 AND m.created_at < ?1 AND v.org_id = ?2 ORDER BY 1",
+                )?
+                .query_map(params![now - days * DAY_MS, org], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })?
+                .collect::<Result<_, _>>()?;
+            for (conversation, device) in &lost {
+                lose(c, *conversation, &[*device])?;
+            }
+            let mut rooms: Vec<[u8; 16]> = lost.into_iter().map(|(room, _)| room).collect();
+            rooms.dedup();
+            for room in rooms {
+                posts.extend(changed(c, room, now)?);
+            }
+        }
+        Ok(((), posts))
+    })
+    .await
+}
+
+/// After a commit: those left out by [`lose`] have no leaf now and may be added again.
+pub(crate) fn found_again(
+    c: &Connection,
+    conversation: [u8; 16],
+    now: i64,
+) -> Result<Vec<Post>, Error> {
+    let found = c.execute(
+        "DELETE FROM lost_devices WHERE conversation_id = ?1",
+        [conversation],
+    )?;
+    if found == 0 {
+        return Ok(Vec::new());
+    }
+    changed(c, conversation, now)
+}
+
 fn channel_row(c: &Connection, room: &Room) -> Result<ChannelRow, Error> {
     Ok(ChannelRow {
         id: hex(&room.id),
@@ -764,6 +1040,9 @@ pub async fn admin_create(app: &App, org: [u8; 16], new: NewChannel) -> Result<C
     if new.private {
         policy::require_on(app, org, keys::CHANNELS_PRIVATE_ALLOWED).await?;
     }
+    if new.announcement {
+        policy::require_on(app, org, keys::CHANNELS_ANNOUNCEMENTS_ALLOWED).await?;
+    }
     let room = Room {
         id: random()?,
         org,
@@ -785,7 +1064,7 @@ pub async fn admin_create(app: &App, org: [u8; 16], new: NewChannel) -> Result<C
     };
     app.db
         .write(move |c| {
-            insert(c, &room, None)?;
+            insert(c, &policy::load(c, org)?, &room, None)?;
             audit::record(c, org, "", "created a channel", room.created_at)?;
             channel_row(c, &room)
         })

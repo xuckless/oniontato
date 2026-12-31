@@ -230,7 +230,7 @@ pub(crate) enum Entry {
 impl Issued {
     fn entry(self, app: &App) -> Entry {
         let mut me = self.user.wire(app);
-        me.online = true;
+        me.online = self.policy.flag(keys::MESSAGES_PRESENCE);
         let reply = protocol::Session {
             token: self.token,
             expires_at: self.expires_at,

@@ -10,6 +10,7 @@ use axum::extract::{ConnectInfo, Extension, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use oniontato_policy::keys;
 use oniontato_protocol::prost::Message as _;
 use oniontato_protocol::{self as protocol, MAX_FRAME, WS_PATH, client_frame, server_frame};
 use tokio::sync::mpsc;
@@ -20,7 +21,7 @@ use crate::session::{self, Entry, Greeting, Session, SignedIn};
 use crate::tls::CertHash;
 use crate::{
     Error, Reply, account, approvals, calls, conversations, delivery, devices, files, history,
-    invites, keys, linking, mailbox, members, orgs, policy, roles,
+    invites, keys as key_packages, linking, mailbox, members, orgs, policy, reports, roles,
 };
 
 pub fn routes() -> Router<Arc<App>> {
@@ -162,6 +163,7 @@ async fn close(app: &Arc<App>, conn: Conn) {
             let session = signed.session;
             app.registry.remove(id);
             if !app.registry.online(&session.user)
+                && policy::cached(app, session.org).is_none_or(|p| p.flag(keys::MESSAGES_PRESENCE))
                 && let Err(error) = members::announce(app, session.org, session.user).await
             {
                 log::error!("{error}");
@@ -267,7 +269,10 @@ async fn handle(
             if joined && let Err(error) = conversations::member_joined(app, org, user).await {
                 log::error!("{error}");
             }
-            if !was_online && let Err(error) = members::announce(app, org, user).await {
+            let presence = policy::cached(app, org).is_none_or(|p| p.flag(keys::MESSAGES_PRESENCE));
+            if (joined || (presence && !was_online))
+                && let Err(error) = members::announce(app, org, user).await
+            {
                 log::error!("{error}");
             }
             if let Err(error) = calls::greet(app, &session).await {
@@ -286,8 +291,17 @@ async fn handle(
             B::Hello(_) | B::Authenticate(_) | B::Resume(_) | B::Register(_) | B::LinkOpen(_),
         ) => Err(Error::bad_request("This connection is already signed in.")),
         (Conn::SignedIn(signed, id, _), body) => {
-            // Sent by the app on its own.
-            let active = !matches!(body, B::AckEvents(_));
+            // Sent by the app on its own: none of these keeps an idle session alive.
+            let active = !matches!(
+                body,
+                B::AckEvents(_)
+                    | B::GetConversationDevices(_)
+                    | B::ClaimKeyPackages(_)
+                    | B::SendCommit(_)
+                    | B::RejoinGroup(_)
+                    | B::UploadKeyPackages(_)
+                    | B::ListMembers(_)
+            );
             let s = still_valid(app, signed, *id, address, active).await?;
             app.rate("requests", &s.user, app.limits.rates.requests)?;
             match body {
@@ -304,8 +318,8 @@ async fn handle(
                 B::RevokeDevice(r) => devices::revoke_device(app, &s, r).await,
                 B::SignOut(r) => devices::sign_out(app, &s, r).await,
                 B::LinkOffer(r) => linking::link_offer(app, &s, r).await,
-                B::UploadKeyPackages(r) => keys::upload_key_packages(app, &s, r).await,
-                B::ClaimKeyPackages(r) => keys::claim_key_packages(app, &s, r).await,
+                B::UploadKeyPackages(r) => key_packages::upload_key_packages(app, &s, r).await,
+                B::ClaimKeyPackages(r) => key_packages::claim_key_packages(app, &s, r).await,
                 B::ListConversations(r) => conversations::list_conversations(app, &s, r).await,
                 B::CreateConversation(r) => conversations::create_conversation(app, &s, r).await,
                 B::UpdateConversation(r) => conversations::update_conversation(app, &s, r).await,
@@ -323,6 +337,11 @@ async fn handle(
                 B::GetHistory(r) => history::get_history(app, &s, r).await,
                 B::SearchHistory(r) => history::search_history(app, &s, r).await,
                 B::AckEvents(r) => mailbox::ack_events(app, &s, r).await,
+                B::RejoinGroup(r) => conversations::rejoin_group(app, &s, r).await,
+                B::PinMessage(r) => conversations::pin_message(app, &s, r).await,
+                B::ReportMessage(r) => reports::report_message(app, &s, r).await,
+                B::ListReports(r) => reports::list_reports(app, &s, r).await,
+                B::CloseReport(r) => reports::close_report(app, &s, r).await,
                 B::CreateFile(r) => files::create_file(app, &s, r).await,
                 B::FinishFile(r) => files::finish_file(app, &s, r).await,
                 B::AbandonFile(r) => files::abandon_file(app, &s, r).await,

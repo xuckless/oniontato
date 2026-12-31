@@ -26,7 +26,7 @@ pub(crate) enum Table {
     Messages,
     /// `conversation || seq (big endian)` to the message key.
     Seqs,
-    /// Messages not yet accepted by the server: `message key`, ordered by when they were written.
+    /// What the server has not accepted yet: key to `messages::Outgoing`, ordered by when it was written.
     Outbox,
     /// `conversation || message key`, ordered by when it disappears.
     Timers,
@@ -40,10 +40,12 @@ pub(crate) enum Table {
     Commits,
     /// For the feature modules.
     Extra,
+    /// Actions taken on and not yet carried out, oldest first.
+    Accepted,
 }
 
 impl Table {
-    const ALL: [Self; 13] = [
+    const ALL: [Self; 14] = [
         Self::Meta,
         Self::Crypto,
         Self::Members,
@@ -57,6 +59,7 @@ impl Table {
         Self::Devices,
         Self::Commits,
         Self::Extra,
+        Self::Accepted,
     ];
 
     fn name(self) -> &'static str {
@@ -74,6 +77,7 @@ impl Table {
             Self::Devices => "devices",
             Self::Commits => "commits",
             Self::Extra => "extra",
+            Self::Accepted => "accepted",
         }
     }
 }
@@ -252,18 +256,18 @@ impl Db {
         sql: &str,
         args: &[&dyn rusqlite::ToSql],
     ) -> Result<Vec<Row>, Error> {
-        let raw: Vec<(Vec<u8>, i64, Vec<u8>)> = {
+        let raw: Vec<(Vec<u8>, Vec<u8>)> = {
             let conn = self.lock();
             let mut statement = conn.prepare(sql).map_err(storage)?;
             let rows = statement
-                .query_map(args, |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                .query_map(args, |row| Ok((row.get(0)?, row.get(1)?)))
                 .map_err(storage)?;
             rows.collect::<Result<_, _>>().map_err(storage)?
         };
         raw.into_iter()
-            .map(|(key, ord, sealed)| {
+            .map(|(key, sealed)| {
                 let value = self.unseal(table, &key, &sealed)?.to_vec();
-                Ok(Row { key, ord, value })
+                Ok(Row { key, value })
             })
             .collect()
     }
@@ -272,9 +276,26 @@ impl Db {
     pub(crate) fn scan(&self, table: Table) -> Result<Vec<Row>, Error> {
         self.rows(
             table,
-            &format!("SELECT k, ord, v FROM {} ORDER BY ord, rowid", table.name()),
+            &format!("SELECT k, v FROM {} ORDER BY ord, rowid", table.name()),
             &[],
         )
+    }
+
+    /// The rows with keys from `from` to `to`, in key order.
+    pub(crate) fn between(&self, table: Table, from: &[u8], to: &[u8]) -> Result<Vec<Row>, Error> {
+        let sql = format!(
+            "SELECT k, v FROM {} WHERE k BETWEEN ?1 AND ?2 ORDER BY k",
+            table.name()
+        );
+        self.rows(table, &sql, &[&from, &to])
+    }
+
+    /// The smallest `ord` of a table.
+    pub(crate) fn first(&self, table: Table) -> Result<Option<i64>, Error> {
+        let sql = format!("SELECT min(ord) FROM {}", table.name());
+        self.lock()
+            .query_row(&sql, [], |row| row.get(0))
+            .map_err(storage)
     }
 
     /// The newest `limit` rows under `prefix` with `ord < before`, oldest first, and whether older ones remain.
@@ -286,7 +307,7 @@ impl Db {
         limit: usize,
     ) -> Result<(Vec<Row>, bool), Error> {
         let sql = format!(
-            "SELECT k, ord, v FROM {} WHERE substr(k, 1, ?2) = ?1 AND ord < ?3 ORDER BY ord DESC, rowid DESC LIMIT ?4",
+            "SELECT k, v FROM {} WHERE substr(k, 1, ?2) = ?1 AND ord < ?3 ORDER BY ord DESC, rowid DESC LIMIT ?4",
             table.name()
         );
         let len = prefix.len() as i64;
@@ -301,7 +322,6 @@ impl Db {
 
 pub(crate) struct Row {
     pub key: Vec<u8>,
-    pub ord: i64,
     pub value: Vec<u8>,
 }
 
@@ -340,7 +360,15 @@ mod tests {
         let (rows, more) = db.page(Table::Messages, b"a", 3, 10).unwrap();
         assert_eq!(rows.len(), 3);
         assert!(!more);
+        for (from, to, wanted) in [(1, 3, vec![1, 2, 3]), (4, 9, vec![4]), (3, 2, vec![])] {
+            let rows = db
+                .between(Table::Messages, &[b'a', from], &[b'a', to])
+                .unwrap();
+            assert_eq!(rows.iter().map(|r| r.value[0]).collect::<Vec<_>>(), wanted);
+        }
         db.remove_prefix(Table::Messages, b"a").unwrap();
         assert_eq!(db.scan(Table::Messages).unwrap().len(), 1);
+        assert_eq!(db.first(Table::Messages).unwrap(), Some(9));
+        assert_eq!(db.first(Table::Timers).unwrap(), None);
     }
 }

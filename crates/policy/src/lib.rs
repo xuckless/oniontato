@@ -36,7 +36,9 @@ macro_rules! settings {
 }
 
 pub mod choices;
+mod rules;
 mod settings;
+pub use rules::{Refusal, Said};
 mod syntax;
 pub use settings::{SETTINGS, keys};
 pub use syntax::{IpRange, version};

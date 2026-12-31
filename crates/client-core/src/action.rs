@@ -7,10 +7,10 @@ use oniontato_policy::Value;
 
 use crate::{
     AccountId, Id,
-    state::{ConversationKind, LocalSettings, OrgPage, Role, Route},
+    state::{AsideKind, ConversationKind, LocalSettings, OrgPage, Role, Route},
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Picture {
     Icon,
     Banner,
@@ -64,7 +64,7 @@ pub enum Action {
     Org(AccountId, OrgAction),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum OrgAction {
     Open(OrgPage),
     Reconnect,
@@ -137,7 +137,35 @@ pub enum OrgAction {
         message: Id,
         emoji: String,
     },
+    /// Says something in the thread of the message with the seq `thread`.
+    SendInThread {
+        conversation: Id,
+        thread: u64,
+        text: String,
+    },
+    /// Sends a copy to another conversation. Its files must have been downloaded.
+    Forward {
+        conversation: Id,
+        message: Id,
+        to: Id,
+    },
+    Pin {
+        conversation: Id,
+        message: Id,
+        pinned: bool,
+    },
+    /// Fills `Account::aside`.
+    OpenAside {
+        conversation: Id,
+        kind: AsideKind,
+    },
+    CloseAside,
     LoadOlder(Id),
+    /// Loads older pages until the message is in the timeline.
+    ShowMessage {
+        conversation: Id,
+        seq: u64,
+    },
     /// The person saw the newest message.
     MarkRead(Id),
     Download {
@@ -162,6 +190,18 @@ pub enum OrgAction {
     DeleteAccount,
     /// Takes back the request of a device that waits for an admin, and forgets the org here.
     WithdrawRequest,
+
+    // Reports
+    /// `include_text`: the person agreed to send the message's text along, readable by the server.
+    Report {
+        conversation: Id,
+        message: Id,
+        reason: String,
+        include_text: bool,
+    },
+    /// Fills `Account::reports`.
+    LoadReports,
+    CloseReport(Id),
 
     // People
     UpdateProfile {
@@ -237,6 +277,8 @@ pub enum OrgAction {
     /// The call takes the devices now chosen in the settings. `ChangeSettings` does this by itself.
     UseCallDevices,
     /// Saves a picture and a short clip of `source` in `folder`. The person captured is told, unless the org says not to.
+    /// Never written down (see `messages::lasting`), and `Source` can't be.
+    #[serde(skip)]
     CaptureCall {
         source: Source,
         folder: PathBuf,

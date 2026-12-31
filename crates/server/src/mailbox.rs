@@ -3,13 +3,13 @@
 use std::sync::Arc;
 
 use oniontato_protocol::prost::Message as _;
-use oniontato_protocol::{self as protocol, AckEvents, Event, server_frame};
+use oniontato_protocol::{self as protocol, AckEvents, Event, event, server_frame};
 use rusqlite::{Connection, params};
 use tokio::sync::{Mutex, mpsc};
 
 use crate::app::{App, Outbound};
 use crate::session::Session;
-use crate::{Error, Reply};
+use crate::{Error, Reply, keys};
 
 /// Held from storing events until they are pushed, so that no later event overtakes an earlier one.
 static ORDER: Mutex<()> = Mutex::const_new(());
@@ -42,13 +42,27 @@ pub(crate) async fn commit<T: Send + 'static>(
         .write(move |c| {
             let (value, posts) = change(c)?;
             let mut insert = c.prepare_cached(
-                "INSERT INTO mailbox (device_id, created_at, event) VALUES (?1, ?2, ?3)",
+                "INSERT INTO mailbox (device_id, created_at, conversation_id, seq, event) VALUES (?1, ?2, ?3, ?4, ?5)",
             )?;
             let mut stored = Vec::new();
             for post in posts {
                 let bytes = post.event.encode_to_vec();
                 for device in post.devices {
-                    insert.execute(params![device, now, bytes])?;
+                    // `removed_seq` names a message; it isn't one.
+                    let seq = match post.event.body {
+                        Some(event::Body::MlsMessage(_) | event::Body::Readable(_)) => {
+                            post.event.seq.cast_signed()
+                        }
+                        Some(event::Body::MlsCommit(_) | event::Body::MlsWelcome(_)) => -1,
+                        _ => 0,
+                    };
+                    insert.execute(params![
+                        device,
+                        now,
+                        post.event.conversation_id.as_ref(),
+                        seq,
+                        bytes
+                    ])?;
                     let mut event = post.event.clone();
                     event.event_id = c.last_insert_rowid().cast_unsigned();
                     stored.push((device, event));
@@ -114,6 +128,9 @@ pub(crate) async fn connect(
             }
         }
         Err(error) => log::error!("{error}"),
+    }
+    if let Err(error) = keys::check(app, device).await {
+        log::error!("{error}");
     }
     id
 }

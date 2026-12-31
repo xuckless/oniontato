@@ -96,7 +96,8 @@ struct Standin {
 
 impl Standin {
     async fn start(host: Ipv4Addr, behaviour: Behaviour) -> Self {
-        let pmp = timeout(PATIENCE * 6, async {
+        // On a Mac this is the queue behind every other test here.
+        let pmp = timeout(PATIENCE * 30, async {
             loop {
                 match UdpSocket::bind((host, 5351)).await {
                     Ok(socket) => return socket,

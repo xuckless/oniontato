@@ -45,7 +45,11 @@ message CallSignalContent {
     string answer = 2;
     IceCandidate candidate = 3;
     MediaState media = 4;
+    bool restart = 5;             // the path was lost: asks the side that offers for a new offer
+    string reaction = 6;          // an emoji shown for a moment
+    Captured captured = 7;        // the sender took a picture of the receiver
   }
 }
 message IceCandidate { string candidate = 1; string sdp_mid = 2; int32 sdp_m_line_index = 3; }
 message MediaState { bool microphone = 1; bool camera = 2; bool screen = 3; }
+message Captured { bool screen = 1; }  // else the camera

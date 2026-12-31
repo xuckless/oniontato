@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use oniontato_media::Source;
 use oniontato_policy::Value;
 
 use crate::{
@@ -166,4 +167,15 @@ pub enum OrgAction {
     SetMicrophone(bool),
     SetCamera(bool),
     SetScreen(bool),
+    /// An emoji everyone in the call sees for a moment.
+    ReactInCall(String),
+    /// Lists the cameras, microphones, speakers and screens into `Call::devices`.
+    RefreshCallDevices,
+    /// The call takes the devices now chosen in the settings. `ChangeSettings` does this by itself.
+    UseCallDevices,
+    /// Saves a picture and a short clip of `source` in `folder`. The person captured is told, unless the org says not to.
+    CaptureCall {
+        source: Source,
+        folder: PathBuf,
+    },
 }

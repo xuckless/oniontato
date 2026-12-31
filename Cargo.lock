@@ -6027,8 +6027,11 @@ name = "oniontato-media"
 version = "0.2.0"
 dependencies = [
  "futures",
+ "image",
  "libwebrtc",
+ "log",
  "nokhwa",
+ "tempfile",
  "thiserror 2.0.28",
  "tokio",
 ]

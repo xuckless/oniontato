@@ -322,7 +322,7 @@ impl Relay {
     {
         let (mut stream, register) = timeout(HANDSHAKE, async {
             let mut stream = self.tls.accept(io).await?;
-            let register: wire::Register = wire::read_message(&mut stream).await?;
+            let register: wire::TunnelRegister = wire::read_message(&mut stream).await?;
             io::Result::Ok((stream, register))
         })
         .await??;
@@ -333,41 +333,44 @@ impl Relay {
                 .export_keying_material([0u8; 32], wire::EXPORTER_LABEL, None)?;
         let name = register.name.as_str();
         let limits = &self.limits;
-        let refusal = if register.version != wire::VERSION {
-            Some(Refusal::Version)
+        // The key is proven by the signature; without it there is nothing to claim a name with.
+        let verdict = if register.version != wire::VERSION {
+            Err(Refusal::Version)
         } else if !self.charge(address, |from| {
             from.registrations
                 .take(1, limits.address_registrations, MINUTE)
         }) {
-            Some(Refusal::Limit)
-        } else if !register.verify(&exported) {
-            Some(Refusal::BadSignature)
-        } else if self
-            .tunnels()
-            .iter()
-            .filter(|(other, t)| *other != name && matches!(t.link, Link::Online(_)))
-            .count()
-            >= limits.max_tunnels
-        {
-            Some(Refusal::Limit)
+            Err(Refusal::Limit)
+        } else if let Some(key) = wire::verify(&register, &exported) {
+            let online = self
+                .tunnels()
+                .iter()
+                .filter(|(other, t)| *other != name && matches!(t.link, Link::Online(_)))
+                .count();
+            let refusal = if online >= limits.max_tunnels {
+                Some(Refusal::Limit)
+            } else {
+                self.names.claim(name, &key, || {
+                    self.charge(address, |from| {
+                        from.names.take(1, limits.address_names, DAY)
+                    })
+                })?
+            };
+            refusal.map_or(Ok(key), Err)
         } else {
-            self.names.claim(name, &register.key, || {
-                self.charge(address, |from| {
-                    from.names.take(1, limits.address_names, DAY)
-                })
-            })?
+            Err(Refusal::BadSignature)
         };
-        let answer = match refusal {
-            Some(reason) => wire::Answer::Refused { reason },
-            None => wire::Answer::Accepted {
-                host: format!("{name}.{}", self.domain),
-            },
+        let answer = wire::TunnelAnswer {
+            result: Some(match verdict {
+                Ok(_) => wire::Answered::Host(format!("{name}.{}", self.domain)),
+                Err(reason) => wire::Answered::Refusal(reason.into()),
+            }),
         };
         timeout(HANDSHAKE, wire::write_message(&mut stream, &answer)).await??;
-        if refusal.is_some() {
+        let Ok(key) = verdict else {
             stream.shutdown().await?;
             return Ok(());
-        }
+        };
 
         let (opener, mut inbound, driver) =
             mux::start(stream, self.multiplexing(), yamux::Mode::Server);
@@ -392,7 +395,7 @@ impl Relay {
                 let mut byte = [0];
                 while let Ok(Ok(1)) = timeout(SILENT, control.read(&mut byte)).await {
                     // Every ping rechecks the name, so the operator's revocation reaches a running tunnel.
-                    let reply = match self.names.claim(name, &register.key, || true) {
+                    let reply = match self.names.claim(name, &key, || true) {
                         Ok(Some(_)) => wire::REVOKED,
                         Ok(None) => wire::PONG,
                         Err(error) => {

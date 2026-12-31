@@ -253,7 +253,7 @@ async fn online(client: &Client) {
 }
 
 async fn refused(client: &Client, reason: Refusal) {
-    let message = reason.to_string();
+    let message = wire::explain(reason).to_owned();
     let wanted = Status::Refused { message };
     until(client, &format!("{reason:?}"), |s| *s == wanted).await;
 }
@@ -442,7 +442,7 @@ async fn names_are_bound_to_keys_and_revocable() {
         .unwrap()
         .unwrap()
         .clone();
-        let message = reason.to_string();
+        let message = wire::explain(reason).to_owned();
         assert_eq!(status, Status::Refused { message }, "{case}: {name}");
     }
 
@@ -483,22 +483,23 @@ async fn names_are_bound_to_keys_and_revocable() {
 /// Sends one registration on `stream` and returns the relay's answer.
 async fn register(
     stream: &mut client::TlsStream<TcpStream>,
-    message: &wire::Register,
-) -> wire::Answer {
+    message: &wire::TunnelRegister,
+) -> Option<wire::Answered> {
     wire::write_message(stream, message).await.unwrap();
-    timeout(PATIENCE, wire::read_message(stream))
+    let answer: wire::TunnelAnswer = timeout(PATIENCE, wire::read_message(stream))
         .await
         .unwrap()
-        .unwrap()
+        .unwrap();
+    answer.result
 }
 
-fn signed(stream: &client::TlsStream<TcpStream>, key: u8, name: &str) -> wire::Register {
+fn signed(stream: &client::TlsStream<TcpStream>, key: u8, name: &str) -> wire::TunnelRegister {
     let exported = stream
         .get_ref()
         .1
         .export_keying_material([0u8; 32], wire::EXPORTER_LABEL, None)
         .unwrap();
-    wire::Register::new(&SigningKey::from_bytes(&[key; 32]), name, &exported)
+    wire::register(&SigningKey::from_bytes(&[key; 32]), name, &exported)
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -514,14 +515,10 @@ async fn a_hostile_home_server_is_refused_and_bounded() {
     let mut second = world.dial().await;
     assert_eq!(
         register(&mut second, &registration).await,
-        wire::Answer::Refused {
-            reason: Refusal::BadSignature
-        },
+        Some(wire::Answered::Refusal(Refusal::BadSignature.into())),
         "a registration replayed on another connection"
     );
-    let accepted = wire::Answer::Accepted {
-        host: format!("potato.{DOMAIN}"),
-    };
+    let accepted = Some(wire::Answered::Host(format!("potato.{DOMAIN}")));
     assert_eq!(register(&mut first, &registration).await, accepted);
 
     // Streams it opens beyond the control stream are reset, so nothing it sends on them is held.
@@ -544,9 +541,7 @@ async fn a_hostile_home_server_is_refused_and_bounded() {
     let registration = signed(&fourth, 1, "potato");
     assert_eq!(
         register(&mut fourth, &registration).await,
-        wire::Answer::Refused {
-            reason: Refusal::Limit
-        },
+        Some(wire::Answered::Refusal(Refusal::Limit.into())),
         "a fourth registration in a minute"
     );
 }

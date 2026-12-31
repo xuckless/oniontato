@@ -230,6 +230,8 @@ pub struct Conversation {
     pub pinned: Vec<u64>,
     pub active_call: Option<Id>,
     pub draft: String,
+    /// Encrypted, and no other member has a device in its group yet: messages stay `Sending` until one does.
+    pub unreached: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

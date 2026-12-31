@@ -182,7 +182,7 @@ pub(crate) struct Chat {
     pub receipt_sent: u64,
     pub typed_at: i64,
     pub draft: String,
-    /// A direct one whose other person has no device in the group yet: they could never open what is said now.
+    /// An encrypted one with other members, none of whom has a device in the group yet: what is said waits.
     pub unreached: bool,
 }
 
@@ -254,6 +254,7 @@ impl Chat {
             disappear_after_ms: wire.disappear_after_ms,
             pinned: wire.pinned_seqs,
             draft: self.draft.clone(),
+            unreached: self.unreached,
             ..Conversation::default()
         }
     }
@@ -301,10 +302,12 @@ fn turn(wire: &protocol::Conversation) -> Result<Duration, Error> {
     ))
 }
 
-/// A commit or a welcome was applied: a check that waited for it can go ahead.
+/// A commit or a welcome was applied: a check that waited for it can go ahead, and someone may have been reached.
 pub(crate) fn caught_up(ctx: &Ctx, id: Id) -> Result<(), Error> {
-    if ctx.cancel(Due::Rejoin(id)) {
-        ctx.later(Due::Reconcile(id), turn(&Chat::load(&ctx.db, id)?.wire())?);
+    let chat = Chat::load(&ctx.db, id)?;
+    let waited = ctx.cancel(Due::Rejoin(id));
+    if waited || chat.unreached {
+        ctx.later(Due::Reconcile(id), turn(&chat.wire())?);
     }
     Ok(())
 }
@@ -518,9 +521,8 @@ pub(crate) async fn reconcile(ctx: &Ctx, id: Id) -> Result<(), Error> {
         }
     }
     let mut chat = Chat::load(&ctx.db, id)?;
-    chat.unreached = chat.wire().kind() == protocol::ConversationKind::Direct
-        && !reached.is_empty()
-        && !reached.contains(&true);
+    // Were something said now, nobody else could ever read it.
+    chat.unreached = chat.wire().member_ids.len() > 1 && !reached.contains(&true);
     chat.store(&ctx.db, id)?;
     let Some(pending) = pending else {
         return Ok(());

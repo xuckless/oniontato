@@ -67,6 +67,7 @@ pub async fn once(app: &App) -> Result<(), Error> {
         .await?;
     files::sweep(app).await?;
     audit::prune(app).await?;
+    app.db.checkpoint().await?;
     backup::run_if_due(app).await
 }
 

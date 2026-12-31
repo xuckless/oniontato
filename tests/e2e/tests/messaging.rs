@@ -15,7 +15,7 @@ use common::{
 use oniontato_client_core::{
     Id,
     action::OrgAction,
-    state::{Account, AsideKind, Body, Connection, Delivery, Role},
+    state::{Account, AsideKind, Body, Connection, Delivery, Membership, OrgPage, Role},
 };
 use oniontato_policy::{DAY_MS, HOUR_MS, MINUTE_MS, Value, keys};
 use oniontato_protocol::{ErrorCode, Event, event, server_frame};
@@ -57,6 +57,17 @@ async fn session_of(server: &Server, user: Id, role: oniontato_protocol::Role) -
         device,
         role,
         username,
+    }
+}
+
+/// Waits until nobody owes the org's own channel a commit, so that the next commit a test sees is its own.
+async fn settled(seats: &[&Seat]) {
+    for seat in seats {
+        seat.sees("the keys to the org's channel", |a| {
+            let general = a.conversations.iter().find(|c| c.title == "general")?;
+            (general.membership == Membership::Joined).then_some(())
+        })
+        .await;
     }
 }
 
@@ -1398,6 +1409,7 @@ async fn a_lost_answer_changes_nothing() {
     let group = ann.makes("trio", None, &["ben"]).await;
     ben.enters(group).await;
     ann.says(group, "first").await;
+    settled(&[&ann, &ben, &cat]).await;
     // With Ben's app closed, only Ann can commit: Cat has no keys yet.
     ben.person.stop();
 
@@ -1963,6 +1975,7 @@ async fn a_commit_for_an_old_list_is_refused_and_made_again() {
     let cat = Seat::new("cat", server.invite("home").await).await;
     let group = ann.makes("trio", None, &["ben"]).await;
     ben.enters(group).await;
+    settled(&[&ann, &ben, &cat]).await;
     ben.person.stop();
 
     let without = ann.id("ben").await;
@@ -2002,7 +2015,7 @@ async fn a_commit_for_an_old_list_is_refused_and_made_again() {
 #[tokio::test(flavor = "multi_thread")]
 async fn someone_without_keys_yet() {
     let server = Server::start().await;
-    let [ann, ben, mut cat] = Seat::org(&server, ["ann", "ben", "cat"]).await;
+    let [ann, ben, mut cat, dan] = Seat::org(&server, ["ann", "ben", "cat", "dan"]).await;
     let cat_id = ann.id("cat").await;
     cat.person.stop();
     let take = move |c: &rusqlite::Connection| {
@@ -2014,7 +2027,7 @@ async fn someone_without_keys_yet() {
     };
     server.app.db.write(take).await.unwrap();
 
-    let group = ann.makes("trio", None, &["ben", "cat"]).await;
+    let group = ann.makes("trio", None, &["ben", "cat", "dan"]).await;
     ben.enters(group).await;
     let direct = ann.direct("cat").await;
     ann.person.say(ann.account, direct, "for you");
@@ -2022,9 +2035,9 @@ async fn someone_without_keys_yet() {
     ann.act(OrgAction::ChangeMembers {
         conversation: group,
         add: vec![],
-        remove: vec![ann.id("ben").await],
+        remove: vec![ann.id("dan").await],
     });
-    ben.sees("to be out", |a| {
+    dan.sees("to be out", |a| {
         a.conversations.iter().all(|c| c.id != group).then_some(())
     })
     .await;
@@ -2040,6 +2053,168 @@ async fn someone_without_keys_yet() {
     ann.says(group, "welcome").await;
     cat.reads(group, "welcome").await;
     assert!(cat.person.client.state().notices.is_empty());
+}
+
+/// Nothing is ever shown as sent that nobody else can read: a new group or channel whose others can't be added yet
+/// holds what is said until one of them can.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_nobody_could_read_waits() {
+    let server = Server::start().await;
+    let [ann, mut ben, mut cat] = Seat::org(&server, ["ann", "ben", "cat"]).await;
+    let ids = [ann.id("ben").await.0, ann.id("cat").await.0];
+    ben.person.stop();
+    cat.person.stop();
+    let take = move |c: &rusqlite::Connection| {
+        for id in ids {
+            c.execute(
+                "DELETE FROM key_packages WHERE device_id IN (SELECT id FROM devices WHERE user_id = ?1)",
+                [id],
+            )?;
+        }
+        Ok(())
+    };
+    server.app.db.write(take).await.unwrap();
+
+    let group = ann.makes("group", None, &["ben", "cat"]).await;
+    let channel = ann.makes("channel", Some(false), &["ben", "cat"]).await;
+    let alone = ann.makes("alone", None, &[]).await;
+    for chat in [group, channel] {
+        ann.person.say(ann.account, chat, "anyone?");
+    }
+    // With nobody else in it there is nobody to wait for, and this went after the two that wait.
+    assert_eq!(ann.says(alone, "just me").await.delivery, Delivery::Sent);
+    for chat in [group, channel] {
+        let waiting = ann.finds(chat, "the message", |m| said(m) == Some("anyone?"));
+        assert_eq!(waiting.await.delivery, Delivery::Sending);
+        ann.sees("that it waits for someone", |a| {
+            a.conversations
+                .iter()
+                .find(|c| c.id == chat)?
+                .unreached
+                .then_some(())
+        })
+        .await;
+    }
+
+    // One of them is enough; the one added later is told there was something they can't read.
+    ben.person.start();
+    for chat in [group, channel] {
+        ann.finds(chat, "it to go", |m| {
+            said(m) == Some("anyone?") && m.delivery == Delivery::Sent
+        })
+        .await;
+        ben.enters(chat).await;
+        ben.reads(chat, "anyone?").await;
+    }
+    cat.person.start();
+    for chat in [group, channel] {
+        cat.enters(chat).await;
+        ann.says(chat, "you too").await;
+        cat.reads(chat, "you too").await;
+        assert_eq!(cat.timeline(chat), [None, Some("you too".to_owned())]);
+    }
+}
+
+/// What is sent the moment a conversation appears is read on the other side: it waits for the commit that adds them,
+/// and leaves as soon as that is accepted, with nobody else around to stir anything.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_sent_at_once_is_read() {
+    let server = Server::start().await;
+    let owner = server.org("home").await;
+    let proxy = Proxy::start(&server).await;
+    let mut ann = Seat::new("ann", proxy.through(&owner)).await;
+    let ben = Seat::new("ben", server.invite("home").await).await;
+    let cat = Seat::new("cat", server.invite("home").await).await;
+    let ben_id = ann.id("ben").await;
+    let others = vec![ben_id, ann.id("cat").await];
+    let create = |kind, name: &str, members: &[Id]| OrgAction::CreateConversation {
+        kind,
+        name: name.into(),
+        topic: String::new(),
+        private: false,
+        announcement: false,
+        server_readable: false,
+        members: members.to_vec(),
+    };
+    use oniontato_client_core::state::ConversationKind::{Channel, Direct, Group};
+    let texts = ["one", "two", "three", "four", "five"];
+    // Whether the answer to the commit is lost, and the app closed, before the message can leave.
+    let rows = [
+        ("direct", OrgAction::OpenDirect(ben_id), Direct, &ben, false),
+        ("group", create(Group, "group", &others), Group, &ben, false),
+        (
+            "channel",
+            create(Channel, "channel", &others),
+            Channel,
+            &ben,
+            false,
+        ),
+        ("lost", create(Group, "lost", &others), Group, &ben, true),
+        (
+            "second lost",
+            OrgAction::OpenDirect(others[1]),
+            Direct,
+            &cat,
+            true,
+        ),
+    ];
+    for (name, action, kind, reader, lost) in rows {
+        if lost {
+            proxy.filter({
+                let mut cut = false;
+                move |frame| {
+                    let accepted =
+                        matches!(frame.body, Some(server_frame::Body::CommitAccepted(_)));
+                    match accepted && !std::mem::replace(&mut cut, true) {
+                        true => Verdict::Cut,
+                        false => Verdict::Pass,
+                    }
+                }
+            });
+        }
+        let known: Vec<Id> = ann
+            .sees("the list", |a| {
+                Some(a.conversations.iter().map(|c| c.id).collect())
+            })
+            .await;
+        ann.act(action);
+        let chat = ann
+            .sees("the conversation", |a| {
+                a.conversations
+                    .iter()
+                    .find(|c| c.kind == kind && !known.contains(&c.id))
+                    .map(|c| c.id)
+            })
+            .await;
+        for text in texts {
+            ann.person.say(ann.account, chat, text);
+        }
+        if lost {
+            ann.person.restart().await;
+        }
+        ann.sees("the connection", |a| {
+            (a.connection == Connection::Online).then_some(())
+        })
+        .await;
+        ann.act(OrgAction::Open(OrgPage::Conversation(chat)));
+        for text in texts {
+            ann.finds(chat, "it to be sent", |m| {
+                said(m) == Some(text) && m.delivery == Delivery::Sent
+            })
+            .await;
+        }
+        reader.enters(chat).await;
+        reader.reads(chat, "five").await;
+        // The reader answers the moment they have it all.
+        reader.says(chat, "got them").await;
+        ann.reads(chat, "got them").await;
+        assert_eq!(
+            reader.timeline(chat)[..5],
+            texts.map(|t| Some(t.to_owned())),
+            "{name}"
+        );
+        proxy.filter(|_| Verdict::Pass);
+    }
 }
 
 /// A device that loses a commit for good asks to be added again, after waiting half a minute for it.
@@ -2184,4 +2359,77 @@ async fn another_orgs_ids_open_nothing() {
     reports::close_report(app, &eve, close).await.unwrap();
     assert_eq!(stored(&server, "SELECT count(*) FROM reports").await, 1);
     assert_eq!(stored(&server, "SELECT count(*) FROM pins").await, 0);
+}
+
+/// Whether a live file of the server holds these bytes: the database, its log, anything but backups, which are copies of
+/// an earlier day and are kept as long as the org keeps those.
+fn on_disk(folder: &std::path::Path, needle: &str) -> bool {
+    std::fs::read_dir(folder).unwrap().any(|entry| {
+        let path = entry.unwrap().path();
+        match path.is_dir() {
+            true => !path.ends_with("backups") && on_disk(&path, needle),
+            false => std::fs::read(path)
+                .is_ok_and(|bytes| bytes.windows(needle.len()).any(|w| w == needle.as_bytes())),
+        }
+    })
+}
+
+/// What someone deletes or edits away, and what the org lets expire, is gone from a readable channel's server, not just
+/// from its answers. Ben is away, so his undelivered copies are on the server too.
+#[tokio::test(flavor = "multi_thread")]
+async fn deleted_text_leaves_the_servers_files() {
+    let server = Server::start().await;
+    let [ann, mut ben] = Seat::org(&server, ["ann", "ben"]).await;
+    ann.set(&[on(keys::SECURITY_READABLE_CHANNELS)]).await;
+    let open = ann.makes("open", Some(true), &["ben"]).await;
+    ben.enters(open).await;
+    ben.person.stop();
+    // Long enough to spill over into pages of its own.
+    let long = format!("swede{}", " and more".repeat(900));
+    let deleted = ann.says(open, "parsnip pie").await;
+    let spilled = ann.says(open, &long).await;
+    let edited = ann.says(open, "beetroot soup").await;
+    ann.says(open, "celeriac mash").await;
+    for needle in ["parsnip", "swede", "beetroot", "celeriac"] {
+        assert!(on_disk(server.dir.path(), needle), "{needle} was stored");
+    }
+    for message in [deleted, spilled] {
+        ann.act(OrgAction::Delete {
+            conversation: open,
+            message: message.key,
+        });
+    }
+    ann.act(OrgAction::Edit {
+        conversation: open,
+        message: edited.key,
+        text: "kohlrabi soup".into(),
+    });
+    ann.reads(open, "kohlrabi soup").await;
+    ann.sees("both deleted", |a| {
+        let messages = &a.timelines.get(&open)?.messages;
+        let gone = messages.iter().filter(|m| m.body == Body::Deleted);
+        (gone.count() == 2).then_some(())
+    })
+    .await;
+    // The deletions have reached the server when a later message has.
+    ann.says(open, "done").await;
+    jobs::once(&server.app).await.unwrap();
+    for needle in ["parsnip", "swede", "beetroot"] {
+        assert!(
+            !on_disk(server.dir.path(), needle),
+            "{needle} is still there"
+        );
+    }
+
+    // And what is older than the org keeps history.
+    ann.set(&[number(keys::RETENTION_READABLE_HISTORY_DAYS, 1)])
+        .await;
+    server.app.advance_clock(8 * DAY_MS);
+    jobs::once(&server.app).await.unwrap();
+    for needle in ["celeriac", "kohlrabi"] {
+        assert!(
+            !on_disk(server.dir.path(), needle),
+            "{needle} is still there"
+        );
+    }
 }

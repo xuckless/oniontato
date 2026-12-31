@@ -531,12 +531,14 @@ async fn do_due(ctx: &Ctx, due: Due) -> Result<(), Error> {
     if !ctx.conn.online() {
         return Ok(());
     }
-    match due {
-        Due::Reconcile(conversation) => conversations::reconcile(ctx, conversation).await?,
-        Due::Rejoin(conversation) => conversations::rejoin(ctx, conversation).await?,
-        Due::Flush => {}
-    }
-    messages::flush(ctx).await
+    let done = match due {
+        Due::Reconcile(conversation) => conversations::reconcile(ctx, conversation).await,
+        Due::Rejoin(conversation) => conversations::rejoin(ctx, conversation).await,
+        Due::Flush => Ok(()),
+    };
+    // Also after a failure: a commit of ours may have been accepted before it.
+    messages::flush(ctx).await?;
+    done
 }
 
 async fn do_job(ctx: &Arc<Ctx>, job: Job) -> Result<(), Error> {

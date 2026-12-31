@@ -292,7 +292,8 @@ impl Render for ListPane {
             .child(header)
             .child(
                 div().px(Space::Related.px(window, cx)).child(
-                    TextField::search("search", self.query.clone())
+                    // Not `::search`: Parallax rests the label under its magnifier.
+                    TextField::new("search", self.query.clone())
                         .label("Search")
                         .on_change(cx.listener(move |this, text: &SharedString, _, cx| {
                             this.query = text.clone();

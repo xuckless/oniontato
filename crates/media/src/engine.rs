@@ -252,11 +252,61 @@ fn hidden_description(sdp: &str) -> String {
         .collect()
 }
 
+/// What a picture may travel as, the first preferred: the free formats, then what only carries them. Everything else,
+/// H.264 and H.265 above all, which patents cover, is struck from every description.
+const PICTURES: [&str; 6] = ["VP8", "VP9", "AV1", "red", "ulpfec", "flexfec-03"];
+
+/// One section of a description; one of pictures names only [`PICTURES`], in their order.
+fn free(section: &[&str]) -> Vec<String> {
+    let Some((first, rest)) = section.split_first() else {
+        return Vec::new();
+    };
+    if !first.starts_with("m=video ") {
+        return section.iter().map(|line| (*line).to_owned()).collect();
+    }
+    // "a=rtpmap:96 VP8/90000" names a payload type, "a=fmtp:97 apt=96" says which one a resend is of.
+    let of = |line: &'_ str, key: &str| {
+        let (payload, value) = line.strip_prefix(key)?.split_once(' ')?;
+        Some((payload.to_owned(), value.to_owned()))
+    };
+    let names: HashMap<_, _> = rest.iter().filter_map(|l| of(l, "a=rtpmap:")).collect();
+    let resends: HashMap<_, _> = rest.iter().filter_map(|l| of(l, "a=fmtp:")).collect();
+    let name = |payload: &str| names.get(payload)?.split('/').next();
+    // A resend goes where what it resends goes.
+    let rank = |payload: &str| {
+        let carried = match name(payload)? {
+            "rtx" => name(resends.get(payload)?.strip_prefix("apt=")?)?,
+            own => own,
+        };
+        PICTURES
+            .iter()
+            .position(|p| p.eq_ignore_ascii_case(carried))
+    };
+    let mut words = first.split(' ');
+    let mut kept: Vec<&str> = words.by_ref().take(3).collect();
+    let mut formats: Vec<_> = words.filter_map(|p| Some((rank(p)?, p))).collect();
+    formats.sort_by_key(|(rank, _)| *rank);
+    kept.extend(formats.into_iter().map(|(_, payload)| payload));
+    let struck = |line: &str| {
+        ["a=rtpmap:", "a=fmtp:", "a=rtcp-fb:"]
+            .iter()
+            .filter_map(|key| line.strip_prefix(key)?.split(' ').next())
+            .any(|payload| payload != "*" && rank(payload).is_none())
+    };
+    std::iter::once(kept.join(" "))
+        .chain(rest.iter().filter(|l| !struck(l)).map(|l| (*l).to_owned()))
+        .collect()
+}
+
 /// A description without what we never negotiate, applied to those we make and those we are sent:
+/// pictures that are not [`free`];
 /// the loudness of each packet, which travels outside every encryption and tells whoever carries the call who speaks;
 /// and a bitrate of sound that follows what is said, which tells it too.
 fn private(sdp: &str) -> String {
-    sdp.lines()
+    let lines: Vec<&str> = sdp.lines().collect();
+    lines
+        .chunk_by(|_, next| !next.starts_with("m="))
+        .flat_map(free)
         .filter(|line| !(line.starts_with("a=extmap:") && line.ends_with(":ssrc-audio-level")))
         .map(|line| {
             // Only Opus knows this parameter.
@@ -271,7 +321,10 @@ fn private(sdp: &str) -> String {
         .collect()
 }
 
-fn described(sdp: &str, kind: SdpType) -> Result<SessionDescription, Error> {
+/// [`private`]; in tests it may be what an app from before did.
+type Describes = fn(&str) -> String;
+
+fn described(private: Describes, sdp: &str, kind: SdpType) -> Result<SessionDescription, Error> {
     SessionDescription::parse(&private(sdp), kind)
         .map_err(|_| Error::Failed("unreadable call signal".into()))
 }
@@ -476,6 +529,7 @@ impl Drop for Peer {
 }
 
 struct Mesh {
+    private: Describes,
     factory: PeerConnectionFactory,
     frames: Frames,
     rtc: RtcConfiguration,
@@ -718,9 +772,9 @@ impl Mesh {
             .create_offer(options)
             .await
             .map_err(failed)?;
-        let sdp = private(&offer.to_string());
+        let sdp = (self.private)(&offer.to_string());
         peer.connection
-            .set_local_description(described(&sdp, SdpType::Offer)?)
+            .set_local_description(described(self.private, &sdp, SdpType::Offer)?)
             .await
             .map_err(failed)?;
         self.signal(id, Signal::Offer(sdp));
@@ -758,9 +812,9 @@ impl Mesh {
                 .create_answer(AnswerOptions::default())
                 .await
                 .map_err(failed)?;
-            let sdp = private(&answer.to_string());
+            let sdp = (self.private)(&answer.to_string());
             peer.connection
-                .set_local_description(described(&sdp, SdpType::Answer)?)
+                .set_local_description(described(self.private, &sdp, SdpType::Answer)?)
                 .await
                 .map_err(failed)?;
             self.signal(&id, Signal::Answer(sdp));
@@ -1099,6 +1153,7 @@ struct Backing {
     run: capture::Run,
     /// False only in tests.
     encrypts: bool,
+    private: Describes,
     open: OpenDevice,
     record: Record,
     /// Made inside the engine's runtime. A stand-in makes sound only while the flag says it records.
@@ -1109,6 +1164,7 @@ struct Backing {
 const REAL: Backing = Backing {
     run: capture::real,
     encrypts: true,
+    private,
     // The system's microphone and speakers, with libwebrtc's echo cancellation. Until they are opened here, libwebrtc
     // plays and records nothing, and connecting waits for neither.
     open: |factory, kind, chosen| {
@@ -1151,6 +1207,7 @@ const REAL: Backing = Backing {
 const SYNTHETIC: Backing = Backing {
     run: crate::synthetic::pictures,
     encrypts: true,
+    private,
     open: |_, _, _| true,
     record: |_, _| true,
     microphone: |factory, recording| {
@@ -1165,6 +1222,7 @@ const SYNTHETIC: Backing = Backing {
 };
 
 struct Engine {
+    private: Describes,
     devices: fn(&PeerConnectionFactory) -> Devices,
     factory: PeerConnectionFactory,
     commands: UnboundedSender<Command>,
@@ -1187,6 +1245,31 @@ pub fn synthetic(config: MediaConfig) -> Result<Box<dyn CallMedia>, Error> {
 #[cfg(any(test, feature = "synthetic"))]
 pub fn synthetic_with(config: MediaConfig, ask: Ask) -> Result<Box<dyn CallMedia>, Error> {
     start(config, SYNTHETIC, ask)
+}
+
+/// [`synthetic`] as an app from before codecs were chosen: what libwebrtc offers by itself, with H.264 put first.
+#[cfg(test)]
+pub(crate) fn older(config: MediaConfig) -> Result<Box<dyn CallMedia>, Error> {
+    fn h264_first(sdp: &str) -> String {
+        let h264: Vec<&str> = sdp
+            .lines()
+            .filter_map(|l| l.strip_prefix("a=rtpmap:")?.strip_suffix(" H264/90000"))
+            .collect();
+        sdp.lines()
+            .map(|line| {
+                let mut words: Vec<&str> = line.split(' ').collect();
+                if line.starts_with("m=video ") {
+                    words[3..].sort_by_key(|payload| !h264.contains(payload));
+                }
+                words.join(" ") + "\r\n"
+            })
+            .collect()
+    }
+    let older = Backing {
+        private: h264_first,
+        ..SYNTHETIC
+    };
+    start(config, older, Arc::new(|_| true))
 }
 
 /// [`synthetic`] without frame encryption, as an engine that doesn't know it would be.
@@ -1262,6 +1345,7 @@ fn start(config: MediaConfig, backing: Backing, ask: Ask) -> Result<Box<dyn Call
     };
     let plan = load.plan(0, caps);
     let mesh = Mesh {
+        private: backing.private,
         frames: Frames::new(factory.clone(), backing.encrypts),
         factory: factory.clone(),
         rtc,
@@ -1291,6 +1375,7 @@ fn start(config: MediaConfig, backing: Backing, ask: Ask) -> Result<Box<dyn Call
         .spawn(move || runtime.block_on(mesh.run(inbox)))
         .map_err(|e| Error::Failed(e.to_string()))?;
     Ok(Box::new(Engine {
+        private: backing.private,
         devices: backing.devices,
         factory,
         commands,
@@ -1335,8 +1420,12 @@ impl CallMedia for Engine {
         self.send(match signal {
             Signal::Restart => Command::Restart(peer),
             Signal::Watching { camera, screen } => Command::Shown(peer, [camera, screen]),
-            Signal::Offer(sdp) => Command::Description(peer, described(&sdp, SdpType::Offer)?),
-            Signal::Answer(sdp) => Command::Description(peer, described(&sdp, SdpType::Answer)?),
+            Signal::Offer(sdp) => {
+                Command::Description(peer, described(self.private, &sdp, SdpType::Offer)?)
+            }
+            Signal::Answer(sdp) => {
+                Command::Description(peer, described(self.private, &sdp, SdpType::Answer)?)
+            }
             Signal::Candidate {
                 candidate,
                 sdp_mid,
@@ -1476,6 +1565,40 @@ mod tests {
                       a=fmtp:111 minptime=10;useinbandfec=1;cbr=1\r\na=fmtp:97 apt=96\r\n";
         assert_eq!(private(sent), wanted);
         assert_eq!(private(wanted), wanted);
+    }
+
+    #[test]
+    fn a_description_names_only_free_pictures() {
+        // Each row: what is offered, and what of it is left.
+        for (name, sent, wanted) in [
+            (
+                "patented first",
+                "m=audio 9 RTP 111 8\r\na=rtpmap:111 opus/48000/2\r\na=rtpmap:8 PCMA/8000\r\n\
+                 m=video 9 RTP 103 104 49 50 45 98 96 97 119 120 121 47\r\nc=IN IP4 0.0.0.0\r\n\
+                 a=rtpmap:103 H264/90000\r\na=rtcp-fb:103 nack\r\na=fmtp:103 packetization-mode=1\r\n\
+                 a=rtpmap:104 rtx/90000\r\na=fmtp:104 apt=103\r\na=rtpmap:49 H265/90000\r\n\
+                 a=rtpmap:50 rtx/90000\r\na=fmtp:50 apt=49\r\na=rtpmap:45 AV1/90000\r\n\
+                 a=rtpmap:98 VP9/90000\r\na=rtpmap:96 VP8/90000\r\na=rtcp-fb:96 nack\r\n\
+                 a=rtpmap:97 rtx/90000\r\na=fmtp:97 apt=96\r\na=rtpmap:119 red/90000\r\n\
+                 a=rtpmap:120 rtx/90000\r\na=fmtp:120 apt=119\r\na=rtpmap:121 ulpfec/90000\r\n\
+                 a=rtpmap:47 flexfec-03/90000\r\na=rtcp-fb:* transport-cc\r\n",
+                "m=audio 9 RTP 111 8\r\na=rtpmap:111 opus/48000/2\r\na=rtpmap:8 PCMA/8000\r\n\
+                 m=video 9 RTP 96 97 98 45 119 120 121 47\r\nc=IN IP4 0.0.0.0\r\n\
+                 a=rtpmap:45 AV1/90000\r\n\
+                 a=rtpmap:98 VP9/90000\r\na=rtpmap:96 VP8/90000\r\na=rtcp-fb:96 nack\r\n\
+                 a=rtpmap:97 rtx/90000\r\na=fmtp:97 apt=96\r\na=rtpmap:119 red/90000\r\n\
+                 a=rtpmap:120 rtx/90000\r\na=fmtp:120 apt=119\r\na=rtpmap:121 ulpfec/90000\r\n\
+                 a=rtpmap:47 flexfec-03/90000\r\na=rtcp-fb:* transport-cc\r\n",
+            ),
+            (
+                "a format nothing names, and a resend of nothing",
+                "m=video 9 RTP 99 97 96\r\na=rtpmap:96 VP8/90000\r\na=rtpmap:97 rtx/90000\r\n",
+                "m=video 9 RTP 96\r\na=rtpmap:96 VP8/90000\r\n",
+            ),
+        ] {
+            assert_eq!(private(sent), wanted, "{name}");
+            assert_eq!(private(wanted), wanted, "{name}, again");
+        }
     }
 
     #[test]

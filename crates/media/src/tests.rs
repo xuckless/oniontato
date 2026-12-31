@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 
 use crate::{
     Access, Ask, CallMedia, DeviceKind, Error, IceServer, LAST_KEY_OPENS, MediaConfig, MediaEvent,
-    Signal, Source, Watch, engine::clear, save, synthetic, synthetic_with,
+    Signal, Source, Watch,
+    engine::{clear, older},
+    save, synthetic, synthetic_with,
 };
 
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -64,6 +66,29 @@ fn seen(bytes: &[u8]) -> Option<Seen> {
         [..60, ..60, 200..=255] => Some(Seen::Red),
         _ => None,
     }
+}
+
+/// The formats of a description's pictures, in the order it prefers them.
+fn pictures(sdp: &str) -> Vec<&str> {
+    let mut formats = Vec::new();
+    for section in sdp.split("\nm=").filter(|s| s.starts_with("video ")) {
+        let payloads = section.lines().next().unwrap().split(' ').skip(3);
+        formats.extend(payloads.map(|payload| {
+            let key = format!("a=rtpmap:{payload} ");
+            let name = section.lines().find_map(|line| line.strip_prefix(&key));
+            name.expect("a named format").split('/').next().unwrap()
+        }));
+    }
+    formats
+}
+
+/// Both of the connection's pictures are offered or accepted as VP8 before all else, and as nothing patented.
+fn only_free(sdp: &str) {
+    let formats = pictures(sdp);
+    assert_eq!(formats.first(), Some(&"VP8"), "{sdp}");
+    let free = ["VP8", "VP9", "AV1", "rtx", "red", "ulpfec", "flexfec-03"];
+    assert!(formats.iter().all(|f| free.contains(f)), "{formats:?}");
+    assert!(!sdp.contains("H264") && !sdp.contains("H265"), "{sdp}");
 }
 
 type Start<'a> = &'a dyn Fn(MediaConfig) -> Result<Box<dyn CallMedia>, Error>;
@@ -318,6 +343,7 @@ fn two_people_hear_and_see_each_other_within_the_caps() {
         // Sound levels were seen above without it: they are measured on what has been opened.
         assert!(!sdp.contains("ssrc-audio-level"), "{sdp}");
         assert!(sdp.contains("cbr=1"), "{sdp}");
+        only_free(sdp);
     }
     mesh.all(|engine| engine.set_screen(true).unwrap());
     mesh.until(&[0, 1], &[Fact::Screen(Seen::Green)]);
@@ -339,6 +365,35 @@ fn two_people_hear_and_see_each_other_within_the_caps() {
     mesh.until(&[1], &[]);
     let until = Instant::now() + PATIENCE;
     while mesh.carry(until).expect("the other camera") != (0, 1, Fact::Camera(Seen::Red)) {}
+}
+
+/// An app from before offers and accepts H.264, and puts it first: whichever side it is on, pictures still go both ways.
+#[test]
+fn an_app_that_offers_h264_first_still_gets_a_picture() {
+    // Each row: who is the older one. 0 offers.
+    for (name, starts, old) in [
+        ("it offers", [&older as Start, &synthetic], 0),
+        ("it answers", [&synthetic, &older], 1),
+    ] {
+        let mut mesh = Mesh::of(&starts, MediaConfig::default());
+        mesh.speak();
+        mesh.until(&[0, 1], &[Fact::Camera(Seen::Blue)]);
+        let first = |of: fn(&Signal) -> Option<&String>| mesh.signals.iter().find_map(of).unwrap();
+        let offer = first(|s| match s {
+            Signal::Offer(sdp) => Some(sdp),
+            _ => None,
+        });
+        let answer = first(|s| match s {
+            Signal::Answer(sdp) => Some(sdp),
+            _ => None,
+        });
+        let theirs = [offer, answer][old];
+        only_free([offer, answer][1 - old]);
+        // It did offer it: a library without H.264 has nothing to show here, and these two lines go with it.
+        if old == 0 {
+            assert_eq!(pictures(theirs)[0], "H264", "{name}: {theirs}");
+        }
+    }
 }
 
 /// Behind an HTTP tunnel the server's call port gets nothing through: whoever can reach each other still does, at once.

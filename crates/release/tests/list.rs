@@ -1,5 +1,7 @@
+use std::fs;
+
 use oniontato_protocol::sign::{Keys, SEED};
-use oniontato_release::{List, Version, sign, verify};
+use oniontato_release::{List, Version, keygen, open_key, sign, verify};
 
 const SUM: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
@@ -105,5 +107,64 @@ fn only_both_halves_over_these_bytes_are_accepted() {
             accepted,
             "{name}"
         );
+    }
+}
+
+#[test]
+fn a_key_file_opens_only_with_its_passphrase() {
+    let folder = tempfile::tempdir().expect("a folder");
+    let path = folder.path().join("release.hybrid");
+    assert!(keygen(&path, b"").is_err(), "an empty passphrase");
+    assert!(!path.exists());
+    let public = keygen(&path, b"a long one").expect("a key");
+    let made = fs::read(&path).expect("the file");
+    assert!(keygen(&path, b"another").is_err(), "never written over");
+    assert_eq!(fs::read(&path).expect("the file"), made);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = fs::metadata(&path).expect("the file").permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    let opened = open_key(&path, b"a long one").expect("opened");
+    assert_eq!(opened.public(), public);
+    let other = folder.path().join("other");
+    let changed = |at: usize| {
+        let mut bytes = made.clone();
+        bytes[at] ^= 1;
+        bytes
+    };
+    for (name, bytes, passphrase, says) in [
+        ("wrong passphrase", made.clone(), "a long on", "passphrase"),
+        (
+            "another version",
+            changed(22),
+            "a long one",
+            "not a release key",
+        ),
+        (
+            "changed inside",
+            changed(made.len() - 1),
+            "a long one",
+            "passphrase",
+        ),
+        (
+            "cut",
+            made[..made.len() - 1].to_vec(),
+            "a long one",
+            "not a release key",
+        ),
+        (
+            "far too big",
+            vec![0; 1 << 20],
+            "a long one",
+            "not a release key",
+        ),
+    ] {
+        fs::write(&other, bytes).expect("written");
+        let problem = open_key(&other, passphrase.as_bytes())
+            .err()
+            .unwrap_or_default();
+        assert!(problem.contains(says), "{name}: {problem:?}");
     }
 }

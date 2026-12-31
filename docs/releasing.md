@@ -22,6 +22,7 @@ and ML-DSA-65).
 
 1. Make both keys, somewhere that is backed up and not in the repository, each with its own passphrase:
 
+       mkdir -m 700 ~/oniontato-keys
        ssh-keygen -t ed25519 -C oniontato-release -f ~/oniontato-keys/release
        cargo run --release -p oniontato-release -- keygen ~/oniontato-keys/release.hybrid
 

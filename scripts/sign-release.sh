@@ -13,9 +13,13 @@ sign_release() {
     [ $# -eq 3 ] || die 'usage: scripts/sign-release.sh <run id> <ssh key file> <hybrid key file>'
     run=$1 ssh_key=$2 hybrid_key=$3
     [ -f "$ssh_key" ] && [ -f "$hybrid_key" ] || die 'a key file is missing.'
+    # This goes on from the repository's folder.
+    case $ssh_key in /*) ;; *) ssh_key=$PWD/$ssh_key ;; esac
+    case $hybrid_key in /*) ;; *) hybrid_key=$PWD/$hybrid_key ;; esac
     cd "$(dirname "$0")/.."
 
     work=$(mktemp -d)
+    # The tool turns echo off while it asks; an interrupt must not leave it off.
     trap 'stty echo 2>/dev/null || true; rm -rf "$work"' EXIT
     trap 'exit 1' INT TERM HUP
     mkdir "$work/draft" "$work/published"
@@ -60,13 +64,7 @@ sign_release() {
     "$tool" list "$version" "$(date -u +%Y-%m-%d)" "$work"/draft/* >"$list"
 
     ssh-keygen -q -Y sign -n oniontato-release -f "$ssh_key" "$list"
-    printf 'Passphrase of the post-quantum key: '
-    stty -echo 2>/dev/null || true
-    read -r passphrase
-    stty echo 2>/dev/null || true
-    printf '\n'
-    printf '%s\n' "$passphrase" | "$tool" sign "$hybrid_key" "$list" "$work/SHA256SUMS.hybrid"
-    passphrase=''
+    "$tool" sign "$hybrid_key" "$list" "$work/SHA256SUMS.hybrid"
 
     # Installed copies hold the keys of the release before this one, so it is those that must accept it. In the first
     # release ever, there is only this one's own installer.

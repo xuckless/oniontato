@@ -162,6 +162,7 @@ pub async fn link_offer(app: &Arc<App>, s: &Session, req: protocol::LinkOffer) -
                     last_seen_at: now,
                     current: false,
                     pending,
+                    recovery: false,
                 },
             ))
         })

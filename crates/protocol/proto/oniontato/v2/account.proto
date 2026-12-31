@@ -86,6 +86,7 @@ message Member {
   bool suspended = 10;
   bytes custom_role_id = 11;  // adds to `role`; empty: none
   int64 leaves_at = 12;       // guests; 0: stays
+  bool kit_used = 13;         // only while suspended: a recovery kit was used, so restoring lets its holder back in
 }
 message ListMembers {
   string query = 1;            // empty: everyone visible
@@ -146,6 +147,7 @@ message Device {
   int64 last_seen_at = 5;
   bool current = 6;
   bool pending = 7;           // an admin has yet to approve it
+  bool recovery = 8;          // it came with a recovery kit
 }
 message ListDevices {}
 message Devices { repeated Device devices = 1; }

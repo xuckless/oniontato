@@ -44,16 +44,19 @@ pub(crate) const PING: Duration = Duration::from_secs(20);
 const SILENCE: Duration = Duration::from_secs(30);
 const MAX_BACKOFF: u64 = 30;
 const FAREWELL_BACKOFF: u64 = 3600;
-/// Trying again by itself can't help with these.
-const FINAL: [ErrorCode; 4] = [
+/// Trying again by itself can't help with these. Being rate limited is none of them.
+const FINAL: [ErrorCode; 6] = [
     ErrorCode::Unauthenticated,
     ErrorCode::Forbidden,
     ErrorCode::Version,
     ErrorCode::BadSignature,
+    ErrorCode::Policy,
+    ErrorCode::Recovery,
 ];
 
 /// The server has nothing left to sign out.
-const GONE: [ErrorCode; 3] = [
+const GONE: [ErrorCode; 4] = [
+    ErrorCode::Recovery,
     ErrorCode::Unauthenticated,
     ErrorCode::Forbidden,
     ErrorCode::BadSignature,
@@ -403,6 +406,33 @@ async fn sign_in(
             Err(error) => return Err(error),
         }
     }
+    // A device out of a recovery kit that hasn't had a session yet asks to be let in. One the server knows already (it
+    // waits for an admin, or the app stopped just after) signs in as any other. Asked first, so that a try the server
+    // puts off counts as no failed sign-in.
+    if let Some(recovering) = &facts.recovery {
+        let proof = core
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .recovery(
+                &greeted.challenge,
+                &greeted.client_nonce,
+                recovering.replace_devices,
+            )?;
+        let recover = protocol::Recover {
+            device_name: recovering.device_name.clone(),
+            platform: protocol::Platform::Desktop as i32,
+            client_version: client_version.clone(),
+            ..proof
+        };
+        match greeted
+            .socket
+            .call(client_frame::Body::Recover(recover))
+            .await
+        {
+            Err(error) if error.code() == Some(ErrorCode::Conflict) => {}
+            answer => return session_of(answer?),
+        }
+    }
     let signature = core
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -412,11 +442,16 @@ async fn sign_in(
         signature: signature.into(),
         client_version,
     };
-    match greeted
+    let answer = greeted
         .socket
         .call(client_frame::Body::Authenticate(authenticate))
-        .await?
-    {
+        .await?;
+    session_of(answer)
+}
+
+/// What a sign-in was answered with. None: an admin has yet to let this device in.
+fn session_of(answer: server_frame::Body) -> Result<Option<protocol::Session>, Error> {
+    match answer {
         server_frame::Body::JoinPending(_) => Ok(None),
         body => reply!(body, Session).map(Some),
     }
@@ -441,6 +476,7 @@ impl Farewell {
                 org_name: String::new(),
                 org_icon: Vec::new(),
                 policy: Vec::new(),
+                recovery: None,
                 ..facts
             },
             records: ctx
@@ -597,10 +633,15 @@ impl Link {
         let session = loop {
             match sign_in(&self.facts, &self.core, &mut greeted).await? {
                 Some(session) => break session,
-                None => self.decided(&mut greeted.socket, wire).await?,
+                // From here it is a device that waits, like any.
+                None => {
+                    self.facts.recovery = None;
+                    self.decided(&mut greeted.socket, wire).await?;
+                }
             }
         };
         self.facts.token.clone_from(&session.token);
+        self.facts.recovery = None;
         self.facts.learn(&session.addresses);
         wire.live.send_replace(Some(Live {
             address: greeted.address.clone(),
@@ -639,6 +680,10 @@ impl Link {
                             reply => drop(to.send(reply)),
                         }
                     } else if let Some(body) = frame.body.filter(|_| frame.request_id == 0) {
+                        // Pushed only to say why this device is being signed out.
+                        if let server_frame::Body::Error(why) = body {
+                            return Err(Error::Server(why));
+                        }
                         if matches!(body, server_frame::Body::DeviceRevoked(_)) {
                             return Err(Error::Invalid("This device was signed out of the org."));
                         }

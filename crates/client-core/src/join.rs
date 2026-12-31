@@ -47,6 +47,14 @@ pub(crate) struct Facts {
     pub policy: Vec<u8>,
     /// The wire `ServerKeeps`.
     pub keeps: Vec<u8>,
+    /// Until this device's first session: it came from a recovery kit, and asks to be let in with that proof.
+    pub recovery: Option<Recovering>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Recovering {
+    pub replace_devices: bool,
+    pub device_name: String,
 }
 
 impl Facts {
@@ -494,6 +502,7 @@ pub(crate) async fn connected(
 ) -> Result<(), Error> {
     let mut facts = Facts::load(&ctx.db)?;
     facts.token = session.token;
+    let recovered = facts.recovery.take().is_some();
     facts.set_org(challenge.org.as_ref());
     facts.keeps = session.keeps.unwrap_or_default().encode_to_vec();
     facts.learn(&session.addresses);
@@ -509,6 +518,10 @@ pub(crate) async fn connected(
     features::signed_in(ctx, conversations::role(me.role)).await?;
 
     conversations::fetch_members(ctx).await?;
+    // For the person to sign out, at the end of the recovery, the ones that shouldn't be there.
+    if recovered {
+        features::devices(ctx).await?;
+    }
     conversations::sync(ctx).await?;
     conversations::catch_up(ctx).await?;
     messages::flush(ctx).await

@@ -144,7 +144,7 @@ pub async fn list_devices(app: &Arc<App>, s: &Session, _req: protocol::ListDevic
         .db
         .read(move |c| {
             let mut statement = c.prepare(
-                "SELECT id, name, platform, created_at, last_seen_at FROM devices
+                "SELECT id, name, platform, created_at, last_seen_at, recovered_at IS NOT NULL FROM devices
                  WHERE user_id = ?1 AND revoked_at IS NULL ORDER BY created_at, id",
             )?;
             let rows = statement.query_map([user], |row| {
@@ -157,6 +157,7 @@ pub async fn list_devices(app: &Arc<App>, s: &Session, _req: protocol::ListDevic
                     last_seen_at: row.get(4)?,
                     current: id == current,
                     pending: false,
+                    recovery: row.get(5)?,
                 })
             })?;
             let mut devices = rows.collect::<Result<Vec<_>, _>>()?;

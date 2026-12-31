@@ -95,6 +95,7 @@ impl StoredMember {
             online: wire.online,
             last_seen_at: wire.last_seen_at,
             suspended: wire.suspended,
+            kit_used: wire.kit_used,
             custom_role: Id::from_slice(&wire.custom_role_id),
             leaves_at: (wire.leaves_at > 0).then_some(wire.leaves_at),
             blocked: self.blocked,
@@ -700,6 +701,7 @@ pub(crate) async fn devices(ctx: &Ctx, id: Id) -> Result<protocol::ConversationD
     }
     drop(listed);
     list.former = former;
+    note_recovered(ctx, id, me, &list.devices)?;
     // Only now: the certs are checked against these account keys.
     ctx.crypto(|core| core.set_devices(id.0, &list.devices))?;
     for device in list.devices.iter().chain(&list.former) {
@@ -708,6 +710,33 @@ pub(crate) async fn devices(ctx: &Ctx, id: Id) -> Result<protocol::ConversationD
             .write(Table::Devices, &cert.device_id, 0, &device.user_id)?;
     }
     Ok(list)
+}
+
+/// Says in a direct conversation, once, that the other person, whose safety number was compared, is on a device that
+/// came with a recovery kit: by the server's word.
+fn note_recovered(ctx: &Ctx, id: Id, me: Id, devices: &[MemberDevice]) -> Result<(), Error> {
+    if Chat::load(&ctx.db, id)?.wire().kind() != protocol::ConversationKind::Direct {
+        return Ok(());
+    }
+    for device in devices
+        .iter()
+        .filter(|d| d.recovery && d.user_id[..] != me.0)
+    {
+        let Some(cert) = &device.device else { continue };
+        let key = [b"recovered".as_slice(), &cert.device_id].concat();
+        let verified = stored_member(&ctx.db, &device.user_id)?.filter(|stored| stored.verified);
+        if let Some(member) = verified.and_then(|stored| stored.view())
+            && ctx.db.read(Table::Extra, &key)?.is_none()
+        {
+            let words = format!(
+                "{} signed in on a new device with a recovery kit",
+                member.display_name
+            );
+            messages::note(ctx, id, member.id, words)?;
+            ctx.db.write(Table::Extra, &key, 0, &[])?;
+        }
+    }
+    Ok(())
 }
 
 /// Sends the stored commit and settles it. Without an answer it stays stored, and is sent again before anything else

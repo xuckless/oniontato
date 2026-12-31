@@ -505,6 +505,7 @@ pub fn administered(page: OrgPage) -> AppState {
             display_name: "Moss".into(),
             device_name: "Laptop".into(),
             created_at: 0,
+            recovery: false,
         }];
         a.org_icon = Some(vec![0].into());
         let policy = Arc::make_mut(&mut a.policy);

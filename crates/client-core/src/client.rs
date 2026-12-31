@@ -10,7 +10,7 @@ use std::{
 };
 
 use futures::{Stream, StreamExt};
-use oniontato_crypto::Core;
+use oniontato_crypto::{Core, KitAccount};
 use oniontato_media::{CallMedia, MediaConfig, MediaEvent};
 use oniontato_protocol::{self as protocol, client_frame, server_frame};
 use tokio::{
@@ -29,7 +29,10 @@ use crate::{
     features, join, lock, messages,
     net::{Conn, Farewell, Link},
     reducer,
-    state::{self, AppState, Connection, Join, LocalSettings, Lock, OrgPage, Privacy, Route},
+    state::{
+        self, AppState, Connection, Join, KitStatus, KitStep, LocalSettings, Lock, OrgPage,
+        Privacy, Route,
+    },
 };
 
 const TYPING_SHOWS: Duration = Duration::from_secs(6);
@@ -156,6 +159,8 @@ struct Engine {
     kept: BTreeMap<AccountId, (Db, Arc<Mutex<Core>>)>,
     /// The join or link under way.
     attempt: Option<AbortHandle>,
+    /// The recovery kit being made or used.
+    kit: features::recovery::Held,
 }
 
 async fn run(
@@ -195,6 +200,7 @@ async fn run(
         order: Vec::new(),
         kept: BTreeMap::new(),
         attempt: None,
+        kit: Default::default(),
     };
     if let Err(error) = engine.load() {
         engine.emit.problem(error);
@@ -207,11 +213,17 @@ async fn run(
                     engine.emit.problem(why);
                     continue;
                 }
-                let asked = engine.publish.borrow().link.clone();
+                let (asked, kit) = {
+                    let state = engine.publish.borrow();
+                    (state.link.clone(), state.kit.clone())
+                };
                 engine
                     .publish
                     .send_modify(|s| reducer::act(Arc::make_mut(s), &action));
                 if let Err(error) = engine.effect(action, asked).await {
+                    engine.emit.problem(error);
+                }
+                if let Err(error) = engine.keep_kit_status(&kit) {
                     engine.emit.problem(error);
                 }
             }
@@ -272,6 +284,7 @@ impl Engine {
             settings.call_devices = features::calls::chosen(&chosen)?;
         }
         self.apply(Event::Settings(settings));
+        self.apply(Event::Kit(features::recovery::status(&self.local)?));
         let order = self
             .local
             .read(Table::Meta, b"accounts")?
@@ -548,6 +561,12 @@ impl Engine {
                     });
                 }
             }
+            Action::MakeKit
+            | Action::SaveKit { .. }
+            | Action::OpenKit { .. }
+            | Action::Restore { .. } => self.kit_effect(action)?,
+            Action::CloseKit => self.kit = Default::default(),
+            Action::PostponeKit | Action::RefuseKit => {}
             Action::SetPin { old, new } => {
                 let lock = lock::set(&self.local, &old, &new)?;
                 self.apply(Event::Lock(lock));
@@ -559,6 +578,7 @@ impl Engine {
                 for running in std::mem::take(&mut self.accounts).into_values() {
                     Self::stop(running).await;
                 }
+                self.kit = Default::default();
                 // Its idle connections close with it.
                 self.http = crate::trust::http();
             }
@@ -585,6 +605,108 @@ impl Engine {
             }
             Action::Org(account, action) => self.job(account, action),
         }
+        Ok(())
+    }
+
+    fn keep_kit_status(&self, before: &KitStatus) -> Result<(), Error> {
+        let now = self.publish.borrow().kit.clone();
+        match now == *before {
+            true => Ok(()),
+            false => features::recovery::keep_status(&self.local, &now),
+        }
+    }
+
+    /// Making and using a recovery kit.
+    fn kit_effect(&mut self, action: Action) -> Result<(), Error> {
+        use features::recovery::{self, Held};
+        match action {
+            Action::MakeKit => {
+                let kept = self.accounts.iter();
+                let kept = kept.filter(|(id, _)| !self.kept.contains_key(id));
+                self.kit = recovery::make(kept.map(|(_, running)| &running.ctx))?;
+                if let Held::Made { code, ask, .. } = &self.kit {
+                    let (code, ask) = (code.clone(), *ask);
+                    self.apply(Event::KitStep(KitStep::Showing { code, ask }));
+                }
+            }
+            Action::SaveKit { typed, path } => {
+                let saved = recovery::save(&self.kit, &typed, &path)?;
+                self.kit = Held::Nothing;
+                self.apply(Event::Kit(saved));
+                self.apply(Event::KitStep(KitStep::Idle));
+                self.emit.send(Event::Notice {
+                    text: "Your recovery kit is saved. Keep the file and the code apart."
+                        .to_owned(),
+                    problem: false,
+                });
+            }
+            Action::OpenKit { path, code } => {
+                let entries = recovery::open(&path, &code)?;
+                let orgs = recovery::listed(&entries, |entry| self.has_org(entry));
+                self.kit = Held::Opened(entries);
+                self.apply(Event::KitStep(KitStep::Opened { orgs }));
+            }
+            Action::Restore { sign_out_others } => self.restore(sign_out_others)?,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Whether an account here is in the entry's org. One the server turned away doesn't count: it is why a kit is
+    /// used.
+    fn has_org(&self, entry: &KitAccount) -> bool {
+        let state = self.publish.borrow();
+        self.accounts.iter().any(|(id, running)| {
+            let refused = state
+                .accounts
+                .iter()
+                .any(|a| a.id == *id && matches!(a.connection, Connection::Refused { .. }));
+            !refused
+                && join::Facts::load(&running.ctx.db).is_ok_and(|facts| {
+                    facts.server_key == entry.server_id && facts.org == entry.org
+                })
+        })
+    }
+
+    fn restore(&mut self, sign_out_others: bool) -> Result<(), Error> {
+        use features::recovery::{self, Held};
+        let Held::Opened(entries) = std::mem::take(&mut self.kit) else {
+            return Err(Error::Invalid("Open a recovery kit first."));
+        };
+        let device_name = self.publish.borrow().settings.device_name.clone();
+        let mut restored = Vec::new();
+        for entry in &entries {
+            // Also one a kit holds twice.
+            if self.has_org(entry) {
+                self.emit.send(Event::Notice {
+                    text: format!("You are already in {}.", recovery::org_name(entry)),
+                    problem: false,
+                });
+                continue;
+            }
+            let brought = recovery::restore(
+                &self.config.data_dir,
+                &self.config.storage_key,
+                entry,
+                sign_out_others,
+                device_name.clone(),
+            )
+            .and_then(|joined| {
+                restored.push(joined.account);
+                self.add(joined)
+            });
+            // One org's trouble holds up no other.
+            if let Err(error) = brought {
+                self.emit.problem(error);
+            }
+        }
+        if restored.is_empty() {
+            self.apply(Event::KitStep(KitStep::Idle));
+            return Ok(());
+        }
+        // The kit just used holds these: no need to ask for one.
+        self.apply(Event::Kit(KitStatus::Saved(restored.clone())));
+        self.apply(Event::KitStep(KitStep::Restored { accounts: restored }));
         Ok(())
     }
 

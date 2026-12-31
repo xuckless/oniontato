@@ -156,7 +156,8 @@ pub(crate) fn waits(c: &Connection, device: &[u8; 32]) -> Result<bool, Error> {
 /// The member's devices that wait: id, name, platform and since when.
 pub(crate) fn devices_of(c: &Connection, user: [u8; 16]) -> Result<Vec<protocol::Device>, Error> {
     let mut statement = c.prepare(
-        "SELECT device_id, device_name, platform, created_at FROM approvals WHERE user_id = ?1 ORDER BY created_at",
+        "SELECT device_id, device_name, platform, created_at, recovery IS NOT NULL FROM approvals
+         WHERE user_id = ?1 ORDER BY created_at",
     )?;
     let rows = statement.query_map([user], |row| {
         Ok(protocol::Device {
@@ -165,6 +166,7 @@ pub(crate) fn devices_of(c: &Connection, user: [u8; 16]) -> Result<Vec<protocol:
             platform: row.get(2)?,
             created_at: row.get(3)?,
             pending: true,
+            recovery: row.get(4)?,
             ..Default::default()
         })
     })?;

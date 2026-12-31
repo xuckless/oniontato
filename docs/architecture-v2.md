@@ -99,6 +99,8 @@ where they can't reach each other or the level or the org says so. The server is
 - **One UDP port** (`call_port`, 3478 unless changed) has to reach the server, over IPv4. No range of ports.
 - **Relayed media passes only between members of the same call.** It is handed over inside the server: no other port is
   opened and nothing is sent to an address that a client names. Leaving the call closes the way through.
+- **Sound and pictures are encrypted frame by frame** with keys of the conversation's group, on top of WebRTC's own
+  encryption. A frame that doesn't open is dropped. When the group changes, the last key still opens for 5 seconds.
 - **An org reached only through the Oniontato relay has no STUN or TURN.** Its calls connect only where the devices can
   reach each other directly. The relay never carries calls.
 - **What "tell the person captured" can't promise.** The notice is sent by the app of whoever takes the picture. A
@@ -162,6 +164,22 @@ spec/             the open specification  assets/brand
 - An **org-wide switch is deferred**. If it ever comes, it can't cover direct messages with people in other orgs.
 
 With E2EE, a new member or a newly linked device can't read older messages, and the server can't search or scan content.
+
+### Against a quantum computer
+
+Traffic recorded today may be opened by such a computer later. What stands against that:
+
+| What | How it is protected | Holds against it |
+|---|---|---|
+| Messages, reactions and file keys | MLS with X-Wing (ML-KEM-768 and X25519 together) | yes |
+| Linking a device, which carries the account's private key | HPKE with X-Wing | yes |
+| Call sound and pictures | each frame AES-128-GCM under a key from MLS, one for each sending device and epoch, inside WebRTC's DTLS-SRTP (not counted on). The first bytes of a frame, which the codec needs, stay readable | yes, with 128-bit keys |
+| App to server, server to relay, file transfers, dashboard | TLS with X25519MLKEM768 first; a peer that lacks it gets a classical exchange. Only for direct and relay connections: behind a tunnel or proxy that ends TLS, the handshake is the provider's | yes, between Oniontato's own programs |
+| Stored records, files, backups, PIN | 256-bit symmetric keys; Argon2 | yes |
+| Signatures: account, device certificate, server key, sign-in, tunnel, call signals, MLS | Ed25519 | **no** |
+| Certificates of the web's authorities | classical | no, and not ours to change |
+
+A member of a call can derive the other devices' frame keys, so the keys don't say which member sent a frame.
 
 ### What Oniontato answers for, and what it doesn't
 

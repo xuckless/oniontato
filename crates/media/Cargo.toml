@@ -16,6 +16,7 @@ workspace = true
 synthetic = []
 
 [dependencies]
+getrandom.workspace = true
 image.workspace = true
 log.workspace = true
 thiserror.workspace = true

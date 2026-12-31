@@ -490,17 +490,36 @@ impl Core {
 
     /// From the current epoch: both ends of a signal must be in the same one.
     pub fn call_key(&self, conversation: [u8; 16], call_id: [u8; 16]) -> Result<CallKey> {
-        let secret = self
-            .group(conversation)?
-            .export_secret(self.provider.crypto(), context::CALL_EXPORT, &call_id, 32)
+        let (_, key) = self.export(conversation, context::CALL_EXPORT, &call_id)?;
+        Ok(CallKey { key, call_id })
+    }
+
+    /// The key `device_id` encrypts its frames of this call with in the current epoch, which is returned with it. Each
+    /// device's differs, so that no two of them ever use one nonce under one key.
+    pub fn media_key(
+        &self,
+        conversation: [u8; 16],
+        call_id: [u8; 16],
+        device_id: &[u8],
+    ) -> Result<(u64, Zeroizing<[u8; 32]>)> {
+        let of = [&call_id[..], device_id].concat();
+        self.export(conversation, context::MEDIA_EXPORT, &of)
+    }
+
+    fn export(
+        &self,
+        conversation: [u8; 16],
+        label: &str,
+        of: &[u8],
+    ) -> Result<(u64, Zeroizing<[u8; 32]>)> {
+        let group = self.group(conversation)?;
+        let secret = group
+            .export_secret(self.provider.crypto(), label, of, 32)
             .map_err(|_| Error::State("cannot export a call key"))?;
         let key = secret
             .as_slice()
             .try_into()
             .map_err(|_| Error::Crypto("call key length"))?;
-        Ok(CallKey {
-            key: Zeroizing::new(key),
-            call_id,
-        })
+        Ok((group.epoch().as_u64(), Zeroizing::new(key)))
     }
 }

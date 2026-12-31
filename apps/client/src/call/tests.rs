@@ -35,6 +35,9 @@ impl CallMedia for Media {
         Ok(())
     }
     fn remove_peer(&self, _: &[u8]) {}
+    fn set_key(&self, _: Option<&[u8]>, _: u64, _: &[u8; 32]) -> Result<(), Error> {
+        Ok(())
+    }
     fn signal(&self, _: &[u8], _: Signal) -> Result<(), Error> {
         Ok(())
     }

@@ -389,6 +389,9 @@ fn listen(
                         Signal::Offer(sdp) => Sealed::Offer(sdp),
                         Signal::Answer(sdp) => Sealed::Answer(sdp),
                         Signal::Restart => Sealed::Restart(true),
+                        Signal::Watching { camera, screen } => {
+                            Sealed::Watching(protocol::Watching { camera, screen })
+                        }
                         Signal::Candidate {
                             candidate,
                             sdp_mid,
@@ -1318,6 +1321,10 @@ fn take(
         Some(Sealed::Offer(sdp)) => Signal::Offer(sdp),
         Some(Sealed::Answer(sdp)) => Signal::Answer(sdp),
         Some(Sealed::Restart(_)) => Signal::Restart,
+        Some(Sealed::Watching(w)) => Signal::Watching {
+            camera: w.camera,
+            screen: w.screen,
+        },
         Some(Sealed::Candidate(c)) => Signal::Candidate {
             candidate: c.candidate,
             sdp_mid: c.sdp_mid,

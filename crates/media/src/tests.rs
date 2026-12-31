@@ -49,7 +49,11 @@ struct Mesh {
     /// (who, from whom).
     arrived: HashMap<(usize, u8), Arrived>,
     tallest: u32,
-    _watches: Vec<Watch>,
+    /// The newest height of each picture: (who, from whom, the screen's).
+    heights: HashMap<(usize, u8, bool), u32>,
+    /// What is being looked at, by the same.
+    watches: HashMap<(usize, u8, bool), Watch>,
+    frames: Sender<(usize, News)>,
 }
 
 fn seen(bytes: &[u8]) -> Option<Seen> {
@@ -128,38 +132,20 @@ impl Mesh {
     fn apart(starts: &[Start], config: MediaConfig) -> Self {
         let count = starts.len();
         let (sender, news) = channel();
+        // A config that names caps keeps them.
+        let or = |named: u32, small: u32| if named == 0 { small } else { named };
         let config = MediaConfig {
-            max_height: HEIGHT,
-            max_fps: FPS,
+            max_height: or(config.max_height, HEIGHT),
+            max_fps: or(config.max_fps, FPS),
             ..config
         };
         let engines: Vec<_> = (0..count)
             .map(|me| Some(engine(me, starts[me], config.clone(), sender.clone())))
             .collect();
-        let mut watches = Vec::new();
-        for (me, engine) in engines.iter().flatten().enumerate() {
-            for peer in (0..count).filter(|peer| *peer != me) {
-                type Which = (fn(Vec<u8>) -> Source, fn(Seen) -> Fact);
-                let sources: [Which; 2] = [
-                    (Source::PeerCamera, Fact::Camera),
-                    (Source::PeerScreen, Fact::Screen),
-                ];
-                for (source, fact) in sources {
-                    let sender = sender.clone();
-                    let show = move |frame: crate::VideoFrame| {
-                        if let Some(seen) = seen(&frame.bytes) {
-                            let news = News::Frame(fact(seen), peer as u8, frame.height);
-                            let _ = sender.send((me, news));
-                        }
-                    };
-                    watches.push(engine.watch(source(vec![peer as u8]), Box::new(show)));
-                }
-            }
-        }
         for (me, engine) in engines.iter().flatten().enumerate() {
             give_keys(&**engine, me, count);
         }
-        Self {
+        let mut mesh = Self {
             engines,
             news,
             facts: HashSet::new(),
@@ -167,8 +153,35 @@ impl Mesh {
             access: Vec::new(),
             arrived: HashMap::new(),
             tallest: 0,
-            _watches: watches,
+            heights: HashMap::new(),
+            watches: HashMap::new(),
+            frames: sender,
+        };
+        for me in 0..count {
+            for peer in (0..count as u8).filter(|peer| usize::from(*peer) != me) {
+                mesh.look(me, peer, false);
+                mesh.look(me, peer, true);
+            }
         }
+        mesh
+    }
+
+    /// `me` shows `peer`'s camera or screen from now on.
+    fn look(&mut self, me: usize, peer: u8, screen: bool) {
+        type Which = (fn(Vec<u8>) -> Source, fn(Seen) -> Fact);
+        let (source, fact): Which = match screen {
+            false => (Source::PeerCamera, Fact::Camera),
+            true => (Source::PeerScreen, Fact::Screen),
+        };
+        let sender = self.frames.clone();
+        let show = move |frame: crate::VideoFrame| {
+            if let Some(seen) = seen(&frame.bytes) {
+                let news = News::Frame(fact(seen), peer, frame.height);
+                let _ = sender.send((me, news));
+            }
+        };
+        let watch = self.at(me).watch(source(vec![peer]), Box::new(show));
+        self.watches.insert((me, peer, screen), watch);
     }
 
     fn at(&self, who: usize) -> &dyn CallMedia {
@@ -186,6 +199,8 @@ impl Mesh {
         let fact = match news {
             News::Frame(fact, peer, height) => {
                 self.tallest = self.tallest.max(height);
+                let screen = matches!(fact, Fact::Screen(_));
+                self.heights.insert((me, peer, screen), height);
                 Some((me, peer, fact))
             }
             News::Event(MediaEvent::Signal { peer, signal }) => {
@@ -230,6 +245,24 @@ impl Mesh {
         self.facts.clone()
     }
 
+    /// Waits until every camera (or screen) that `who` gets from `of` is `lines` tall, then sees that it stays so.
+    fn keeps(&mut self, who: &[usize], of: &[u8], screen: bool, lines: u32) {
+        let wanted: Vec<_> = who
+            .iter()
+            .flat_map(|me| of.iter().map(move |peer| (*me, *peer, screen)))
+            .filter(|(me, peer, _)| *me != usize::from(*peer))
+            .collect();
+        let are = |mesh: &Self| wanted.iter().all(|at| mesh.heights.get(at) == Some(&lines));
+        let until = Instant::now() + PATIENCE;
+        while !are(self) {
+            assert!(self.carry(until).is_some(), "{lines}: {:?}", self.heights);
+        }
+        let until = Instant::now() + LOOK;
+        while self.carry(until).is_some() {
+            assert!(are(self), "{lines}: {:?}", self.heights);
+        }
+    }
+
     /// Whether `who` got any sound or picture from `of`.
     fn got(facts: &HashSet<(usize, u8, Fact)>, who: usize, of: u8) -> bool {
         facts
@@ -272,6 +305,20 @@ fn two_people_hear_and_see_each_other_within_the_caps() {
     mesh.until(&[0, 1], &[Fact::Heard]);
     mesh.all(|engine| engine.set_camera(true).unwrap());
     mesh.until(&[0, 1], &[Fact::Camera(Seen::Blue)]);
+    let described: Vec<&String> = mesh
+        .signals
+        .iter()
+        .filter_map(|signal| match signal {
+            Signal::Offer(sdp) | Signal::Answer(sdp) => Some(sdp),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(described.len(), 2);
+    for sdp in described {
+        // Sound levels were seen above without it: they are measured on what has been opened.
+        assert!(!sdp.contains("ssrc-audio-level"), "{sdp}");
+        assert!(sdp.contains("cbr=1"), "{sdp}");
+    }
     mesh.all(|engine| engine.set_screen(true).unwrap());
     mesh.until(&[0, 1], &[Fact::Screen(Seen::Green)]);
     // Neither picture ever came under the other's name.
@@ -368,7 +415,7 @@ fn a_hidden_device_offers_no_address() {
         .filter_map(|signal| match signal {
             Signal::Offer(text) | Signal::Answer(text) => Some(&text[..]),
             Signal::Candidate { candidate, .. } => Some(&candidate[..]),
-            Signal::Restart => None,
+            Signal::Restart | Signal::Watching { .. } => None,
         })
         .collect();
     assert_eq!(texts.len(), 2, "an offer, an answer and no candidate");
@@ -381,6 +428,85 @@ fn a_hidden_device_offers_no_address() {
         }
         assert!(!text.contains("IP6"));
     }
+    // And with nothing to relay through, nothing gets to the other: whatever is switched on, and looked at.
+    switch(&mesh, 0, true);
+    let got = arrived(&mut mesh, 1, 0);
+    assert_eq!(got, Arrived::default(), "relayed only, without a relay");
+    assert!(mesh.facts.is_empty(), "{:?}", mesh.facts);
+}
+
+/// What a call of each size sends arrives at that size, and follows people who come and go.
+#[test]
+fn the_picture_follows_how_many_there_are() {
+    let starts: [Start; 6] = [&synthetic; 6];
+    let config = MediaConfig {
+        max_height: 1080,
+        max_fps: 30,
+        ..MediaConfig::default()
+    };
+    let mut mesh = Mesh::apart(&starts, config);
+    mesh.all(|engine| engine.set_camera(true).unwrap());
+    for a in 0..6 {
+        for b in a + 1..6 {
+            mesh.connect(a, b);
+        }
+    }
+    let six = [0, 1, 2, 3, 4, 5];
+    mesh.keeps(&[0, 1, 2, 3, 4, 5], &six, false, 360);
+
+    // The screen keeps its size, and our camera gives up beside it.
+    mesh.at(0).set_screen(true).unwrap();
+    mesh.keeps(&[1, 2, 3, 4, 5], &[0], true, 1080);
+    mesh.keeps(&[1, 2], &[0], false, 180);
+    mesh.at(0).set_screen(false).unwrap();
+    mesh.keeps(&[1, 2], &[0], false, 360);
+
+    for gone in 2..6 {
+        mesh.at(0).remove_peer(&[gone]);
+        mesh.at(1).remove_peer(&[gone]);
+        mesh.engines[usize::from(gone)] = None;
+    }
+    // Two are left to libwebrtc, which climbs in steps: past what a group sends, sooner or later.
+    let until = Instant::now() + 3 * PATIENCE;
+    let pair = [(0, 1, false), (1, 0, false)];
+    while !pair.iter().all(|at| mesh.heights.get(at) > Some(&360)) {
+        assert!(mesh.carry(until).is_some(), "{:?}", mesh.heights);
+    }
+}
+
+#[test]
+fn what_nobody_looks_at_is_not_sent_and_is_back_when_looked_at() {
+    let mut mesh = Mesh::new(2, false);
+    switch(&mesh, 0, true);
+    mesh.until(&[0, 1], &[Fact::Connected]);
+    arriving(&mut mesh, 1, 0);
+    mesh.watches.remove(&(1, 0, false));
+    mesh.watched(SETTLED);
+    let before = arrived(&mut mesh, 1, 0);
+    let after = arrived(&mut mesh, 1, 0);
+    assert_eq!(
+        before[1].2, after[1].2,
+        "the camera: {before:?} then {after:?}"
+    );
+    // The sound and the screen, which is still looked at, go on.
+    assert!(
+        after[0].1 > before[0].1 && after[2].2 > before[2].2,
+        "{before:?} {after:?}"
+    );
+
+    mesh.facts.clear();
+    let looked = Instant::now();
+    mesh.look(1, 0, false);
+    let until = looked + PATIENCE;
+    while !mesh.facts.contains(&(1, 0, Fact::Camera(Seen::Blue))) {
+        assert!(
+            mesh.carry(until).is_some(),
+            "the picture does not come back"
+        );
+    }
+    let back = looked.elapsed();
+    println!("the picture is back after {back:?}");
+    assert!(back < Duration::from_secs(2), "{back:?}");
 }
 
 #[test]

@@ -6,6 +6,7 @@
 mod access;
 mod capture;
 mod engine;
+mod ladder;
 mod save;
 #[cfg(any(test, feature = "synthetic"))]
 mod synthetic;
@@ -51,6 +52,12 @@ pub enum Signal {
     },
     /// Asks the side that offers for a new offer: the path between the two was lost.
     Restart,
+    /// Which of the receiver's pictures the sender shows now: what nobody looks at is not sent. Made and taken by the
+    /// engine, from who [`CallMedia::watch`]es. Never shown to anyone.
+    Watching {
+        camera: bool,
+        screen: bool,
+    },
 }
 
 /// The cameras, microphones, speakers and screens of this computer, by names that are each used once.

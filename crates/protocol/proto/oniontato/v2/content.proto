@@ -70,9 +70,11 @@ message CallSignalContent {
     string reaction = 6;          // an emoji shown for a moment
     Captured captured = 7;        // the sender took a picture of the receiver
     CallEnd gave_up = 9;          // why the sender is about to leave, when nobody chose it
+    Watching watching = 10;       // which of the receiver's pictures the sender shows: the others are not sent
   }
   uint64 sequence = 8;            // rises with each signal a device sends: one played again is dropped
 }
 message IceCandidate { string candidate = 1; string sdp_mid = 2; int32 sdp_m_line_index = 3; }
 message MediaState { bool microphone = 1; bool camera = 2; bool screen = 3; }
 message Captured { bool screen = 1; }  // else the camera
+message Watching { bool camera = 1; bool screen = 2; }  // never shown to anyone

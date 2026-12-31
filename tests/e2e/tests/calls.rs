@@ -162,6 +162,8 @@ enum Did {
     Answer,
     Candidate,
     Restart,
+    /// Which of the camera and the screen the other shows.
+    Watching(bool, bool),
     Microphone(bool),
     Camera(bool),
     Screen(bool),
@@ -271,6 +273,7 @@ impl CallMedia for Engine {
             }
             Signal::Candidate { .. } => self.did(Did::Candidate),
             Signal::Restart => self.did(Did::Restart),
+            Signal::Watching { camera, screen } => self.did(Did::Watching(camera, screen)),
         }
         Ok(())
     }
@@ -766,6 +769,18 @@ async fn tracks_devices_reactions_and_pictures() {
 
     // What the engine says on its own.
     let engine = ann.engines.last();
+    let peer = engine.peer();
+    engine.send(
+        &peer,
+        Signal::Watching {
+            camera: false,
+            screen: true,
+        },
+    );
+    wait("ben's engine told what ann shows", || {
+        ben.engines.last().has(&Did::Watching(false, true))
+    })
+    .await;
     engine.emit(MediaEvent::Stopped {
         source: Source::OwnCamera,
     });
@@ -1503,7 +1518,7 @@ fn candidates(sent: &[Signal]) -> Vec<String> {
                 .map(str::to_owned)
                 .collect(),
             Signal::Candidate { candidate, .. } => vec![candidate.clone()],
-            Signal::Restart => Vec::new(),
+            Signal::Restart | Signal::Watching { .. } => Vec::new(),
         })
         .collect()
 }
@@ -1650,6 +1665,16 @@ async fn real_engines_talk_through_the_relay_and_find_it_again() {
     .await;
     assert!(height <= 180, "{height} lines");
     drop(watch);
+    // Nobody at ben looks any more: ann is told, over the same sealed signals.
+    let looks = |camera: bool| move |signal: &Signal| matches!(signal, Signal::Watching { camera: shown, .. } if *shown == camera);
+    wait("ben saying he looks no more", || {
+        let sent = ben_engine.sent.lock().unwrap();
+        sent.iter()
+            .rev()
+            .find(|s| looks(false)(s) || looks(true)(s))
+            .is_some_and(looks(false))
+    })
+    .await;
 
     let relayed = |when: &str| {
         for reals in &engines {

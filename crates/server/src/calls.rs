@@ -9,7 +9,7 @@ use oniontato_policy::keys;
 use oniontato_protocol::{self as protocol, CallEnd, ConversationKind, Protection, server_frame};
 use rusqlite::Connection;
 
-use crate::app::{App, hex, unhex};
+use crate::app::{App, Registry, hex, unhex};
 use crate::conversations::{self, id16};
 use crate::limits::per_minute;
 use crate::session::Session;
@@ -307,6 +307,33 @@ impl Calls {
             .cloned()
     }
 
+    /// Sends `devices` the call as it stands now; `last` is how it stood when there was cause to tell.
+    fn tell(
+        &self,
+        registry: &Registry,
+        id: [u8; 16],
+        last: &Call,
+        mut devices: Vec<Listener>,
+        out: &[Listener],
+    ) {
+        // Read again under the lock, so that a later change is never overtaken by this one.
+        let active = self.active_calls();
+        let call = active.get(&id).unwrap_or_else(|| {
+            // It ended meanwhile, and its end is told to every device of the conversation: `last` would undo that
+            // there. Only those put out of the call are not reached by it.
+            if !matches!(last.stage, Stage::Ended { .. }) {
+                devices.retain(|device| out.contains(device));
+            }
+            last
+        });
+        for device in devices {
+            registry.push_device(
+                &device.0,
+                server_frame::Body::Call(call.wire(id, device, self.relay.get())),
+            );
+        }
+    }
+
     /// Applies an event, and forgets the call if that ended it. The call as it now is, if it changed.
     fn apply(&self, id: [u8; 16], event: Event, now: i64) -> Option<Call> {
         let mut active = self.active_calls();
@@ -340,18 +367,10 @@ fn listeners(c: &Connection, conversation: [u8; 16]) -> Result<Vec<Listener>, Er
 async fn announce(app: &App, id: [u8; 16], last: Call, out: Vec<Listener>) -> Result<(), Error> {
     let conversation = last.conversation;
     let mut devices = app.db.read(move |c| listeners(c, conversation)).await?;
-    devices.extend(out);
+    devices.extend(out.iter().copied());
     devices.sort_unstable();
     devices.dedup();
-    // Read again under the lock, so that a later change is never overtaken by this one.
-    let active = app.calls.active_calls();
-    let call = active.get(&id).unwrap_or(&last);
-    for device in devices {
-        app.registry.push_device(
-            &device.0,
-            server_frame::Body::Call(call.wire(id, device, app.calls.relay.get())),
-        );
-    }
+    app.calls.tell(&app.registry, id, &last, devices, &out);
     Ok(())
 }
 
@@ -373,10 +392,7 @@ pub(crate) async fn greet(app: &App, s: &Session) -> Result<(), Error> {
             .await?
             .contains(&me)
         {
-            app.registry.push_device(
-                &s.device,
-                server_frame::Body::Call(call.wire(id, me, app.calls.relay.get())),
-            );
+            app.calls.tell(&app.registry, id, &call, vec![me], &[]);
         }
     }
     Ok(())
@@ -638,6 +654,7 @@ impl Calls {
 mod tests {
     use super::*;
     use ConversationKind::{Channel, Direct, Group};
+    use tokio::sync::mpsc;
 
     const LONGEST: i64 = 600_000;
 
@@ -703,6 +720,31 @@ mod tests {
                 answered_at.map_or("missed", |_| "ended"),
                 note_by.map_or(0, |device| device[0])
             ),
+        }
+    }
+
+    /// What is told of a call is read from the database first: the call may have ended meanwhile, and every
+    /// device has been told so. A device must not then hear that it still goes on.
+    #[test]
+    fn a_call_that_has_ended_is_never_told_of_as_running() {
+        let (calls, registry) = (Calls::default(), Registry::default());
+        let (id, device) = ([1; 16], [2; 32]);
+        calls.with(id, 1_000_000, &[device]);
+        let running = calls.active_calls()[&id].clone();
+        // A device of the conversation, and one that was put out of the call.
+        let (member, put_out) = (([3; 32], [3; 16]), ([4; 32], [4; 16]));
+        let mut queues = [member, put_out].map(|(device, user)| {
+            let (tx, queue) = mpsc::channel(8);
+            registry.add([0; 16], user, device, tx);
+            queue
+        });
+        for (ended, heard) in [(false, [true, true]), (true, [false, true])] {
+            if ended {
+                calls.drop_out(id, device);
+            }
+            calls.tell(&registry, id, &running, vec![member, put_out], &[put_out]);
+            let got = queues.each_mut().map(|queue| queue.try_recv().is_ok());
+            assert_eq!(got, heard, "ended: {ended}");
         }
     }
 

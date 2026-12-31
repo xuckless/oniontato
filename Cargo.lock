@@ -6432,6 +6432,7 @@ dependencies = [
 name = "oniontato-tunnel"
 version = "0.2.0"
 dependencies = [
+ "aws-lc-rs",
  "getrandom 0.2.17",
  "log",
  "oniontato-protocol",

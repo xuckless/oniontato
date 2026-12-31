@@ -4,6 +4,7 @@
 use std::future::{Future, poll_fn};
 use std::io;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -33,6 +34,39 @@ pub fn transport(idle: Duration, streams: u32) -> quinn::TransportConfig {
         .max_concurrent_uni_streams(0_u8.into())
         .datagram_receive_buffer_size(None);
     transport
+}
+
+/// What a QUIC endpoint that takes connections is told. `secret` is kept across restarts: with it, one that lost a
+/// connection to a restart can still say so, by a stateless reset.
+pub fn endpoint_config(secret: &[u8; 32]) -> quinn::EndpointConfig {
+    let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, secret);
+    let mut config = quinn::EndpointConfig::new(Arc::new(key));
+    config.cid_generator(|| Box::new(Ids));
+    config
+}
+
+/// Connection ids nothing is read into. The default ones are checked with a key of this run alone, so a restarted
+/// server would drop what is still sent to the one before, instead of answering that it doesn't know it.
+struct Ids;
+
+/// The length of those.
+const ID: usize = 8;
+
+impl quinn::ConnectionIdGenerator for Ids {
+    fn generate_cid(&mut self) -> quinn::ConnectionId {
+        let mut id = [0; ID];
+        // The system's randomness doesn't fail; were it to, the id would only be refused as taken.
+        let _ = aws_lc_rs::rand::fill(&mut id);
+        quinn::ConnectionId::new(&id)
+    }
+
+    fn cid_len(&self) -> usize {
+        ID
+    }
+
+    fn cid_lifetime(&self) -> Option<Duration> {
+        None
+    }
 }
 
 /// One QUIC stream in both directions.

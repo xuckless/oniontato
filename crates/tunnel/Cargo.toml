@@ -13,6 +13,7 @@ workspace = true
 
 [dependencies]
 oniontato-protocol.workspace = true
+aws-lc-rs.workspace = true
 getrandom.workspace = true
 log.workspace = true
 quinn.workspace = true

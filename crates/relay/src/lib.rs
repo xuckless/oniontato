@@ -189,30 +189,6 @@ struct Tunnel {
     traffic: Traffic,
 }
 
-/// Connection ids nothing is read into. The default ones are checked with a key of this run alone, so a restarted relay
-/// would drop what a home server still sends to the one before, instead of answering that it doesn't know it.
-struct Ids;
-
-impl quinn::ConnectionIdGenerator for Ids {
-    fn generate_cid(&mut self) -> quinn::ConnectionId {
-        let mut id = [0; ID];
-        // The system's randomness doesn't fail; were it to, the id would only be refused as taken.
-        let _ = aws_lc_rs::rand::fill(&mut id);
-        quinn::ConnectionId::new(&id)
-    }
-
-    fn cid_len(&self) -> usize {
-        ID
-    }
-
-    fn cid_lifetime(&self) -> Option<Duration> {
-        None
-    }
-}
-
-/// The length of those.
-const ID: usize = 8;
-
 /// What carries a connection. Each has its own count for an address: a UDP packet can name any sender.
 #[derive(Clone, Copy)]
 enum Over {
@@ -357,11 +333,8 @@ impl Relay {
     fn endpoint(&self, udp: UdpSocket) -> io::Result<quinn::Endpoint> {
         // The same secret after a restart, so that a home server still sending to the relay before it is told at once.
         let secret = self.names.reset_secret().map_err(io::Error::other)?;
-        let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, &secret);
-        let mut config = quinn::EndpointConfig::new(Arc::new(key));
-        config.cid_generator(|| Box::new(Ids));
         quinn::Endpoint::new(
-            config,
+            mux::endpoint_config(&secret),
             Some(self.quic.clone()),
             udp,
             Arc::new(quinn::TokioRuntime),

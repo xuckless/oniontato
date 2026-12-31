@@ -5,11 +5,13 @@
 
 #[path = "../../../tests/e2e/tests/common/pki.rs"]
 mod pki;
+#[path = "../../../tests/e2e/tests/common/quic.rs"]
+mod quic;
 
 use std::net::{SocketAddr, UdpSocket};
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use oniontato_relay::{Limits, Names, Relay};
@@ -252,6 +254,9 @@ enum Udp {
     Up,
 }
 
+/// The connection id of a home server's first datagram, and the relay's first datagrams back.
+type Opening = (Vec<u8>, Vec<Vec<u8>>);
+
 /// The way from one home server to the relay: TCP and UDP on one port, which a test can spoil.
 struct Route {
     address: SocketAddr,
@@ -260,6 +265,7 @@ struct Route {
     tcp: Arc<AtomicUsize>,
     /// Datagrams that came back from the relay, let through or not.
     heard: Arc<AtomicUsize>,
+    opening: Arc<Mutex<Opening>>,
     /// Gives the home server another address, as its router might.
     moved: Arc<Notify>,
     /// Ends the TCP connections there are.
@@ -278,6 +284,7 @@ impl Route {
             udp: Arc::default(),
             tcp: Arc::default(),
             heard: Arc::default(),
+            opening: Arc::default(),
             moved: Arc::default(),
             cut: Arc::default(),
             tasks: JoinSet::new(),
@@ -300,6 +307,7 @@ impl Route {
             }
         });
         let (udp, heard, moved) = (path.udp.clone(), path.heard.clone(), path.moved.clone());
+        let opening = path.opening.clone();
         path.tasks.spawn(async move {
             let behind = || async {
                 let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -317,12 +325,24 @@ impl Route {
                 tokio::select! {
                     Ok((read, from)) = front.recv_from(&mut up) => {
                         home = Some(from);
+                        {
+                            let id = &mut opening.lock().unwrap().0;
+                            if id.is_empty() {
+                                id.extend_from_slice(&up[6..6 + usize::from(up[5])]);
+                            }
+                        }
                         if passes(&[Udp::Both, Udp::Up]) {
                             let _ = back.send(&up[..read]).await;
                         }
                     }
                     Ok(read) = back.recv(&mut down) => {
                         heard.fetch_add(1, Ordering::SeqCst);
+                        {
+                            let back = &mut opening.lock().unwrap().1;
+                            if back.len() < 4 {
+                                back.push(down[..read].to_vec());
+                            }
+                        }
                         if passes(&[Udp::Both]) && let Some(home) = home {
                             let _ = front.send_to(&down[..read], home).await;
                         }
@@ -1173,4 +1193,42 @@ async fn a_home_server_still_dialling_closes_at_once() {
     timeout(Duration::from_secs(5), client.close())
         .await
         .expect("closed");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quic_tunnel_is_post_quantum_and_takes_no_early_data() {
+    let world = World::start(Limits::default()).await;
+    let path = Route::to(world.address).await;
+    let _home = world.home_with(1, "potato", through(&world, &path)).await;
+    let group = {
+        let opening = path.opening.lock().unwrap();
+        quic::chosen_group(&opening.0, &opening.1)
+    };
+    assert_eq!((path.tcp(), group), (0, Some(quic::HYBRID)));
+    assert!(!quic::offers_early_data(world.address, DOMAIN, world.ca.roots(), wire::ALPN).await);
+
+    // The question itself: asked of a server that does offer it, it says so.
+    let files = world.ca.issue(world.dir.path(), "eager", &[DOMAIN]);
+    let certified = CertFiles::open(files.cert, files.key).unwrap();
+    let mut eager = ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_cert_resolver(Arc::new(certified));
+    eager.alpn_protocols = vec![wire::ALPN.to_vec()];
+    eager.max_early_data_size = u32::MAX;
+    let eager = quinn::crypto::rustls::QuicServerConfig::try_from(eager).unwrap();
+    let config = quinn::ServerConfig::with_crypto(Arc::new(eager));
+    let server = quinn::Endpoint::server(config, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = server.local_addr().unwrap();
+    let serving = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Some(incoming) = server.accept().await {
+            held.push(incoming.await);
+        }
+    });
+    assert!(quic::offers_early_data(address, DOMAIN, world.ca.roots(), wire::ALPN).await);
+    serving.abort();
 }

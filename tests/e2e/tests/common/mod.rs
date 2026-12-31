@@ -378,6 +378,18 @@ pub fn free_port() -> u16 {
     }
 }
 
+/// What this process has deleted under `dir` and still holds open. Windows refuses to delete what is held, so there
+/// it would have stayed on the disk. Only Linux can tell; elsewhere the list is empty.
+pub fn deleted_but_held(dir: &Path) -> Vec<String> {
+    std::fs::read_dir("/proc/self/fd")
+        .into_iter()
+        .flatten()
+        .filter_map(|fd| std::fs::read_link(fd.ok()?.path()).ok())
+        .filter_map(|held| held.strip_prefix(dir).ok()?.to_str().map(str::to_owned))
+        .filter(|name| name.ends_with(" (deleted)"))
+        .collect()
+}
+
 /// A client's engine over this folder, as a restart finds it.
 pub struct Person {
     pub client: Client,

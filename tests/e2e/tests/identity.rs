@@ -1090,6 +1090,10 @@ async fn two_orgs_on_two_servers_share_nothing_but_the_app() {
     })
     .await;
     eventually("its database to go", || accounts(ben.dir.path()) == 1).await;
+    assert_eq!(
+        common::deleted_but_held(ben.dir.path()),
+        Vec::<String>::new()
+    );
     cat.say(work_cat, at_work, "still here");
     ben.reads(work, at_work, "still here").await;
 }

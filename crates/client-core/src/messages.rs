@@ -115,6 +115,7 @@ impl Stored {
             }
             Some(content::Body::Call(call)) => Body::Call {
                 video: call.video,
+                end: call.end(),
                 outcome: match call.missed {
                     true => CallOutcome::Missed,
                     false => CallOutcome::Ended {
@@ -1655,6 +1656,7 @@ mod tests {
             call: Default::default(),
             call_keys: Default::default(),
             call_numbers: Default::default(),
+            call_why: Default::default(),
             new_call_key: Default::default(),
             transfers: Default::default(),
         };

@@ -155,6 +155,7 @@ pub fn demo() -> AppState {
                 outcome: CallOutcome::Ended {
                     duration_ms: 754_000,
                 },
+                end: Default::default(),
             },
             Delivery::Sent,
         ),
@@ -163,6 +164,7 @@ pub fn demo() -> AppState {
             Body::Call {
                 video: false,
                 outcome: CallOutcome::Missed,
+                end: Default::default(),
             },
             Delivery::Sent,
         ),

@@ -19,11 +19,14 @@ use futures::StreamExt as _;
 use oniontato_client_core::{
     AccountId, Action, AppState, Id, MediaEvents, MediaFactory,
     action::OrgAction,
-    state::{Body, Call, CallOutcome, CallPhase, ConversationKind, Membership, OrgPage, Privacy},
+    state::{
+        Body, Call, CallEnd, CallOutcome, CallPhase, ConversationKind, Membership, OrgPage,
+        Privacy, call_end_words,
+    },
 };
 use oniontato_media::{
-    CallMedia, DeviceKind, Devices, Error, MediaConfig, MediaEvent, Signal, Source, VideoFrame,
-    Watch, synthetic,
+    Access, Ask, CallMedia, DeviceKind, Devices, Error, MediaConfig, MediaEvent, Signal, Source,
+    VideoFrame, Watch, synthetic_with,
 };
 use oniontato_policy::{Value, keys};
 use oniontato_server::{calls, turn};
@@ -176,6 +179,8 @@ struct Engine {
     log: Mutex<Vec<Did>>,
     peers: Mutex<Vec<Vec<u8>>>,
     broken: bool,
+    /// Its signals get through, but no way for sound and pictures is ever found.
+    unreachable: bool,
 }
 
 impl Engine {
@@ -210,6 +215,9 @@ impl Engine {
     }
 
     fn connected(&self, peer: &[u8]) {
+        if self.unreachable {
+            return;
+        }
         self.emit(MediaEvent::Connected {
             peer: peer.to_vec(),
         });
@@ -313,6 +321,7 @@ impl CallMedia for Engine {
 struct Engines {
     made: Mutex<Vec<Arc<Engine>>>,
     broken: AtomicBool,
+    unreachable: AtomicBool,
 }
 
 impl Engines {
@@ -326,6 +335,7 @@ impl Engines {
                 log: Mutex::default(),
                 peers: Mutex::default(),
                 broken: engines.broken.load(Ordering::Relaxed),
+                unreachable: engines.unreachable.load(Ordering::Relaxed),
             });
             engines.made.lock().unwrap().push(engine.clone());
             Ok(engine as Arc<dyn CallMedia>)
@@ -411,6 +421,15 @@ impl Caller {
             .await;
     }
 
+    /// Sees that the call ended by itself and why, and closes it.
+    async fn ended(&self, end: CallEnd) {
+        let words = call_end_words(end).expect("an end nobody chose");
+        self.phase(words, |p| *p == CallPhase::Failed(words.into()))
+            .await;
+        self.hang_up();
+        self.over().await;
+    }
+
     async fn told(&self, text: &str) {
         self.person
             .until(&format!("told {text:?}"), |s| {
@@ -436,14 +455,14 @@ impl Caller {
     }
 
     /// The calls written into the conversation, once there are `count`.
-    async fn notes(&self, conversation: Id, count: usize) -> Vec<CallOutcome> {
+    async fn notes(&self, conversation: Id, count: usize) -> Vec<(CallOutcome, CallEnd)> {
         let notes = |s: &AppState| {
             let timeline = in_account(s, self.account)?.timelines.get(&conversation)?;
-            let notes: Vec<CallOutcome> = timeline
+            let notes: Vec<(CallOutcome, CallEnd)> = timeline
                 .messages
                 .iter()
                 .filter_map(|m| match m.body {
-                    Body::Call { outcome, .. } => Some(outcome),
+                    Body::Call { outcome, end, .. } => Some((outcome, end)),
                     _ => None,
                 })
                 .collect();
@@ -623,12 +642,26 @@ async fn a_direct_call_rings_and_ends_in_every_way_with_one_note() {
                 _ => ann.hang_up(),
             }
         }
-        ann.over().await;
+        // Why it ended, where nobody who is told chose it.
+        let end = match how {
+            How::Declined => CallEnd::Declined,
+            How::RangOut => CallEnd::NoAnswer,
+            _ => CallEnd::HungUp,
+        };
+        match end {
+            CallEnd::HungUp => ann.over().await,
+            _ => ann.ended(end).await,
+        }
+        if end == CallEnd::NoAnswer {
+            ben.told("Missed call: it rang until the time was up.")
+                .await;
+        }
         ben.over().await;
         for one in [&ann, &ben] {
             let notes = one.notes(direct, made + 1).await;
             assert_eq!(notes.len(), made + 1, "{how:?}: {notes:?}");
-            let last = notes[made];
+            let (last, why) = notes[made];
+            assert_eq!(why, end, "{how:?}");
             assert_eq!(
                 matches!(last, CallOutcome::Ended { .. }),
                 answered,
@@ -1011,8 +1044,8 @@ async fn the_org_settings_take_effect_and_refusals_are_in_words() {
         .await;
     assert!(ends <= host.server.app.now() + 60_000);
     host.server.app.advance_clock(60_000);
-    ann.over().await;
-    ben.over().await;
+    ann.ended(CallEnd::TooLong).await;
+    ben.ended(CallEnd::TooLong).await;
 
     // A channel the server can read has no calls at all.
     ann.set(&[(keys::SECURITY_READABLE_CHANNELS, Value::Flag(true))])
@@ -1142,6 +1175,61 @@ async fn a_group_call_follows_who_is_in_the_conversation() {
     assert_eq!(notes.len(), 1, "{notes:?}");
 }
 
+/// Applies the server's clock to its calls, further on each time, until `is`: it notices a device that is gone for
+/// too long.
+async fn time_passes(host: &Host, what: &str, is: impl Fn() -> bool) {
+    let passed = async {
+        while !is() {
+            host.server.app.advance_clock(calls::GRACE_MS);
+            calls::sweep(&host.server.app).await.unwrap();
+            tokio::task::yield_now().await;
+        }
+    };
+    let passed = tokio::time::timeout(PATIENCE, passed).await;
+    passed.unwrap_or_else(|_| panic!("waited for: {what}"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_that_vanishes_is_why_the_call_ends() {
+    let host = Host::start().await;
+    let (ann, mut ben, direct) = pair(&host).await;
+
+    // In a call: ann is told why it ended, and so is the conversation.
+    ann.call(direct);
+    ben.ringing().await;
+    ben.answer();
+    ann.talking(1).await;
+    ben.talking(1).await;
+    ben.person.stop();
+    let why = call_end_words(CallEnd::ServerLost)
+        .expect("words")
+        .to_owned();
+    let why = CallPhase::Failed(why);
+    time_passes(&host, "ann is told", || {
+        let call = ann.person.client.state().call.clone();
+        call.is_some_and(|c| c.phase == why)
+    })
+    .await;
+    ann.ended(CallEnd::ServerLost).await;
+    let notes = ann.notes(direct, 1).await;
+    assert_eq!(notes[0].1, CallEnd::ServerLost);
+
+    // While it rings: whoever is rung is told in the main window.
+    ben.person.start();
+    ben.person.client.media(ben.engines.factory());
+    ben.knows(direct).await;
+    ben.call(direct);
+    ann.ringing().await;
+    ben.person.stop();
+    let missed = "Missed call: the caller lost the connection.";
+    time_passes(&host, "ann hears of the missed call", || {
+        let state = ann.person.client.state();
+        state.notices.iter().any(|n| n.text == missed)
+    })
+    .await;
+    ann.over().await;
+}
+
 /// Links a second device to `first`'s account.
 async fn second_device(host: &Host, first: &Caller) -> Caller {
     let person = Person::new(first.person.name);
@@ -1201,28 +1289,47 @@ async fn what_goes_wrong_ends_the_call_and_says_so() {
         failed.phase,
         CallPhase::Failed("no connection can be made".into())
     );
-    ann.over().await;
+    ann.ended(CallEnd::Failed).await;
     assert!(ben.engines.last().has(&Did::HangUp));
     ben.hang_up();
     ben.over().await;
     assert_eq!(ben.times_told("no connection can be made"), 0, "said once");
     ben.engines.broken.store(false, Ordering::Relaxed);
 
-    // The path between the two is lost for good.
-    ann.call(direct);
-    ben.ringing().await;
-    ben.answer();
-    ann.talking(1).await;
-    ben.talking(1).await;
-    let engine = ben.engines.last();
-    engine.emit(MediaEvent::Lost {
-        peer: engine.peer(),
-    });
-    ben.phase("lost", |p| matches!(p, CallPhase::Failed(_)))
-        .await;
-    ann.over().await;
-    ben.hang_up();
-    ben.over().await;
+    // The path between the two is never found, or lost for good.
+    for (number, (found, end)) in [(false, CallEnd::NoPath), (true, CallEnd::PathLost)]
+        .into_iter()
+        .enumerate()
+    {
+        for one in [&ann, &ben] {
+            one.engines.unreachable.store(!found, Ordering::Relaxed);
+        }
+        ann.call(direct);
+        ben.ringing().await;
+        ben.answer();
+        if found {
+            ann.talking(1).await;
+            ben.talking(1).await;
+        } else {
+            wait("signals both ways", || {
+                ann.engines.count() > number && ann.engines.last().has(&Did::Answer)
+                    || ben.engines.last().has(&Did::Answer)
+            })
+            .await;
+            ann.phase("connecting", |p| *p == CallPhase::Connecting)
+                .await;
+        }
+        let engine = ben.engines.last();
+        wait("a peer", || !engine.peers.lock().unwrap().is_empty()).await;
+        engine.emit(MediaEvent::Lost {
+            peer: engine.peer(),
+        });
+        ben.ended(end).await;
+        ann.ended(end).await;
+    }
+    for one in [&ann, &ben] {
+        one.engines.unreachable.store(false, Ordering::Relaxed);
+    }
 
     // The app ends in the middle of a call and starts again.
     ann.call(direct);
@@ -1280,6 +1387,11 @@ struct Reals(Arc<Mutex<Vec<Arc<Real>>>>);
 
 impl Reals {
     fn factory(&self) -> MediaFactory {
+        self.asking(Arc::new(|_| true))
+    }
+
+    /// Engines whose person is asked about each device, as `ask` says.
+    fn asking(&self, ask: Ask) -> MediaFactory {
         let made = self.0.clone();
         // The test's server is "localhost". libwebrtc has no loopback interface to reach that from, so it gets the
         // address this computer has on its network, as people elsewhere would. Asking sends nothing.
@@ -1292,7 +1404,7 @@ impl Reals {
                     *url = url.replace("localhost", &host);
                 }
             }
-            let engine: Arc<dyn CallMedia> = Arc::from(synthetic(config)?);
+            let engine: Arc<dyn CallMedia> = Arc::from(synthetic_with(config, ask.clone())?);
             let sent = Arc::new(Mutex::new(Vec::new()));
             let record = sent.clone();
             engine.events(Box::new(move |event| {
@@ -1340,6 +1452,85 @@ async fn eventually(who: &Caller, what: &str, is: impl Fn(&Call) -> bool) {
     let settled = tokio::time::timeout(Duration::from_secs(60), settled).await;
     let call = who.person.client.state().call.clone();
     settled.unwrap_or_else(|_| panic!("{} waited for: {what}\n{call:?}", who.person.name));
+}
+
+/// What a Mac does while it asks about the microphone: the question stays open for as long as the person likes. The
+/// call connects and one can listen; the microphone joins when it may.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_does_not_wait_for_the_microphone_question() {
+    let host = Host::start().await;
+    let (ann, ben, direct) = pair(&host).await;
+    // Who is asked (the caller or who answers), what they say first, and whether they mute while still asked.
+    for (asked, first, mutes) in [
+        (0, true, false),
+        (1, true, false),
+        (1, false, false),
+        (0, true, true),
+    ] {
+        let name = format!("asked {asked}, saying {first}, muting: {mutes}");
+        let (answer, answers) = std::sync::mpsc::channel::<bool>();
+        let answers = Mutex::new(answers);
+        let ask: Ask = Arc::new(move |kind| {
+            kind != DeviceKind::Microphone || answers.lock().unwrap().recv().unwrap_or(false)
+        });
+        let engines = [Reals::default(), Reals::default()];
+        for (at, who) in [&ann, &ben].into_iter().enumerate() {
+            let factory = match at == asked {
+                true => engines[at].asking(ask.clone()),
+                false => engines[at].factory(),
+            };
+            who.person.client.media(factory);
+        }
+        let (slow, other) = match asked {
+            0 => (&ann, &ben),
+            _ => (&ben, &ann),
+        };
+        ann.call(direct);
+        ben.ringing().await;
+        ben.answer();
+        eventually(slow, &format!("{name}: listening, still asked"), |c| {
+            c.access.get(&DeviceKind::Microphone) == Some(&Access::Asking)
+                && c.peers.len() == 1
+                && c.peers.iter().all(|p| p.connected && p.speaking)
+        })
+        .await;
+        eventually(other, &format!("{name}: connected"), |c| {
+            matches!(c.phase, CallPhase::Active { .. })
+        })
+        .await;
+        if mutes {
+            slow.act(OrgAction::SetMicrophone(false));
+            slow.sees("muted", |c| (!c.microphone).then_some(())).await;
+        }
+        answer.send(first).unwrap();
+        if !first {
+            eventually(slow, &format!("{name}: going on without"), |c| {
+                !c.microphone && c.access.get(&DeviceKind::Microphone) == Some(&Access::Refused)
+            })
+            .await;
+            eventually(other, &format!("{name}: told"), |c| {
+                c.peers.iter().all(|p| p.connected && !p.microphone)
+            })
+            .await;
+            // Switched on again: asked again, and this time allowed.
+            slow.act(OrgAction::SetMicrophone(true));
+            answer.send(true).unwrap();
+        }
+        // It joins when it is ready, unless it was muted meanwhile: then it stays off.
+        eventually(slow, &format!("{name}: the microphone is in"), |c| {
+            c.microphone != mutes && c.access.is_empty()
+        })
+        .await;
+        eventually(other, &format!("{name}: heard"), |c| {
+            c.peers
+                .iter()
+                .all(|p| p.speaking != mutes && p.microphone != mutes)
+        })
+        .await;
+        ann.hang_up();
+        ann.over().await;
+        ben.over().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

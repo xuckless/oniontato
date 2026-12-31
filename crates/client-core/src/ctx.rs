@@ -113,6 +113,8 @@ pub(crate) struct Ctx {
     pub call_keys: Mutex<Option<crate::features::calls::Keys>>,
     /// The numbers of call signals, sent and taken.
     pub call_numbers: Mutex<crate::features::calls::Numbers>,
+    /// Why the call with this id ends, as far as this device or another in it said; the last one that did.
+    pub call_why: Mutex<Option<(Id, crate::state::CallEnd)>>,
     /// Told when `call_keys` gained one.
     pub new_call_key: Arc<tokio::sync::Notify>,
 }

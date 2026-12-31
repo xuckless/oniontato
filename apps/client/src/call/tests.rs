@@ -13,7 +13,7 @@ use oniontato_client_core::{
     state::{Call, CallPeer, CallPhase, CallReaction, Notice, OrgPage},
 };
 use oniontato_media::{
-    CallMedia, DeviceKind, Devices, Error, MediaEvent, Signal, Source, VideoFrame, Watch,
+    Access, CallMedia, DeviceKind, Devices, Error, MediaEvent, Signal, Source, VideoFrame, Watch,
 };
 use oniontato_policy::{Policy, Value, keys};
 use oniontato_ui_kit::text::{SCREEN_SILENT, clock, now_ms};
@@ -91,6 +91,7 @@ pub fn in_call(phase: CallPhase, change: impl FnOnce(&mut Call)) -> AppState {
         expires_at: 0,
         reactions: Vec::new(),
         devices: Devices::default(),
+        access: Default::default(),
     };
     change(&mut call);
     state.call = Some(call);
@@ -177,6 +178,84 @@ fn every_phase_has_its_words_and_its_way_out(cx: &mut TestAppContext) {
         let mut app = open(cx, state, WIDE);
         assert_eq!(app.says("Incoming voice call"), rings, "{phase:?}");
         app.close();
+    }
+}
+
+#[gpui::test]
+fn what_a_call_does_without_is_said(cx: &mut TestAppContext) {
+    use Access::{Asking, Missing, Refused};
+    use DeviceKind::{Camera, Microphone, Speaker};
+    let rows = [
+        (
+            Microphone,
+            Asking,
+            "Waiting for permission to use the microphone",
+        ),
+        (
+            Microphone,
+            Refused,
+            "No permission to use the microphone: the others can't hear you. Allow it in",
+        ),
+        (
+            Microphone,
+            Missing,
+            "No microphone was found: the others can't hear you.",
+        ),
+        (Camera, Asking, "Waiting for permission to use the camera"),
+        (
+            Camera,
+            Refused,
+            "No permission to use the camera: the others can't see you.",
+        ),
+        (Speaker, Asking, "Opening the speaker…"),
+        (
+            Speaker,
+            Missing,
+            "No speaker was found: you can't hear the others.",
+        ),
+    ];
+    for (kind, access, words) in rows {
+        let state = in_call(CallPhase::Connecting, |call| {
+            call.access.insert(kind, access);
+        });
+        let (mut screen, _media) = call_window(cx, state);
+        assert!(
+            screen.says(words),
+            "{kind:?} {access:?}: {:#?}",
+            screen.words()
+        );
+        screen.show(in_call(CallPhase::Connecting, |_| {}));
+        screen.draw();
+        assert!(!screen.says(words), "{kind:?} {access:?}: gone once open");
+        screen.close();
+    }
+}
+
+#[gpui::test]
+fn a_call_one_is_in_is_not_offered_again(cx: &mut TestAppContext) {
+    let general = Id([10; 16]);
+    // The call this device has, if any, and whether the header offers to join.
+    let rows = [
+        (None, true),
+        (Some(CallPhase::RingingIn), true),
+        (Some(CallPhase::RingingOut), false),
+        (Some(CallPhase::Connecting), false),
+        (Some(CallPhase::Active { since: 0 }), false),
+        (Some(CallPhase::Failed("No.".into())), true),
+    ];
+    for (phase, offered) in rows {
+        let mut state = at(OrgPage::Conversation(general), |account| {
+            let chat = account.conversations.iter_mut().find(|c| c.id == general);
+            chat.expect("the demo's channel").active_call = Some(Id([60; 16]));
+        });
+        state.call = phase.clone().and_then(|phase| in_call(phase, |_| {}).call);
+        let mut screen = open(cx, state, WIDE);
+        let words = screen.words();
+        for button in ["Join call", "Join with video"] {
+            let shown = words.iter().any(|word| word == button);
+            assert_eq!(shown, offered, "{phase:?} {button}");
+        }
+        screen.close();
     }
 }
 

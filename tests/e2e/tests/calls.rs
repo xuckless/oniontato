@@ -179,6 +179,8 @@ struct Engine {
     log: Mutex<Vec<Did>>,
     peers: Mutex<Vec<Vec<u8>>>,
     broken: bool,
+    /// Its signals get through, but no way for sound and pictures is ever found.
+    unreachable: bool,
 }
 
 impl Engine {
@@ -213,6 +215,9 @@ impl Engine {
     }
 
     fn connected(&self, peer: &[u8]) {
+        if self.unreachable {
+            return;
+        }
         self.emit(MediaEvent::Connected {
             peer: peer.to_vec(),
         });
@@ -316,6 +321,7 @@ impl CallMedia for Engine {
 struct Engines {
     made: Mutex<Vec<Arc<Engine>>>,
     broken: AtomicBool,
+    unreachable: AtomicBool,
 }
 
 impl Engines {
@@ -329,6 +335,7 @@ impl Engines {
                 log: Mutex::default(),
                 peers: Mutex::default(),
                 broken: engines.broken.load(Ordering::Relaxed),
+                unreachable: engines.unreachable.load(Ordering::Relaxed),
             });
             engines.made.lock().unwrap().push(engine.clone());
             Ok(engine as Arc<dyn CallMedia>)
@@ -1289,18 +1296,40 @@ async fn what_goes_wrong_ends_the_call_and_says_so() {
     assert_eq!(ben.times_told("no connection can be made"), 0, "said once");
     ben.engines.broken.store(false, Ordering::Relaxed);
 
-    // The path between the two is lost for good.
-    ann.call(direct);
-    ben.ringing().await;
-    ben.answer();
-    ann.talking(1).await;
-    ben.talking(1).await;
-    let engine = ben.engines.last();
-    engine.emit(MediaEvent::Lost {
-        peer: engine.peer(),
-    });
-    ben.ended(CallEnd::PathLost).await;
-    ann.ended(CallEnd::PathLost).await;
+    // The path between the two is never found, or lost for good.
+    for (number, (found, end)) in [(false, CallEnd::NoPath), (true, CallEnd::PathLost)]
+        .into_iter()
+        .enumerate()
+    {
+        for one in [&ann, &ben] {
+            one.engines.unreachable.store(!found, Ordering::Relaxed);
+        }
+        ann.call(direct);
+        ben.ringing().await;
+        ben.answer();
+        if found {
+            ann.talking(1).await;
+            ben.talking(1).await;
+        } else {
+            wait("signals both ways", || {
+                ann.engines.count() > number && ann.engines.last().has(&Did::Answer)
+                    || ben.engines.last().has(&Did::Answer)
+            })
+            .await;
+            ann.phase("connecting", |p| *p == CallPhase::Connecting)
+                .await;
+        }
+        let engine = ben.engines.last();
+        wait("a peer", || !engine.peers.lock().unwrap().is_empty()).await;
+        engine.emit(MediaEvent::Lost {
+            peer: engine.peer(),
+        });
+        ben.ended(end).await;
+        ann.ended(end).await;
+    }
+    for one in [&ann, &ben] {
+        one.engines.unreachable.store(false, Ordering::Relaxed);
+    }
 
     // The app ends in the middle of a call and starts again.
     ann.call(direct);

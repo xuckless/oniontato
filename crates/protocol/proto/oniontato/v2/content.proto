@@ -51,6 +51,7 @@ enum CallEnd {
   CALL_END_REMOVED = 5;      // a device may no longer be in the conversation
   CALL_END_PATH_LOST = 6;    // the two devices lost the way to each other
   CALL_END_FAILED = 7;       // something else went wrong on a device
+  CALL_END_NO_PATH = 8;      // the two devices never found a way to each other
 }
 
 // Inside CallSignal.sealed.

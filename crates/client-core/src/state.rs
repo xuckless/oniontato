@@ -447,6 +447,7 @@ pub fn call_end_words(end: CallEnd) -> Option<&'static str> {
         CallEnd::ServerLost => "A device lost its connection to the server.",
         CallEnd::Removed => "Someone in it may no longer be in this conversation.",
         CallEnd::PathLost => "The connection was lost and could not be found again.",
+        CallEnd::NoPath => "Couldn't connect: the two networks don't allow a direct connection.",
         CallEnd::Failed => "Something went wrong with the call on a device.",
     })
 }

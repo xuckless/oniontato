@@ -68,6 +68,25 @@ struct Joined {
     mine: MediaState,
     /// The other devices.
     peers: Vec<Vec<u8>>,
+    link: Link,
+}
+
+/// Whether sound and pictures ever got through: never connecting and losing the way are told apart.
+/// Never -> Made, at the first connection.
+#[derive(Clone, Copy)]
+enum Link {
+    Never,
+    Made,
+}
+
+impl Link {
+    /// Why the call is over when the way to the only other one is given up.
+    fn given_up(self) -> CallEnd {
+        match self {
+            Self::Never => CallEnd::NoPath,
+            Self::Made => CallEnd::PathLost,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -531,6 +550,7 @@ async fn connect(
         chosen,
         mine,
         peers: Vec::new(),
+        link: Link::Never,
     })
 }
 
@@ -1005,6 +1025,7 @@ async fn media_changed(
     };
     match change {
         MediaChange::Connected(peer) => {
+            joined.link = Link::Made;
             say(ctx, Event::Phase(id, CallPhase::Active { since: now() }));
             say(
                 ctx,
@@ -1018,7 +1039,7 @@ async fn media_changed(
         MediaChange::Lost(peer) => {
             // Without the server either, it is this device that lost its network.
             if direct(ctx, live.conversation) || !ctx.conn.online() {
-                let end = CallEnd::PathLost;
+                let end = joined.link.given_up();
                 let why = call_end_words(end).unwrap_or_default();
                 return fail(ctx, live, end, why.into()).await.map(|()| None);
             }

@@ -137,8 +137,9 @@ impl FromRequestParts<Arc<App>> for Owner {
     }
 }
 
-/// Nobody who came through the relay may ask. This computer may. Another one only when the owner opened the dashboard to the network, the server has a
-/// certificate (so it speaks TLS to every other computer) and it shows the token, whatever it asks.
+/// Nobody who came through the relay may ask. This computer may. Another one only when the owner opened the dashboard
+/// to the network, the server has a certificate (so it speaks TLS to every other computer) and it shows the token,
+/// whatever it asks.
 fn admitted(app: &App, request: &Request) -> Result<(), Error> {
     let refused = || Error::forbidden("The admin API answers this computer only.");
     if request.extensions().get::<Relayed>().is_some() {

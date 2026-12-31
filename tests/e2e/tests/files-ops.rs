@@ -1416,6 +1416,12 @@ async fn a_backup_taken_while_running_restores_into_a_new_folder_and_clients_car
         );
         assert_eq!(all_bytes(restored.path()), [0u8; 0], "{name}");
     }
+    let mut plain = sealed.clone();
+    plain[5] = 0;
+    let swapped = folder.path().join("swapped");
+    std::fs::write(&swapped, plain).unwrap();
+    let refused = backup::restore(&swapped, Some(key), restored.path()).unwrap_err();
+    assert!(refused.to_string().contains("not encrypted"), "{refused}");
 
     // The computer is replaced: same address, a new folder.
     let listen = pair.server.app.cfg.listen.clone();

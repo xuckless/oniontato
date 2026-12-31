@@ -181,7 +181,14 @@ impl<R: Read> Opener<R> {
             return Err(Error::bad_request("That file is not an Oniontato backup."));
         }
         let key = match (header[5], key) {
-            (0, _) => None,
+            (0, None) => None,
+            // Whoever can write where backups are kept could have put one of their own in its place.
+            (0, Some(_)) => {
+                return Err(Error::bad_request(
+                    "This backup is not encrypted, so the key can't show that it is yours. If you trust it, restore it \
+                     without --key.",
+                ));
+            }
             (_, Some(key)) => Some(key),
             (_, None) => {
                 return Err(Error::bad_request(

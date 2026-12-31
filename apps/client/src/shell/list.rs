@@ -1,13 +1,14 @@
 //! The conversation list of one org: search, channels, groups, direct messages and people.
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use oniontato_client_core::{
     AccountId, Action,
     action::OrgAction,
     state::{Connection, Conversation, ConversationKind, Membership, OrgPage, Route},
 };
-use oniontato_ui_kit::{avatar, count_badge, row, section_label, text::ago};
+use oniontato_ui_kit::{
+    avatar, count_badge, row, section_label,
+    text::{ago, now_ms},
+};
 use parallax::{
     gpui::Role,
     prelude::*,
@@ -79,9 +80,7 @@ impl Render for ListPane {
             } if *account == id => Some(*c),
             _ => None,
         };
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |since| since.as_millis() as i64);
+        let now = now_ms();
         let query = self.query.to_lowercase();
 
         let entry = |key: String, label: SharedString, selected, run: Run| {
@@ -248,7 +247,7 @@ impl Render for ListPane {
             .child(
                 div().px(Space::Related.px(window, cx)).child(
                     TextField::search("search", self.query.clone())
-                        .placeholder("Search")
+                        .label("Search")
                         .on_change(cx.listener(move |this, text: &SharedString, _, cx| {
                             this.query = text.clone();
                             store::send(Action::Org(id, OrgAction::Search(text.to_string())), cx);

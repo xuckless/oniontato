@@ -8,7 +8,7 @@ use parallax_audio_playback::ShortSound;
 
 const RATE: u32 = 22_050;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cue {
     /// No call yet.
     Silent,

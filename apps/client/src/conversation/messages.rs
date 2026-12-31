@@ -12,12 +12,12 @@ use oniontato_client_core::{
 };
 use oniontato_policy::keys;
 use oniontato_ui_kit::{
-    avatar, empty_state, image_source,
-    text::{bytes, clock, date},
+    avatar, empty_state, image_source, note,
+    text::{SAVED_FILE, bytes, clock, date, now_ms},
     theme::potato,
 };
 use parallax::{
-    gpui::{ClipboardItem, ImageSource, WeakEntity, img},
+    gpui::{ClipboardItem, ImageSource, WeakEntity, img, list},
     prelude::*,
     widgets::{
         AvatarSize, ContextMenu, MenuItem, ProgressBar, Space, Spinner, Text,
@@ -26,9 +26,10 @@ use parallax::{
 };
 use parallax_rich_text::text::TextView;
 
-use super::{Composing, ConversationPane, name_of, now_ms, send};
+use super::{Composing, ConversationPane, name_of, send, timeline::HEAD};
+use crate::store;
 
-const REACTIONS: [&str; 6] = ["👍", "❤️", "😂", "🎉", "😮", "😢"];
+pub const REACTIONS: [&str; 6] = ["👍", "❤️", "😂", "🎉", "😮", "😢"];
 /// Messages of one person this close together share a name line.
 const SAME_RUN_MS: i64 = 5 * 60_000;
 
@@ -120,9 +121,13 @@ fn file(
         }
         Transfer::Local(path) => {
             let path = path.clone();
-            Button::new(SharedString::from(format!("open-{:?}", id.0)), "Open")
-                .variant(Variant::Secondary)
-                .on_click(move |_, _, cx| cx.open_with_system(&path))
+            div()
+                .child(note(SAVED_FILE))
+                .child(
+                    Button::new(SharedString::from(format!("open-{:?}", id.0)), "Open")
+                        .variant(Variant::Secondary)
+                        .on_click(move |_, _, cx| cx.open_with_system(&path)),
+                )
                 .into_any_element()
         }
         Transfer::Expired => Text::caption("No longer on the server").into_any_element(),
@@ -366,7 +371,7 @@ impl ConversationPane {
                 .flex()
                 .gap(Space::Tight.px(window, cx))
                 .child(Text::body(name.clone()))
-                .child(Text::caption(format!("{} UTC", clock(message.sent_at))))
+                .child(Text::caption(clock(message.sent_at)))
         });
         let gutter = div()
             .flex_none()
@@ -414,6 +419,41 @@ impl ConversationPane {
             .into_any_element()
     }
 
+    /// The list's row `row`: what stands above the oldest message, or one message.
+    fn line_at(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let state = store::state(cx);
+        let Some((account, conversation)) = super::account_in(&state, self.account)
+            .and_then(|a| Some((a, super::found(a, self.conversation)?)))
+        else {
+            return div().into_any_element();
+        };
+        let timeline = self.feed.shown.clone();
+        match row.checked_sub(HEAD) {
+            None => {
+                let (id, c) = (account.id, conversation.id);
+                let older = match timeline.older {
+                    Older::None => None,
+                    Older::Loading => Some(Spinner::new("older").into_any_element()),
+                    Older::Available => Some(
+                        Button::new("older", "Load older messages")
+                            .variant(Variant::Ghost)
+                            .on_click(move |_, _, cx| send(id, OrgAction::LoadOlder(c), cx))
+                            .into_any_element(),
+                    ),
+                };
+                div()
+                    .flex()
+                    .justify_center()
+                    .children(older)
+                    .into_any_element()
+            }
+            Some(at) if at < timeline.messages.len() => {
+                self.message(account, conversation, &timeline.messages, at, window, cx)
+            }
+            Some(_) => div().into_any_element(),
+        }
+    }
+
     pub(super) fn messages(
         &self,
         account: &Account,
@@ -448,28 +488,32 @@ impl ConversationPane {
         if timeline.messages.is_empty() && timeline.older == Older::None {
             return empty("No messages yet", "Say something.");
         }
-        let (id, c) = (account.id, conversation.id);
-        let older = match timeline.older {
-            Older::None => None,
-            Older::Loading => Some(Spinner::new("older").into_any_element()),
-            Older::Available => Some(
-                Button::new("older", "Load older messages")
-                    .variant(Variant::Ghost)
-                    .on_click(move |_, _, cx| send(id, OrgAction::LoadOlder(c), cx))
-                    .into_any_element(),
-            ),
-        };
-        let rows: Vec<_> = (0..timeline.messages.len())
-            .map(|at| self.message(account, conversation, &timeline.messages, at, window, cx))
-            .collect();
+        let below = (!self.feed.list.is_following_tail()).then(|| {
+            let words = match self.feed.unseen {
+                0 => "Latest messages ↓".to_owned(),
+                1 => "1 new message ↓".to_owned(),
+                count => format!("{count} new messages ↓"),
+            };
+            div().flex().justify_center().child(
+                Button::new("latest", words)
+                    .variant(Variant::Secondary)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.feed.follow();
+                        this.changed(window, cx);
+                    })),
+            )
+        });
         div()
-            .id("timeline")
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
-            .children(older.map(|older| div().flex().justify_center().child(older)))
-            .children(rows)
+            .flex()
+            .flex_col()
+            .child(
+                list(self.feed.list.clone(), cx.processor(Self::line_at))
+                    .flex_1()
+                    .min_h_0(),
+            )
+            .children(below)
             .into_any_element()
     }
 }

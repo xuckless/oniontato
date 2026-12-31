@@ -5,8 +5,9 @@ use std::sync::Arc;
 
 use oniontato_client_core::{
     AccountId, Action, Id,
-    state::{Account, AppState, CallPhase, Conversation, OrgPage, Privacy, Route},
+    state::{Account, AppState, CallPhase, Conversation, LocalSettings, OrgPage, Privacy, Route},
 };
+use oniontato_policy::keys;
 use parallax::{
     gpui::{App, TaskExt as _, Window},
     widgets::{Status, Toast, Toasts},
@@ -46,6 +47,36 @@ fn unread(state: &AppState) -> u32 {
         .sum()
 }
 
+/// How much a notification says, least first.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Tells {
+    /// That something happened.
+    Nothing,
+    /// Who wrote, and where.
+    Who,
+    /// The message itself too.
+    Text,
+}
+
+/// The least of what the org allows and what the person wants.
+fn tells(account: &Account, settings: &LocalSettings) -> Tells {
+    let org = match account
+        .policy
+        .text(keys::SECURITY_NOTIFICATION_TEXT)
+        .as_str()
+    {
+        "full" => Tells::Text,
+        "hidden" => Tells::Nothing,
+        _ => Tells::Who,
+    };
+    let private = settings.privacy == Privacy::Private
+        || account.policy.text(keys::SECURITY_MIN_PRIVACY) == "private";
+    match settings.notifications_show_text && !private {
+        true => org,
+        false => org.min(Tells::Who),
+    }
+}
+
 /// Conversations with something new that the person isn't looking at. An org that just appeared is old news.
 fn arrivals<'a>(
     before: &'a AppState,
@@ -71,6 +102,23 @@ fn arrivals<'a>(
     })
 }
 
+/// A notification about `conversation`, saying no more than `tells` allows. `text` is the message, `event` what
+/// happened when its words aren't said.
+fn notification(
+    account: &Account,
+    conversation: &Conversation,
+    tells: Tells,
+    event: &str,
+    text: Option<&str>,
+) -> Notification {
+    let title = match tells {
+        Tells::Nothing => "Oniontato".to_owned(),
+        _ => format!("{} · {}", conversation.title, account.org_name),
+    };
+    let body = text.filter(|_| tells == Tells::Text).unwrap_or(event);
+    Notification::new(tag(account.id, conversation.id), title).body(body.to_owned())
+}
+
 impl Announcer {
     pub fn on_change(&mut self, window: &mut Window, cx: &mut App) {
         let now = store::state(cx);
@@ -94,20 +142,11 @@ impl Announcer {
             .map(|n| n.id)
             .fold(self.toasted, u64::max);
 
-        let with_text =
-            now.settings.notifications_show_text && now.settings.privacy != Privacy::Private;
         for (account, conversation) in arrivals(&self.seen, &now, window.is_window_active()) {
-            let text = conversation
-                .last_message
-                .as_ref()
-                .filter(|_| with_text)
-                .map(|m| m.text.clone());
-            let notification = Notification::new(
-                tag(account.id, conversation.id),
-                format!("{} · {}", conversation.title, account.org_name),
-            )
-            .body(text.unwrap_or_else(|| "New message".to_owned()));
-            parallax_notifications::show(notification, cx).detach_and_log_err(cx);
+            let text = conversation.last_message.as_ref().map(|m| m.text.as_str());
+            let tells = tells(account, &now.settings);
+            let shown = notification(account, conversation, tells, "New message", text);
+            parallax_notifications::show(shown, cx).detach_and_log_err(cx);
         }
         let ringing = now
             .call
@@ -116,10 +155,15 @@ impl Announcer {
         if let Some(call) = ringing
             && self.seen.call.as_ref().is_none_or(|old| old.id != call.id)
             && !window.is_window_active()
+            && let Some(account) = now.accounts.iter().find(|a| a.id == call.account)
+            && let Some(conversation) = account
+                .conversations
+                .iter()
+                .find(|c| c.id == call.conversation)
         {
-            let notification =
-                Notification::new(tag(call.account, call.conversation), "Incoming call");
-            parallax_notifications::show(notification, cx).detach_and_log_err(cx);
+            let tells = tells(account, &now.settings);
+            let shown = notification(account, conversation, tells, "Incoming call", None);
+            parallax_notifications::show(shown, cx).detach_and_log_err(cx);
         }
         let badge = unread(&now);
         if badge != unread(&self.seen) {

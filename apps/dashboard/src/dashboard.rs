@@ -1,6 +1,6 @@
 //! The dashboard's state: the link to the server, the page shown, what was loaded for it and what is typed.
 
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use oniontato_admin_api::{
     AuditLog, AuditRow, BackupRow, Backups, ChannelRow, Channels, InviteRow, Invites, MemberRow,
@@ -15,7 +15,7 @@ use parallax_desktop_app_lifecycle::set_start_at_login;
 use crate::{
     APP_ID, NAME,
     api::{Answer, Api},
-    server::{self, Host, Link, LinkEvent},
+    server::{self, Here, Host, Link, LinkEvent},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -142,6 +142,8 @@ pub static PAGES: [PageRow; 9] = [
 pub type Job = Arc<dyn Fn(&Api) -> Answer<Option<String>> + Send + Sync>;
 
 pub struct Dashboard {
+    /// Where a server of this computer's own lives, or why there is nowhere.
+    here: Answer<Here>,
     pub link: Link,
     pub page: Page,
     slug: Option<String>,
@@ -159,20 +161,28 @@ pub struct Dashboard {
     loader: Task<()>,
 }
 
-fn data_dir() -> Answer<PathBuf> {
-    app_folders(APP_ID)
+/// The server this computer would run: the program found beside this one, its data in the app's folder.
+pub fn installed() -> Answer<Here> {
+    let data = app_folders(APP_ID)
         .map(|folders| folders.data.join("server"))
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+    let program = server::program(std::env::current_exe().ok().as_deref());
+    Ok(Here { program, data })
 }
 
 impl Dashboard {
-    pub fn new(cx: &mut Context<Self>) -> Self {
+    pub fn new(here: Answer<Here>, cx: &mut Context<Self>) -> Self {
         cx.on_app_quit(|this: &mut Self, cx| {
             this.send(LinkEvent::Stop, cx);
             async {}
         })
         .detach();
+        // A server that was set up here before starts with the dashboard.
+        let set_up = here
+            .as_ref()
+            .is_ok_and(|here| here.data.join("oniontato.db").exists());
         let mut this = Self {
+            here,
             link: Link::default(),
             page: Page::Overview,
             slug: None,
@@ -187,15 +197,14 @@ impl Dashboard {
             heartbeat: Task::ready(()),
             loader: Task::ready(()),
         };
-        // A server that was set up here before starts with the dashboard.
-        if data_dir().is_ok_and(|dir| dir.join("oniontato.db").exists()) {
+        if set_up {
             this.run_here(cx);
         }
         this
     }
 
     pub fn run_here(&mut self, cx: &mut Context<Self>) {
-        match data_dir().and_then(server::start) {
+        match self.here.clone().and_then(server::start) {
             Ok(host) => self.connect(host, cx),
             Err(problem) => {
                 self.link = Link::Off {

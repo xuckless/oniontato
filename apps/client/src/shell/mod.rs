@@ -5,6 +5,7 @@ mod list;
 mod notices;
 pub mod pages;
 mod palette;
+mod privacy;
 mod welcome;
 
 use oniontato_client_core::{
@@ -26,7 +27,12 @@ pub use welcome::Welcome;
 actions!(shell, [OpenPalette]);
 
 pub fn init(cx: &mut App) {
-    cx.bind_keys([KeyBinding::new("secondary-k", OpenPalette, None)]);
+    // GPUI's `secondary-` can't be bound, so it is spelled out.
+    let palette = match cfg!(target_os = "macos") {
+        true => "cmd-k",
+        false => "ctrl-k",
+    };
+    cx.bind_keys([KeyBinding::new(palette, OpenPalette, None)]);
 }
 
 /// Something the person can choose in the band, the list or the palette.
@@ -35,6 +41,8 @@ pub enum Run {
     Go(Route),
     Do(AccountId, OrgAction),
     Create(AccountId, ConversationKind),
+    /// The panel on what is protected in an org and how long it keeps things.
+    Privacy(AccountId),
 }
 
 impl Run {
@@ -47,6 +55,7 @@ impl Run {
             Self::Go(route) => store::send(Action::Go(route), cx),
             Self::Do(account, action) => store::send(Action::Org(account, action), cx),
             Self::Create(account, kind) => open_create_dialog(account, kind, window, cx),
+            Self::Privacy(account) => privacy::open(account, window, cx),
         }
     }
 }
@@ -117,4 +126,5 @@ pub fn commands(account: &Account) -> impl Iterator<Item = (&'static str, Run)> 
     create
         .map(move |(label, kind, _)| (label, Run::Create(id, kind)))
         .chain(pages.map(move |(label, page, _)| (label, Run::open(id, page))))
+        .chain([("Privacy and retention", Run::Privacy(id))])
 }

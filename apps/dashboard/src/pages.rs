@@ -10,7 +10,7 @@ use oniontato_admin_api::{
 };
 use oniontato_policy::{GIB, choices::LOG_LEVELS};
 use oniontato_ui_kit::{
-    page_header, row, section_label,
+    choice, page_header, row, section_label,
     text::{bytes, date},
 };
 use parallax::{
@@ -488,19 +488,23 @@ impl Dashboard {
                 },
             );
             let role_path = path.clone();
-            let role = Select::new(
-                SharedString::from(format!("role-{name}")),
-                ROLES.iter().position(|role| role.0 as i32 == member.role),
-                ROLES.iter().map(|role| role.1),
+            let role = choice(
+                Select::new(
+                    SharedString::from(format!("role-{name}")),
+                    ROLES.iter().position(|role| role.0 as i32 == member.role),
+                    ROLES.iter().map(|role| role.1),
+                )
+                .on_change(cx.listener(
+                    move |this, chosen: &Option<usize>, _, cx| {
+                        if let Some((role, _)) = chosen.and_then(|at| ROLES.get(at)) {
+                            let set = MemberChange {
+                                change: Some(member_change::Change::SetRole(*role as i32)),
+                            };
+                            this.act(change(Method::POST, role_path.clone(), set), cx);
+                        }
+                    },
+                )),
             )
-            .on_change(cx.listener(move |this, chosen: &Option<usize>, _, cx| {
-                if let Some((role, _)) = chosen.and_then(|at| ROLES.get(at)) {
-                    let set = MemberChange {
-                        change: Some(member_change::Change::SetRole(*role as i32)),
-                    };
-                    this.act(change(Method::POST, role_path.clone(), set), cx);
-                }
-            }))
             .into_any_element();
             let moderate = |action: ModerationAction| MemberChange {
                 change: Some(member_change::Change::Moderate(action as i32)),
@@ -554,13 +558,15 @@ impl Dashboard {
         let mut body = vec![
             self.field("ttl", "Valid for (hours, empty for the org default)", cx),
             self.field("uses", "Uses (empty for the org default)", cx),
-            Select::new("invite-role", Some(self.picked("invite-role")), roles)
-                .label("Joins as")
-                .on_change(cx.listener(|this, chosen: &Option<usize>, _, cx| {
-                    this.picks.insert("invite-role", chosen.unwrap_or(0));
-                    cx.notify();
-                }))
-                .into_any_element(),
+            choice(
+                Select::new("invite-role", Some(self.picked("invite-role")), roles)
+                    .label("Joins as")
+                    .on_change(cx.listener(|this, chosen: &Option<usize>, _, cx| {
+                        this.picks.insert("invite-role", chosen.unwrap_or(0));
+                        cx.notify();
+                    })),
+            )
+            .into_any_element(),
         ];
         let target = path.clone();
         body.push(button(
@@ -682,18 +688,20 @@ impl Dashboard {
             .iter()
             .position(|(_, make)| variant(&make()) == variant(&config.certificate));
         body.push(
-            Select::new("certificate", kind, CERTIFICATES.iter().map(|row| row.0))
-                .label("Certificate")
-                .on_change(cx.listener(|this, chosen: &Option<usize>, _, cx| {
-                    let Load::Ready(Data::Config(config)) = &mut this.load else {
-                        return;
-                    };
-                    if let Some((_, make)) = chosen.and_then(|at| CERTIFICATES.get(at)) {
-                        config.certificate = make();
-                        cx.notify();
-                    }
-                }))
-                .into_any_element(),
+            choice(
+                Select::new("certificate", kind, CERTIFICATES.iter().map(|row| row.0))
+                    .label("Certificate")
+                    .on_change(cx.listener(|this, chosen: &Option<usize>, _, cx| {
+                        let Load::Ready(Data::Config(config)) = &mut this.load else {
+                            return;
+                        };
+                        if let Some((_, make)) = chosen.and_then(|at| CERTIFICATES.get(at)) {
+                            config.certificate = make();
+                            cx.notify();
+                        }
+                    })),
+            )
+            .into_any_element(),
         );
         let mut invalid = false;
         for field in &FIELDS {
@@ -721,18 +729,20 @@ impl Dashboard {
             .iter()
             .position(|level| level.0 == config.log_level);
         body.push(
-            Select::new("log-level", level, LOG_LEVELS.iter().map(|level| level.1))
-                .label("Log detail")
-                .on_change(cx.listener(|this, chosen: &Option<usize>, _, cx| {
-                    let Load::Ready(Data::Config(config)) = &mut this.load else {
-                        return;
-                    };
-                    if let Some((level, _)) = chosen.and_then(|at| LOG_LEVELS.get(at)) {
-                        config.log_level = (*level).to_owned();
-                        cx.notify();
-                    }
-                }))
-                .into_any_element(),
+            choice(
+                Select::new("log-level", level, LOG_LEVELS.iter().map(|level| level.1))
+                    .label("Log detail")
+                    .on_change(cx.listener(|this, chosen: &Option<usize>, _, cx| {
+                        let Load::Ready(Data::Config(config)) = &mut this.load else {
+                            return;
+                        };
+                        if let Some((level, _)) = chosen.and_then(|at| LOG_LEVELS.get(at)) {
+                            config.log_level = (*level).to_owned();
+                            cx.notify();
+                        }
+                    })),
+            )
+            .into_any_element(),
         );
         body.push(
             Switch::new("start-at-login", config.start_at_login)
@@ -789,21 +799,30 @@ impl Dashboard {
             Data::Channels(channels) => return self.channels(slug, channels, window, cx),
             Data::Config(config) => self.server_settings(config, cx),
             Data::Policy(_) => {
-                let changed = PolicyValues {
-                    settings: self.changes.to_wire(),
-                };
                 let path = format!("orgs/{slug}/policy");
                 let mut body: Vec<AnyElement> = self
                     .form
                     .iter()
                     .map(|form| form.clone().into_any_element())
                     .collect();
+                // Not a `cx.listener`: the form reports into the dashboard, which mustn't be borrowed meanwhile.
+                let (dashboard, form) = (cx.entity(), self.form.clone());
                 body.push(
                     Button::new("save-policy", "Save changes")
-                        .disabled(changed.settings.is_empty())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.act(change(Method::PUT, path.clone(), changed.clone()), cx);
-                        }))
+                        .on_click(move |_, window, cx| {
+                            // What is still being typed belongs to the save: a click need not leave its field.
+                            if let Some(form) = &form {
+                                form.update(cx, |form, cx| form.commit_all(window, cx));
+                            }
+                            dashboard.update(cx, |this, cx| {
+                                if !this.changes.values.is_empty() {
+                                    let changed = PolicyValues {
+                                        settings: this.changes.to_wire(),
+                                    };
+                                    this.act(change(Method::PUT, path.clone(), changed), cx);
+                                }
+                            });
+                        })
                         .into_any_element(),
                 );
                 body
@@ -858,17 +877,23 @@ impl Dashboard {
             .and_then(|org| orgs.iter().position(|other| other.slug == org.slug));
         let picker = (!orgs.is_empty()).then(|| {
             let slugs: Vec<String> = orgs.iter().map(|org| org.slug.clone()).collect();
-            Select::new(
-                "org",
-                chosen,
-                orgs.iter().map(|org| SharedString::from(org.name.clone())),
+            let picked = slugs.clone();
+            choice(
+                Select::new(
+                    // The list reads its options when first shown, so other orgs must be another list.
+                    SharedString::from(format!("org-{}", slugs.join("-"))),
+                    chosen,
+                    orgs.iter().map(|org| SharedString::from(org.name.clone())),
+                )
+                .label("Org")
+                .on_change(cx.listener(
+                    move |this, chosen: &Option<usize>, _, cx| {
+                        if let Some(slug) = chosen.and_then(|at| picked.get(at)) {
+                            this.choose_org(slug.clone(), cx);
+                        }
+                    },
+                )),
             )
-            .label("Org")
-            .on_change(cx.listener(move |this, chosen: &Option<usize>, _, cx| {
-                if let Some(slug) = chosen.and_then(|at| slugs.get(at)) {
-                    this.choose_org(slug.clone(), cx);
-                }
-            }))
         });
         let pages: Vec<_> = PAGES
             .iter()

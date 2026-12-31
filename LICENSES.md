@@ -26,8 +26,8 @@ Each part has its own licence. The full texts are in [`licenses/`](licenses), an
   the reverse can't. `apps/dashboard` starts the server as a child process instead of linking it. Tests may link it, so a
   test binary built from another crate is AGPL-3.0 as a whole and must not be distributed under that crate's licence.
 - MPL files never carry the "Incompatible With Secondary Licenses" notice.
-- Dependencies: MIT, Apache-2.0, BSD, ISC, Zlib, MPL-2.0, Unicode or CC0 only.
+- Dependencies: see the allow list in [`deny.toml`](deny.toml).
 - **The name "Oniontato" and the logo (`assets/brand`) are not licensed.** A fork must use its own.
-- Contributions come in under the licence of the folder they change.
+- Contributions come in under the licence of the folder they change ([CONTRIBUTING.md](CONTRIBUTING.md)).
 
 This page is a summary, not legal advice.

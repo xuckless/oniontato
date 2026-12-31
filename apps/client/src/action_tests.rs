@@ -7,7 +7,8 @@ use oniontato_client_core::{
     action::OrgAction,
     state::{
         AppState, Aside, AsideKind, Body, CallPhase, Connection, CustomRole, Delivery, Join,
-        JoinRequest, Link, Lock, OrgPage, Report, Role, Route, Transfer,
+        JoinRequest, KitOrg, KitStatus, KitStep, Link, Lock, OrgPage, RecoveryWarning, Report,
+        Role, Route, Transfer,
     },
 };
 use oniontato_policy::{Kind, SETTINGS, Value, keys};
@@ -38,6 +39,13 @@ fn name(action: &Action) -> &'static str {
         A::ReadLinkCode { .. } => "ReadLinkCode",
         A::ApproveLink => "ApproveLink",
         A::CancelLink => "CancelLink",
+        A::MakeKit => "MakeKit",
+        A::SaveKit { .. } => "SaveKit",
+        A::PostponeKit => "PostponeKit",
+        A::RefuseKit => "RefuseKit",
+        A::CloseKit => "CloseKit",
+        A::OpenKit { .. } => "OpenKit",
+        A::Restore { .. } => "Restore",
         A::SetPin { .. } => "SetPin",
         A::Lock => "Lock",
         A::Unlock { .. } => "Unlock",
@@ -198,12 +206,29 @@ const CALLS: [&str; 9] = [
 ];
 
 const PIN: [&str; 3] = ["SetPin", "Lock", "Unlock"];
+const KIT: [&str; 7] = [
+    "MakeKit",
+    "SaveKit",
+    "PostponeKit",
+    "RefuseKit",
+    "CloseKit",
+    "OpenKit",
+    "Restore",
+];
 
 #[test]
 fn no_action_is_left_out_of_every_area() {
-    let areas: [&[&str]; 6] = [&JOINING, &CONVERSATIONS, &MESSAGES, &ORG, &CALLS, &PIN];
+    let areas: [&[&str]; 7] = [
+        &JOINING,
+        &CONVERSATIONS,
+        &MESSAGES,
+        &ORG,
+        &CALLS,
+        &PIN,
+        &KIT,
+    ];
     let names: BTreeSet<_> = areas.into_iter().flatten().collect();
-    assert_eq!(names.len(), 75);
+    assert_eq!(names.len(), 82);
 }
 
 /// Acts out every row, each in a window of its own so that no view keeps what the last row did, and gives what they
@@ -213,10 +238,11 @@ fn acted(cx: &mut TestAppContext, rows: Vec<(AppState, Vec<Step>)>) -> BTreeSet<
     for (row, (state, steps)) in rows.into_iter().enumerate() {
         let long = matches!(
             &state.route,
-            Route::Org {
-                page: OrgPage::OrgSettings,
-                ..
-            }
+            Route::AppSettings
+                | Route::Org {
+                    page: OrgPage::OrgSettings,
+                    ..
+                }
         );
         let mut screen = open(cx, state, WIDE);
         if long {
@@ -643,4 +669,91 @@ fn the_lock_has_controls(cx: &mut TestAppContext) {
         (locked, vec![Click("PIN"), Type("1234"), Click("Unlock")]),
     ];
     all_sent(&acted(cx, rows), &PIN);
+}
+
+#[gpui::test]
+fn the_recovery_kit_has_controls(cx: &mut TestAppContext) {
+    let settings = || {
+        let mut state = at(OrgPage::Home, |_| {});
+        state.route = Route::AppSettings;
+        state
+    };
+    let step = |step: KitStep| {
+        let mut state = settings();
+        state.kit_step = step;
+        state
+    };
+    let offered = |status: KitStatus| {
+        let mut state = at(OrgPage::Home, |_| {});
+        state.kit = status;
+        state
+    };
+    let showing = step(KitStep::Showing {
+        code: "AAAA-BBBB-CCCC-DDDD-EEEE-FFFF-GGGG".into(),
+        ask: [1, 3],
+    });
+    let opened = step(KitStep::Opened {
+        orgs: vec![KitOrg {
+            name: "Home".into(),
+            username: "sam".into(),
+            already: false,
+        }],
+    });
+    let restored = || {
+        let mut state = step(KitStep::Restored {
+            accounts: vec![home()],
+        });
+        let account = Arc::make_mut(&mut state.accounts[0]);
+        let mut other = account.devices[0].clone();
+        (other.id, other.current) = (vec![8; 32], false);
+        account.devices.push(other);
+        state
+    };
+    let warned = || {
+        at(OrgPage::Home, |a| {
+            a.recoveries = vec![RecoveryWarning {
+                device_id: vec![9; 32],
+                device_name: "Stranger".into(),
+                at: 0,
+                pending: false,
+            }];
+        })
+    };
+    let rows = vec![
+        (settings(), vec![Click("Make a recovery kit")]),
+        (
+            showing.clone(),
+            vec![
+                Click("First group asked for"),
+                Type("BBBB"),
+                Click("Second group asked for"),
+                Type("DDDD"),
+                Click("Save the file"),
+                Save("/tmp/oniontato-recovery.kit"),
+            ],
+        ),
+        (showing, vec![Click("Cancel")]),
+        (
+            settings(),
+            vec![
+                Click("Use a recovery kit"),
+                Click("Choose the file"),
+                Pick("/tmp/oniontato-recovery.kit"),
+                Click("The kit's code"),
+                Type("AAAA"),
+                Click("Open the kit"),
+            ],
+        ),
+        (opened.clone(), vec![Click("Bring them back")]),
+        (offered(KitStatus::Offered), vec![Click("Later")]),
+        (offered(KitStatus::Later), vec![Click("Don't remind me")]),
+        (restored(), vec![Click("Done")]),
+    ];
+    all_sent(&acted(cx, rows), &KIT);
+    // What stands at the end of a recovery, and over the app once a kit was used on an account.
+    let rows = vec![
+        (restored(), vec![Click("Sign out that device")]),
+        (warned(), vec![Click("See my devices")]),
+    ];
+    all_sent(&acted(cx, rows), &["RevokeDevice", "Open"]);
 }

@@ -180,11 +180,40 @@ Traffic recorded today may be opened by such a computer later. What stands again
 | Call sound and pictures | each frame AES-128-GCM under a key from MLS, one for each sending device and epoch, inside WebRTC's DTLS-SRTP (not counted on). The first bytes of a frame, which the codec needs, stay readable | yes, with 128-bit keys |
 | App to server, server to relay, file transfers, dashboard | TLS with X25519MLKEM768 first; a peer that lacks it gets a classical exchange. Only for direct and relay connections: behind a tunnel or proxy that ends TLS, the handshake is the provider's | yes, between Oniontato's own programs |
 | Stored records, files, backups, PIN | 256-bit symmetric keys; Argon2 | yes |
+| The recovery kit file | XChaCha20-Poly1305 under Argon2id of a random 128-bit code | yes |
 | Signatures of our own: account, device certificate, server key, sign-in, tunnel, call signals | Ed25519 and ML-DSA-65, and both must verify. Ids, invite links and safety numbers are hashes over both public keys | yes |
 | Signatures inside MLS: which device sent a message or changed a group | Ed25519. The ML-DSA suite for MLS is still an IETF draft | **no** |
 | Certificates of the web's authorities | classical. On a direct connection the server's own signature also covers the certificate | no, and not ours to change |
 
 A member of a call can derive the other devices' frame keys, so the keys don't say which member sent a frame.
+
+### The recovery kit
+
+Optional. One file and a code bring a person's accounts back on a new device when every device of theirs is gone:
+account keys, orgs, their addresses, usernames and whom the person verified. No messages, device keys, session tokens or
+storage key. **Whoever has the file and the code can become that person.**
+
+- **The file:** `oniontato-kit\n`, a version byte, a 16 byte salt, then XChaCha20-Poly1305 (24 byte nonce first) with
+  all before the nonce as associated data. The plaintext is the length (u32, big endian), a protobuf of the accounts, and
+  zeros up to a multiple of 4096. Known answers: `crates/crypto/tests-data/recovery-kit-v1.kit`.
+- **The code:** 128 random bits as 26 Crockford base32 characters and 2 check characters (Reed-Solomon over GF(32):
+  any one or two wrong characters are noticed), in 7 groups of 4. It is shown once and stored nowhere.
+- **The key:** Argon2id, 64 MiB, 3 passes, 4 lanes, fixed by the version.
+- **At the server:** the new device sends `Recover`: the account key signs the server, org, the connection's two nonces,
+  the new device's id and whether the other devices are to be signed out. Approval of new devices, suspension, bans and
+  the device limit hold; tries are limited by address, and by account once the signature holds; the audit log says so.
+- **Who hears of it:** the person's devices that were there before, the admin asked to approve it, and contacts who
+  verified the person. A device signed out by it says so and keeps its data.
+
+**A kit can't be cancelled.** The account key never changes, so removing the new device, or changing anything else on the
+server, leaves the kit able to add another. Only an admin suspending the account stops it, and restoring the account lets
+the holder back in. What is left for the real person is then a new account under another username, since a removed
+member's username is never reused.
+
+**What changing the account key would need** (not built): a new account key, certified either by the old one (useless
+against someone who holds it) or, on an admin's word that this is the person, by the org; the same member keeping their
+name, roles and conversations under it; every device of theirs certified again and the rest dropped from all groups;
+contacts told that the key changed and asked to compare safety numbers again; and the kit made anew.
 
 ### What Oniontato answers for, and what it doesn't
 
@@ -205,6 +234,7 @@ A hard line (owner's decision, 2026-12-31). Anything outside the first table is 
 | A downloaded file: it is an ordinary, readable file, so that other apps can open it | The person and their device |
 | An unlocked, stolen or infected device; screenshots; what a member copies or passes on; a modified client | The person |
 | A contact whose safety number was never compared | The two people |
+| A recovery kit and its code in someone else's hands | The person |
 
 **How long data stays is the org's choice**, not Oniontato's: undelivered messages, readable history, files, audit and access logs each have
 a setting in [org-settings.md](org-settings.md), and the app shows members the values that apply to them. A downloaded file stays on the

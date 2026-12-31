@@ -3,12 +3,28 @@
 use std::sync::Arc;
 
 use parallax::{
-    gpui::{self, Image, ImageFormat, ImageSource},
+    TestTextExt as _,
+    gpui::{self, Image, ImageFormat, ImageSource, KeyBinding, NoAction},
     prelude::*,
-    widgets::{Avatar, AvatarSize, AvatarStatus, Heading, Space, Text},
+    widgets::{Avatar, AvatarSize, AvatarStatus, Heading, Space, Text, generic::Select},
 };
 
 use crate::theme::{on_potato, potato};
+
+/// The key context of a [`choice`].
+const CHOICE: &str = "Choice";
+
+/// Binds what [`choice`] needs, once at start.
+pub(crate) fn bind_choice_keys(cx: &mut App) {
+    let keys = ["up", "down", "home", "end", "pageup", "pagedown"];
+    cx.bind_keys(keys.map(|key| KeyBinding::new(key, NoAction, Some(CHOICE))));
+}
+
+/// A select that can be worked with the keys wherever it stands. A `ScrollView` around it binds the arrow keys to
+/// scrolling, which would take them before the select's list hears them; this gives them back.
+pub fn choice(select: Select) -> Div {
+    div().key_context(CHOICE).child(select)
+}
 
 /// The format of an encoded picture, by its first bytes.
 pub fn image_format(bytes: &[u8]) -> Option<ImageFormat> {
@@ -161,4 +177,10 @@ pub fn page_header(title: impl Into<SharedString>, window: &Window, cx: &App) ->
         .border_b_1()
         .border_color(theme.colors.border)
         .child(div().flex_1().min_w_0().child(Heading::h3(title)))
+}
+
+/// A line the person is told, which tests can read back: what is protected, what went wrong.
+pub fn note(words: impl Into<SharedString>) -> impl IntoElement {
+    let words = words.into();
+    Text::muted(words.clone()).test_text(words)
 }

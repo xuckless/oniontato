@@ -28,7 +28,7 @@ type Toggle = (
 const TOGGLES: [Toggle; 3] = [
     (
         "private",
-        "Private mode: calls go through the server, no previews, no automatic downloads",
+        "Private mode: calls go through the server, and notifications show no message text",
         |s| s.privacy == Privacy::Private,
         |s, on| {
             s.privacy = if on {
@@ -40,7 +40,7 @@ const TOGGLES: [Toggle; 3] = [
     ),
     (
         "notification-text",
-        "Show message text in notifications",
+        "Show message text in notifications, where the org allows it",
         |s| s.notifications_show_text,
         |s, on| s.notifications_show_text = on,
     ),
@@ -51,6 +51,29 @@ const TOGGLES: [Toggle; 3] = [
         |s, on| s.read_receipts = on,
     ),
 ];
+
+/// This device's name, saved as it is typed. `typed` is kept by the view so the field never waits for the store.
+pub fn device_name_field<V: 'static>(
+    typed: &Option<SharedString>,
+    keep: fn(&mut V, SharedString),
+    cx: &mut Context<V>,
+) -> AnyElement {
+    let name = typed
+        .clone()
+        .unwrap_or_else(|| store::state(cx).settings.device_name.clone().into());
+    TextField::new("device-name", name)
+        .label("This device's name")
+        .on_change(cx.listener(move |this, text: &SharedString, _, cx| {
+            keep(this, text.clone());
+            let settings = LocalSettings {
+                device_name: text.to_string(),
+                ..store::state(cx).settings.clone()
+            };
+            store::send(Action::ChangeSettings(settings), cx);
+            cx.notify();
+        }))
+        .into_any_element()
+}
 
 pub struct AppSettingsPage {
     /// What is typed; `None` until it is edited, so the field never waits for the store.
@@ -85,24 +108,11 @@ impl Render for AppSettingsPage {
                     .into_any_element()
             })
             .collect();
-        let name = self
-            .device_name
-            .clone()
-            .unwrap_or_else(|| settings.device_name.clone().into());
-        body.push(
-            TextField::new("device-name", name)
-                .label("This device's name")
-                .on_change(cx.listener(|this, text: &SharedString, _, cx| {
-                    this.device_name = Some(text.clone());
-                    let settings = LocalSettings {
-                        device_name: text.to_string(),
-                        ..store::state(cx).settings.clone()
-                    };
-                    store::send(Action::ChangeSettings(settings), cx);
-                    cx.notify();
-                }))
-                .into_any_element(),
-        );
+        body.push(device_name_field(
+            &self.device_name,
+            |this: &mut Self, v| this.device_name = Some(v),
+            cx,
+        ));
         body.push(section_label("Orgs on this device", window, cx).into_any_element());
         if state.accounts.is_empty() {
             body.push(Text::muted("None.").into_any_element());

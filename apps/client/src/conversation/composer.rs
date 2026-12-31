@@ -5,7 +5,10 @@ use oniontato_client_core::{
     state::{Account, Connection, Conversation, Membership, Role},
 };
 use oniontato_policy::keys;
-use oniontato_ui_kit::text::bytes;
+use oniontato_ui_kit::{
+    note,
+    text::{READABLE_WARNING, bytes},
+};
 use parallax::{
     gpui::PathPromptOptions,
     prelude::*,
@@ -214,6 +217,7 @@ impl ConversationPane {
                 .on_click(cx.listener(|this, _, _, cx| this.attach(cx)))
         });
         frame
+            .children(conversation.server_readable.then(|| note(READABLE_WARNING)))
             .children(typing.map(Text::caption))
             .children(mode)
             .child(

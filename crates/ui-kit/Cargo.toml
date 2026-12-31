@@ -14,4 +14,5 @@ workspace = true
 [dependencies]
 parallax.workspace = true
 oniontato-policy.workspace = true
+jiff.workspace = true
 log.workspace = true

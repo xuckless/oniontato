@@ -17,7 +17,7 @@ Small throwaway programs, before any porting.
 - Port the protocol, crypto core, accounts, devices and linking, with the tests that exist today.
 - Built in from the start, even though used later: org ids, a server identity key, full addresses, protocol versions.
 - Licence files per part. Logo and theme.
-- Remove `app/` (Flutter) and the Zig server once their tests pass in Rust.
+- Remove `app/` (Flutter) and the Zig server. Done: they are in the branch `archive/flutter`.
 
 **Done when** two desktop apps can register, sign in and link against the Rust server, and no Dart or Zig is left.
 
@@ -59,6 +59,13 @@ Small throwaway programs, before any porting.
 - Media encrypted end to end. In-call chat, reactions, capture.
 
 **Done when** an 8-person call holds up on a home connection, or the limit is lowered to what does.
+
+## Polishing round
+After the core is built and solid, together with the redesign of the screens.
+- GIF search (Giphy or similar), and links to pictures and GIFs shown as pictures. The sender's app fetches them and sends
+  them as encrypted files, so that readers never contact the other site. Off where the org or the person says so.
+- Emoji picker, `@` suggestions, pasting and dropping files, a full-size picture viewer, voice messages.
+- Notification levels, do not disturb, push to talk, who is in a channel's call.
 
 ## 7. Version 1.0
 - One command in a terminal installs the client or the server: `install.sh` for macOS and Linux, `install.ps1` for Windows.

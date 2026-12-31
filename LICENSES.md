@@ -18,7 +18,6 @@ Each part has its own licence. The full texts are in [`licenses/`](licenses), an
 | `crates/media` | Call media | Apache-2.0 |
 | `crates/tunnel` | Home server to relay connection | Apache-2.0 |
 | `spec/` | Specification text | [CC BY 4.0](licenses/CC-BY-4.0.txt) |
-| `app/`, `server/`, `protocol/` | The earlier Flutter and Zig code, until removed | AGPL-3.0 |
 
 ## Rules
 

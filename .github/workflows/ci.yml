@@ -1,6 +1,6 @@
 name: CI
 
-# By hand only: no runners on the private repo (the owner's decision).
+# By hand only (the owner's decision).
 on:
   workflow_dispatch:
 
@@ -8,131 +8,27 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-env:
-  FLUTTER_VERSION: "3.47.9"
-  ZIG_VERSION: "0.17.0"
-  FRB_VERSION: "2.13.0"
+permissions:
+  contents: read
 
 jobs:
-  server:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: mlugg/setup-zig@v2
-        with:
-          version: ${{ env.ZIG_VERSION }}
-      - run: zig build test
-        working-directory: server
-      - run: zig build -Doptimize=ReleaseSafe
-        working-directory: server
-
-  rust:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
-          components: clippy
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: app/rust
-      - run: cargo clippy --all-targets -- -D warnings
-        working-directory: app/rust
-      - run: cargo test
-        working-directory: app/rust
-      - name: wasm tests
-        working-directory: app/rust
-        run: |
-          WB=$(cargo metadata --format-version 1 | jq -r '.packages[] | select(.name=="wasm-bindgen") | .version')
-          cargo install wasm-bindgen-cli --version "$WB" --locked
-          CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner cargo test --target wasm32-unknown-unknown
-
-  app:
+  test:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: macos-latest
-            target: macos
-          - os: windows-latest
-            target: windows
-          - os: ubuntu-latest
-            target: linux
+        os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: subosito/flutter-action@v2
-        with:
-          flutter-version: ${{ env.FLUTTER_VERSION }}
-          cache: true
-      - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: app/rust
-      - name: Linux deps
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev libsecret-1-dev
-      - run: flutter pub get
-        working-directory: app
-      - name: Generated code is up to date
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          sudo apt-get install -y protobuf-compiler
-          dart pub global activate protoc_plugin
-          cargo install flutter_rust_bridge_codegen --version "$FRB_VERSION" --locked
-          make check-gen
-      - run: flutter analyze
-        working-directory: app
-      - run: flutter test
-        working-directory: app
-      - name: Build (unsigned debug)
-        working-directory: app
-        shell: bash
-        run: |
-          if [ "${{ matrix.target }}" = "macos" ]; then
-            flutter build macos --debug --config-only
-            xcodebuild -workspace macos/Runner.xcworkspace -scheme Runner -configuration Debug \
-              CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO DEVELOPMENT_TEAM= build
-          else
-            flutter build ${{ matrix.target }} --debug
-          fi
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
 
-  web:
+  licences:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: subosito/flutter-action@v2
-        with:
-          flutter-version: ${{ env.FLUTTER_VERSION }}
-          cache: true
-      - uses: dtolnay/rust-toolchain@nightly
-        with:
-          targets: wasm32-unknown-unknown
-          components: rust-src
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: app/rust
-      - run: cargo install flutter_rust_bridge_codegen --version "$FRB_VERSION" --locked
-      - run: flutter pub get
-        working-directory: app
-      - run: flutter test --platform chrome test/validation_test.dart test/reducer_test.dart
-        working-directory: app
-      - run: make build-web
-      - uses: mlugg/setup-zig@v2
-        with:
-          version: ${{ env.ZIG_VERSION }}
-      - name: Server serves the web app with isolation headers
-        shell: bash
-        run: |
-          cp server/.env.example server/.env
-          (cd server && zig build run > /tmp/server.log 2>&1 &)
-          for i in $(seq 1 120); do curl -sf http://localhost:3000/healthz && break; sleep 2; done
-          curl -sI http://localhost:3000/ | tee /tmp/h.txt
-          grep -qi '^cross-origin-opener-policy: same-origin' /tmp/h.txt
-          grep -qi '^cross-origin-embedder-policy: require-corp' /tmp/h.txt
-          grep -qi '^content-security-policy:' /tmp/h.txt
+      - run: cargo install cargo-deny --locked
+      - run: cargo deny check
+      - run: python3 .github/scripts/licence-boundary.py

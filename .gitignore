@@ -26,20 +26,7 @@ key.properties
 google-services.json
 GoogleService-Info.plist
 
-# Zig (server/ also has its own .gitignore)
-zig-out/
-.zig-cache/
-zig-pkg/
-
-# Flutter / Dart (app/ also has its own .gitignore)
-.dart_tool/
-build/
-.flutter-plugins
-.flutter-plugins-dependencies
-coverage/
-/target/
-
-# Rust rewrite
+# Rust
 target/
 *.sqlite
 *.sqlite-*

@@ -1,6 +1,6 @@
 # Oniontato v2: self-hosted orgs (2026-12-30)
 
-Not built yet. Decided by the owner: Parallax UI, Rust server, per-channel encryption opt-out, split licences, own domain
+Mostly built; the roadmap says what isn't. Decided by the owner: Parallax UI, Rust server, per-channel encryption opt-out, split licences, own domain
 plus an Oniontato relay. Points marked **OPEN** are not decided. Order of work: [roadmap.md](roadmap.md).
 
 ## Shape

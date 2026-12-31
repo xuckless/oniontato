@@ -4,6 +4,7 @@
 //! JPEG (with the pictures and videos some cameras append to it), PNG, WebP, HEIC and MP4 or MOV. Read as far as the
 //! metadata written into the file; a track of positions recorded alongside a video is not looked for.
 
+use std::collections::HashMap;
 use std::io::{self, Read, Seek, SeekFrom};
 
 /// New bytes for the file, at an offset.
@@ -20,6 +21,11 @@ const XMP_UUID: [u8; 16] = [
 const MOST_PICTURE: u64 = 512 * 1024 * 1024;
 /// The most of one metadata box that is read.
 const MOST_BOX: u64 = 16 * 1024 * 1024;
+/// Cameras put a few pictures and a video behind a picture. A file with more places that look like one is made to
+/// waste time.
+const MOST_APPENDED: usize = 64;
+/// The boxes that hold boxes with metadata, by how deep they sit.
+const CONTAINERS: [&[u8; 4]; 2] = [b"moov", b"trak"];
 
 #[derive(Clone, Copy)]
 enum Format {
@@ -60,7 +66,7 @@ pub(crate) fn patches(source: &mut (impl Read + Seek)) -> io::Result<Vec<Patch>>
     let picture: fn(&[u8], &mut Vec<Patch>) -> io::Result<()> = match format {
         None => return Ok(patches),
         Some((.., Format::Boxes)) => {
-            boxes(source, 0, len, &mut patches)?;
+            boxes(source, 0, len, 0, &mut patches)?;
             return Ok(patches);
         }
         Some((.., Format::Jpeg)) => jpeg_and_after,
@@ -101,22 +107,29 @@ fn blank_gps(tiff: &mut [u8]) -> Option<()> {
         return None;
     }
     let mut directory = number(tiff, 4, 4)?;
+    // Values don't overlap in a sound file, so what is blanked can't add up to more than the block.
+    let mut left = tiff.len();
     // The picture's directory, then its thumbnail's; a loop between them ends here.
     for _ in 0..4 {
         if directory == 0 {
             break;
         }
         let count = number(tiff, directory, 2)?;
-        for entry in (0..count).map(|i| directory + 2 + i * 12) {
-            if number(tiff, entry, 2)? != 0x8825 {
-                continue;
-            }
+        let mut places = (0..count)
+            .map(|i| directory + 2 + i * 12)
+            .filter(|entry| number(tiff, *entry, 2) == Some(0x8825));
+        let (place, second) = (places.next(), places.next());
+        if second.is_some() {
+            return None;
+        }
+        if let Some(entry) = place {
             let gps = number(tiff, entry + 8, 4)?;
             for field in (0..number(tiff, gps, 2)?).map(|i| gps + 2 + i * 12) {
                 let len = TIFF_SIZES
                     .get(number(tiff, field + 2, 2)?)?
                     .checked_mul(number(tiff, field + 4, 4)?)?;
                 if len > 4 {
+                    left = left.checked_sub(len)?;
                     let at = number(tiff, field + 8, 4)?;
                     tiff.get_mut(at..at.checked_add(len)?)?.fill(0);
                 }
@@ -158,7 +171,9 @@ fn jpeg(file: &[u8], start: usize, patches: &mut Vec<Patch>) -> io::Result<usize
         match marker {
             // Fill bytes, and markers that carry nothing.
             0xFF => at += 1,
-            0x01 | 0xD0..=0xD8 => at += 2,
+            0x01 | 0xD0..=0xD7 => at += 2,
+            // A second start of a picture: no header holds one.
+            0xD8 => return Err(damaged()),
             0xD9 | 0xDA => return Ok(at),
             _ => {
                 let Some(&[high, low]) = file.get(at + 2..at + 4) else {
@@ -186,17 +201,24 @@ fn jpeg(file: &[u8], start: usize, patches: &mut Vec<Patch>) -> io::Result<usize
 /// A JPEG, then the further pictures and the video that cameras put behind it, each with metadata of its own.
 fn jpeg_and_after(file: &[u8], patches: &mut Vec<Patch>) -> io::Result<()> {
     let data = jpeg(file, 0, patches)?;
+    let mut appended = 0;
     for at in data..file.len() {
         let rest = &file[at..];
-        if rest.starts_with(b"\xff\xd8\xff") {
+        let picture = rest.starts_with(b"\xff\xd8\xff");
+        let video = at >= 4 && rest.starts_with(b"ftyp");
+        appended += usize::from(picture || video);
+        if appended > MOST_APPENDED {
+            return Err(damaged());
+        }
+        if picture {
             // Bytes that only look like a picture hold no metadata.
             let _ = jpeg(file, at, patches);
-        } else if rest.starts_with(b"ftyp") && at >= 4 {
+        } else if video {
             let mut video = io::Cursor::new(&file[at - 4..]);
             let len = (file.len() - at + 4) as u64;
             let mut found = Vec::new();
             // As above; what was found before the walk failed still counts.
-            let _ = boxes(&mut video, 0, len, &mut found);
+            let _ = boxes(&mut video, 0, len, 0, &mut found);
             patches.extend(
                 found
                     .into_iter()
@@ -329,11 +351,14 @@ fn boxes(
     source: &mut (impl Read + Seek),
     at: u64,
     end: u64,
+    depth: usize,
     patches: &mut Vec<Patch>,
 ) -> io::Result<()> {
     for found in children(source, at, end)? {
         match &found.kind {
-            b"moov" | b"trak" => boxes(source, found.body, found.end, patches)?,
+            kind if CONTAINERS.get(depth) == Some(&kind) => {
+                boxes(source, found.body, found.end, depth + 1, patches)?;
+            }
             b"udta" => free(&found, patches)?,
             b"meta" => {
                 // HEIC's carries a version before its boxes, QuickTime's doesn't.
@@ -379,7 +404,7 @@ fn heif(
     let data = find(b"idat").map(|found| found.body);
 
     // Which items are metadata, and whether each is EXIF.
-    let mut wanted = Vec::new();
+    let mut wanted = HashMap::new();
     let version = read_at(source, info.body, 1)?[0];
     let first = info.body + if version == 0 { 6 } else { 8 };
     for entry in children(source, first, info.end)? {
@@ -394,7 +419,7 @@ fn heif(
         fields.take(2)?;
         let kind = fields.0.get(..4).ok_or_else(damaged)?;
         if kind == b"Exif" || kind == b"mime" {
-            wanted.push((id, kind == b"Exif"));
+            wanted.insert(id, kind == b"Exif");
         }
     }
 
@@ -406,6 +431,8 @@ fn heif(
     let [offset_size, length_size, base_size, index_size] =
         [12, 8, 4, 0].map(|shift| (sizes >> shift & 0xF) as usize);
     let count = fields.take(if version < 2 { 2 } else { 4 })?;
+    // Metadata is small: all of it together fits what one box may hold.
+    let mut left = MOST_BOX;
     for _ in 0..count {
         let id = fields.take(if version < 2 { 2 } else { 4 })?;
         let method = if version == 0 {
@@ -416,14 +443,19 @@ fn heif(
         fields.take(2)?;
         let base = fields.take(base_size)?;
         let mut extents = Vec::new();
-        for _ in 0..fields.take(2)? {
+        let pieces = fields.take(2)?;
+        // Extents that take no bytes to write can't be many.
+        if offset_size + length_size == 0 && pieces > 1 {
+            return Err(damaged());
+        }
+        for _ in 0..pieces {
             if version > 0 {
                 fields.take(index_size)?;
             }
             let offset = fields.take(offset_size)?;
             extents.push((offset, fields.take(length_size)?));
         }
-        let Some(&(_, is_exif)) = wanted.iter().find(|(wanted, _)| *wanted == id) else {
+        let Some(&is_exif) = wanted.get(&id) else {
             continue;
         };
         // An offset is into the file, or into the `idat` box.
@@ -439,6 +471,7 @@ fn heif(
                 .checked_add(base)
                 .and_then(|at| at.checked_add(offset))
                 .ok_or_else(damaged)?;
+            left = left.checked_sub(len).ok_or_else(damaged)?;
             let bytes = read_at(source, at, len)?;
             let blanked = match (is_exif, whole) {
                 // Four bytes say how far into the rest the TIFF block starts.
@@ -728,6 +761,60 @@ mod tests {
     fn other_files_are_left_alone() {
         for file in [&b""[..], b"GIF89a", b"%PDF-1.7 +27.9881", b"plain text"] {
             assert_eq!(patches(&mut Cursor::new(file)).unwrap(), Vec::new());
+        }
+    }
+
+    /// Files made to overflow the stack, to take hours or to fill the memory.
+    #[test]
+    fn files_made_to_hurt_are_dealt_with_quickly() {
+        let mut nested = boxed(b"ftyp", &[b"qt  "]);
+        let mut inner = Vec::new();
+        for _ in 0..200_000 {
+            let size = (inner.len() as u32 + 8).to_be_bytes();
+            inner = [&size[..], b"moov", &inner].concat();
+            if inner.len() > 64 * 1024 {
+                break;
+            }
+        }
+        // Deep enough to matter: every level says it reaches to the end of the file.
+        for _ in 0..1_000_000 {
+            nested.extend([0, 0, 0, 0]);
+            nested.extend(b"moov");
+        }
+        nested.extend(inner);
+        let plain = encoded(ImageFormat::Jpeg);
+        let starts = [plain.clone(), b"\xff\xd8\xff\xe1\xff\xff".repeat(100_000)].concat();
+        let videos = [plain.clone(), boxed(b"ftyp", &[b"qt  "]).repeat(100_000)].concat();
+        // Two places for the location in one directory.
+        let mut twice = tiff(true);
+        twice[10..12].copy_from_slice(&0x8825u16.to_be_bytes());
+        let twice = jpeg_with(&[segment(0xE1, &[EXIF, &twice].concat())]);
+        // Items in no bytes at all, sixty thousand pieces each.
+        let mut places = vec![1, 0, 0, 0, 0x00, 0x00, 0xff, 0xff];
+        for id in 0..u16::MAX {
+            places.extend([id.to_be_bytes().to_vec(), vec![0, 0, 0, 0, 0xff, 0xff]].concat());
+        }
+        let info = boxed(b"iinf", &[&[0, 0, 0, 0, 0, 0]]);
+        let meta = boxed(
+            b"meta",
+            &[&[0, 0, 0, 0], &info, &boxed(b"iloc", &[&places])],
+        );
+        let pieces = [boxed(b"ftyp", &[b"heic"]), meta].concat();
+        // Name, file, whether it is refused.
+        for (name, file, refused) in [
+            ("boxes within boxes", nested, false),
+            ("picture starts", starts, true),
+            ("video starts", videos, true),
+            ("two places for the location", twice, false),
+            ("extents of no size", pieces, true),
+        ] {
+            let found = patches(&mut Cursor::new(&file));
+            assert_eq!(found.is_err(), refused, "{name}");
+            if let Ok(found) = found {
+                let mut out = file.clone();
+                apply(&found, 0, &mut out);
+                assert!(!holds(&out, PLACE), "{name}");
+            }
         }
     }
 

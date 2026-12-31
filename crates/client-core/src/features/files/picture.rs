@@ -3,9 +3,11 @@
 use std::io::Cursor;
 
 use image::codecs::jpeg::JpegEncoder;
+use image::codecs::png::PngDecoder;
+use image::codecs::webp::WebPDecoder;
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
 
-/// The files that are looked into, by content type. A GIF is never re-encoded: it may move.
+/// The files that are looked into, by content type.
 pub(crate) const PICTURES: [&str; 4] = ["image/jpeg", "image/png", "image/webp", "image/gif"];
 /// The most a thumbnail may be, as `content.proto` says.
 pub(crate) const THUMBNAIL_MAX: usize = 16 * 1024;
@@ -46,16 +48,28 @@ fn decode(bytes: &[u8]) -> Option<DynamicImage> {
     Some(image)
 }
 
+/// Whether the picture may be an animation: one that moves is never encoded anew, or it would stand still.
+fn moving(bytes: &[u8]) -> bool {
+    let file = Cursor::new(bytes);
+    match image::guess_format(bytes) {
+        Ok(ImageFormat::Gif) => true,
+        Ok(ImageFormat::Png) => PngDecoder::new(file)
+            .and_then(|png| png.is_apng())
+            .unwrap_or(true),
+        Ok(ImageFormat::WebP) => WebPDecoder::new(file).map_or(true, |webp| webp.has_animation()),
+        _ => false,
+    }
+}
+
 /// `room` is the most the thumbnail may take in its message. A file that is no readable picture has nothing to show.
 pub(crate) fn picture(bytes: &[u8], quality: &str, room: usize) -> Picture {
     let Some(image) = decode(bytes) else {
         return Picture::default();
     };
-    let moving = image::guess_format(bytes).is_ok_and(|format| format == ImageFormat::Gif);
     let smaller = CAPS
         .iter()
         .find(|(name, ..)| *name == quality)
-        .filter(|_| !moving)
+        .filter(|_| !moving(bytes))
         .and_then(|&(_, edge, quality)| {
             let fits = image.width().max(image.height()) <= edge;
             let resized = match fits {
@@ -152,6 +166,68 @@ mod tests {
         // Less room in the message makes a smaller thumbnail, or none.
         assert!(picture(&big, "original", 2000).thumbnail.len() <= 2000);
         assert!(picture(&big, "original", 10).thumbnail.is_empty());
+    }
+
+    fn riff(kind: &[u8], data: &[u8]) -> Vec<u8> {
+        let len = (data.len() as u32).to_le_bytes();
+        [kind, &len, data, &vec![0; data.len() % 2]].concat()
+    }
+
+    /// Two frames of a still WebP, put together as an animation.
+    fn animated_webp() -> Vec<u8> {
+        let still = encoded(noise(2000, 16), ImageFormat::WebP);
+        let size = [&1999u32.to_le_bytes()[..3], &15u32.to_le_bytes()[..3]].concat();
+        let frame = [&[0; 6][..], &size, &[100, 0, 0, 0], &still[12..]].concat();
+        let body = [
+            b"WEBP".to_vec(),
+            riff(b"VP8X", &[&[2, 0, 0, 0][..], &size].concat()),
+            riff(b"ANIM", &[0; 6]),
+            riff(b"ANMF", &frame),
+            riff(b"ANMF", &frame),
+        ]
+        .concat();
+        riff(b"RIFF", &body)
+    }
+
+    /// A PNG that announces two frames.
+    fn animated_png() -> Vec<u8> {
+        let still = encoded(noise(2000, 16), ImageFormat::Png);
+        let chunk = [b"acTL".as_slice(), &2u32.to_be_bytes(), &[0; 4]].concat();
+        let crc = !chunk.iter().fold(u32::MAX, |crc, byte| {
+            (0..8).fold(crc ^ u32::from(*byte), |crc, _| {
+                (crc >> 1) ^ (0xEDB8_8320 & 0u32.wrapping_sub(crc & 1))
+            })
+        });
+        // After the signature and the header chunk.
+        [
+            &still[..33],
+            &8u32.to_be_bytes(),
+            &chunk,
+            &crc.to_be_bytes(),
+            &still[33..],
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn a_cap_never_makes_an_animation_stand_still() {
+        for (name, file) in [
+            ("gif", encoded(noise(2000, 16), ImageFormat::Gif)),
+            ("webp", animated_webp()),
+            ("png", animated_png()),
+        ] {
+            let found = picture(&file, "low", THUMBNAIL_MAX);
+            assert_eq!((found.width, found.height), (2000, 16), "{name}");
+            assert!(found.smaller.is_none(), "{name}");
+            assert!(!found.thumbnail.is_empty(), "{name}");
+        }
+        for format in [ImageFormat::WebP, ImageFormat::Png] {
+            let still = encoded(noise(2000, 16), format);
+            assert!(
+                picture(&still, "low", THUMBNAIL_MAX).smaller.is_some(),
+                "a still {format:?} is shrunk"
+            );
+        }
     }
 
     #[test]

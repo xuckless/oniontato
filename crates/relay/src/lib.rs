@@ -311,7 +311,8 @@ impl Relay {
                     }
                 },
                 Some(incoming) = async { endpoint.as_ref()?.accept().await } => {
-                    if let Some((incoming, slot)) = self.admit(incoming, &handshakes) {
+                    let most = self.limits.quic_handshakes;
+                    if let Some((incoming, slot)) = mux::admit(incoming, &handshakes, most) {
                         let relay = Arc::clone(&self);
                         connections.spawn(async move {
                             if let Err(error) = relay.handle_quic(incoming, slot).await {
@@ -339,27 +340,6 @@ impl Relay {
             udp,
             Arc::new(quinn::TokioRuntime),
         )
-    }
-
-    /// A handshake slot for this attempt, or nothing for it: then it is asked to prove its address, or ignored.
-    fn admit(
-        &self,
-        incoming: quinn::Incoming,
-        handshakes: &Arc<Semaphore>,
-    ) -> Option<(quinn::Incoming, OwnedSemaphorePermit)> {
-        let crowded = handshakes.available_permits() <= self.limits.quic_handshakes / 2;
-        if crowded && !incoming.remote_address_validated() {
-            // Fails only for one that has proven it already.
-            let _ = incoming.retry();
-            return None;
-        }
-        match Arc::clone(handshakes).try_acquire_owned() {
-            Ok(slot) => Some((incoming, slot)),
-            Err(_) => {
-                incoming.ignore();
-                None
-            }
-        }
     }
 
     /// A home server over QUIC, the only thing that comes that way.

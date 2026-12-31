@@ -88,6 +88,29 @@ pub fn verify_server_hello(
     Versions::agree(offered, served).map_err(|older| Error::InvalidInput(older.advice()))
 }
 
+/// The UDP port this server offers to take the app on, if the offer is its own, for this greeting at this address. Ask
+/// only once [`verify_server_hello`] has accepted the challenge.
+pub fn quic_offer(challenge: &Challenge, client_nonce: &[u8; 32], address: &str) -> Option<u16> {
+    let port = u16::try_from(challenge.quic_port)
+        .ok()
+        .filter(|p| *p != 0)?;
+    let (server_key, org_id, server_nonce) = challenge_parts(challenge).ok()?;
+    let parts: [&[u8]; 5] = [
+        client_nonce,
+        server_nonce,
+        org_id,
+        &challenge.quic_port.to_be_bytes(),
+        address.as_bytes(),
+    ];
+    sign::verify(
+        server_key,
+        context::QUIC_OFFER,
+        &parts,
+        &challenge.quic_signature,
+    )
+    .then_some(port)
+}
+
 /// 60 digits, the same on both sides (a display aid, after Signal's numeric fingerprint): for the id K of each account
 /// key, which covers both of its halves,
 /// `h = SHA-512(0x0000 || K || "oniontato-safety-v2")`, then 5200 times `h = SHA-512(h || K)`; the first 30 bytes give

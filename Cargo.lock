@@ -6409,6 +6409,7 @@ dependencies = [
  "oniontato-schema",
  "oniontato-tunnel",
  "prost",
+ "quinn",
  "rcgen",
  "reqwest",
  "rusqlite",

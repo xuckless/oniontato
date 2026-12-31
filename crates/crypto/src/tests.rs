@@ -12,7 +12,7 @@ use sha2::{Digest as _, Sha256};
 use crate::{
     CHUNK_OVERHEAD, Core, Error, FileKey, MemberDevice, PendingCommit, Received, Record,
     RecordMutation, account::LINK_HPKE, group::pad, open_kit, passphrase_open, passphrase_seal,
-    safety_number, seal::Sealer, seal_kit, verify_server_hello,
+    quic_offer, safety_number, seal::Sealer, seal_kit, verify_server_hello,
 };
 
 const KEY: [u8; 32] = [7; 32];
@@ -1021,4 +1021,40 @@ fn what_a_passphrase_sealed_opens_with_it_alone() {
         assert!(passphrase_open(passphrase, head, &file).is_err(), "{name}");
     }
     assert!(passphrase_seal(b"", HEAD, b"a signing key").is_err());
+}
+
+#[test]
+fn a_quic_offer_holds_only_as_signed_for_this_greeting() {
+    let server = key(1);
+    let nonce = [6; 32];
+    let mut good = hello(&server, &nonce, &[8; 32]);
+    let parts: [&[u8]; 5] = [
+        &nonce,
+        &[4; 32],
+        &ORG,
+        &8443_u32.to_be_bytes(),
+        AT.as_bytes(),
+    ];
+    good.quic_port = 8443;
+    good.quic_signature = server.sign(context::QUIC_OFFER, &parts).unwrap().into();
+    assert_eq!(quic_offer(&good, &nonce, AT), Some(8443));
+    assert_eq!(quic_offer(&good, &[0; 32], AT), None, "another greeting");
+    assert_eq!(quic_offer(&good, &nonce, "https://chat.example.net"), None);
+    type Change = fn(&mut Challenge);
+    let bad: [(&str, Change); 7] = [
+        ("another port", |c| c.quic_port = 443),
+        ("no port", |c| c.quic_port = 0),
+        ("a port past the last", |c| c.quic_port = 65536 + 8443),
+        ("server nonce", |c| c.server_nonce = vec![5; 32].into()),
+        ("org", |c| c.org_id = vec![1; 16].into()),
+        ("no signature", |c| c.quic_signature.clear()),
+        ("another signature", |c| {
+            c.quic_signature = c.signature.clone()
+        }),
+    ];
+    for (name, change) in bad {
+        let mut spoiled = good.clone();
+        change(&mut spoiled);
+        assert_eq!(quic_offer(&spoiled, &nonce, AT), None, "{name}");
+    }
 }

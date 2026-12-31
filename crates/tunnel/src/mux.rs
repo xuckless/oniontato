@@ -9,7 +9,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio_util::compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
 use yamux::{Config, Connection, ConnectionError, Mode};
 
@@ -66,6 +66,28 @@ impl quinn::ConnectionIdGenerator for Ids {
 
     fn cid_lifetime(&self) -> Option<Duration> {
         None
+    }
+}
+
+/// A slot among `handshakes`, of which there are `most`, for this attempt; or nothing for it. Once half are taken, a
+/// sender must first prove that the address it names is its own, so that made-up ones can't take the rest.
+pub fn admit(
+    incoming: quinn::Incoming,
+    handshakes: &Arc<Semaphore>,
+    most: usize,
+) -> Option<(quinn::Incoming, OwnedSemaphorePermit)> {
+    let crowded = handshakes.available_permits() <= most / 2;
+    if crowded && !incoming.remote_address_validated() {
+        // Fails only for one that has proven it already.
+        let _ = incoming.retry();
+        return None;
+    }
+    match Arc::clone(handshakes).try_acquire_owned() {
+        Ok(slot) => Some((incoming, slot)),
+        Err(_) => {
+            incoming.ignore();
+            None
+        }
     }
 }
 

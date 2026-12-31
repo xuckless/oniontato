@@ -5,7 +5,7 @@ use std::cell::Cell;
 use std::io::{self, Write as _};
 use std::path::Path;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 
 use futures::StreamExt;
 use oniontato_admin_api::server_config::Certificate;
@@ -55,6 +55,34 @@ pub(crate) async fn accept<T: AsyncRead + AsyncWrite + Unpin>(
             Ok((stream, SERVED.with(Cell::get)))
         })
         .await
+}
+
+/// `base` for one connection that no [`accept`] runs, as QUIC's: what it serves is noted in the cell.
+pub(crate) fn noting(base: &ServerConfig) -> (ServerConfig, Arc<OnceLock<CertHash>>) {
+    let served = Arc::default();
+    let mut config = base.clone();
+    config.cert_resolver = Arc::new(Noting {
+        inner: Arc::clone(&base.cert_resolver),
+        served: Arc::clone(&served),
+    });
+    (config, served)
+}
+
+#[derive(Debug)]
+struct Noting {
+    inner: Arc<dyn ResolvesServerCert>,
+    served: Arc<OnceLock<CertHash>>,
+}
+
+impl ResolvesServerCert for Noting {
+    fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        SERVED.sync_scope(Cell::default(), || {
+            let key = self.inner.resolve(hello);
+            // Set once: a connection has one handshake.
+            let _ = self.served.set(SERVED.with(Cell::get));
+            key
+        })
+    }
 }
 
 struct Recorded {

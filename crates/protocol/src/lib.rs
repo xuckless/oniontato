@@ -23,6 +23,8 @@ pub const MAX_FRAME: usize = 1024 * 1024;
 pub const WS_PATH: &str = "/v2/ws";
 /// `GET` and `PUT` for file bytes: `/v2/files/{file_id hex}/{chunk index}`, `Authorization: Bearer <session token>`.
 pub const FILES_PATH: &str = "/v2/files";
+/// The ALPN of a QUIC connection from an app: each of its streams carries what a TCP connection would.
+pub const QUIC_ALPN: &[u8] = b"oniontato/1";
 /// Every encrypted file chunk but the last holds this many plaintext bytes.
 pub const FILE_CHUNK: usize = 1024 * 1024;
 
@@ -58,4 +60,7 @@ pub mod context {
     pub const MEDIA_EXPORT: &str = "oniontato media v1";
     /// The release key signs the list of a release's files and their sums.
     pub const RELEASE: &[u8] = b"oniontato-release-v1";
+    /// Server key signs: client_nonce(32) server_nonce(32) org_id(16) port(4, big endian), then the origin the app
+    /// dialled.
+    pub const QUIC_OFFER: &[u8] = b"oniontato-quic-offer-v1";
 }

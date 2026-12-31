@@ -34,6 +34,7 @@ crab_nat.workspace = true
 igd-next.workspace = true
 netdev.workspace = true
 prost.workspace = true
+quinn.workspace = true
 rcgen.workspace = true
 reqwest.workspace = true
 rusqlite.workspace = true

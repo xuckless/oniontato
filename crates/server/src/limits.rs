@@ -93,7 +93,8 @@ struct Window {
 struct State {
     windows: HashMap<(&'static str, Vec<u8>), Window>,
     sweep_at: usize,
-    connections: HashMap<IpAddr, u32>,
+    /// Held by address: sockets, and apart from them QUIC connections (`true`), whose sender a handshake has proven.
+    connections: HashMap<(bool, IpAddr), u32>,
 }
 
 #[derive(Default)]
@@ -162,14 +163,23 @@ impl Limits {
     /// The sockets apps hold open.
     pub(crate) fn open_connections(&self) -> u32 {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.connections.values().sum()
+        let sockets = state.connections.iter().filter(|((quic, _), _)| !quic);
+        sockets.map(|(_, open)| open).sum()
     }
 
     /// A slot for one socket from `address`, freed when dropped.
     pub fn connect(&self, address: IpAddr) -> Result<ConnectionSlot, Error> {
-        let address = source(address);
+        self.hold((false, source(address)))
+    }
+
+    /// As [`Limits::connect`], for one QUIC connection.
+    pub(crate) fn connect_quic(&self, address: IpAddr) -> Result<ConnectionSlot, Error> {
+        self.hold((true, source(address)))
+    }
+
+    fn hold(&self, held: (bool, IpAddr)) -> Result<ConnectionSlot, Error> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let open = state.connections.entry(address).or_insert(0);
+        let open = state.connections.entry(held).or_insert(0);
         if *open >= self.rates.connections_per_address {
             self.refused.fetch_add(1, Ordering::Relaxed);
             return Err(Error::rate_limited(60_000));
@@ -177,23 +187,23 @@ impl Limits {
         *open += 1;
         Ok(ConnectionSlot {
             state: Arc::clone(&self.state),
-            address,
+            held,
         })
     }
 }
 
 pub struct ConnectionSlot {
     state: Arc<Mutex<State>>,
-    address: IpAddr,
+    held: (bool, IpAddr),
 }
 
 impl Drop for ConnectionSlot {
     fn drop(&mut self) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(open) = state.connections.get_mut(&self.address) {
+        if let Some(open) = state.connections.get_mut(&self.held) {
             *open -= 1;
             if *open == 0 {
-                state.connections.remove(&self.address);
+                state.connections.remove(&self.held);
             }
         }
     }

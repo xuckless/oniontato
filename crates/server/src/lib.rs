@@ -31,6 +31,7 @@ pub mod members;
 pub mod orgs;
 pub mod policy;
 pub mod portmap;
+mod quic;
 pub mod reach;
 pub mod recovery;
 pub mod reports;

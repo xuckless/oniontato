@@ -1,6 +1,8 @@
 //! A real relay, real tunnels and TLS visitors, all on loopback. The home side is the tunnel crate as the server uses
 //! it, with a small service behind it in place of the server.
 
+#![allow(clippy::unwrap_used)]
+
 #[path = "../../../tests/e2e/tests/common/pki.rs"]
 mod pki;
 
@@ -269,7 +271,7 @@ async fn echo<T: AsyncRead + AsyncWrite + Unpin>(stream: T, data: &[u8]) -> std:
     timeout(PATIENCE, async {
         tokio::try_join!(
             async {
-                write.write_all(&[b'e']).await?;
+                write.write_all(b"e").await?;
                 write.write_all(data).await?;
                 write.flush().await
             },

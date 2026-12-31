@@ -443,7 +443,10 @@ async fn connect(
         ctx.me().map(|a| a.policy.clone()).unwrap_or_default(),
         ctx.state(),
     );
-    let relay_only = state.settings.privacy == Privacy::Private
+    // The person's privacy level or the org's, whichever is stricter; or the org's route for calls.
+    let relay_only = ctx
+        .me()
+        .is_some_and(|me| state.privacy(&me) == Privacy::Private)
         || policy.text(settings::CALLS_ROUTE) == "server";
     if relay_only && call.ice_servers.is_empty() {
         return Err(Error::Invalid(

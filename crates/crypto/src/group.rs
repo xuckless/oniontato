@@ -79,7 +79,7 @@ pub enum Received {
 }
 
 /// Zeros in `padding` so the encoded size is exactly a step.
-fn pad(content: &Content) -> Vec<u8> {
+pub(crate) fn pad(content: &Content) -> Vec<u8> {
     let mut content = content.clone();
     content.padding = Default::default();
     let base = content.encoded_len();
@@ -407,10 +407,19 @@ impl Core {
         })
     }
 
+    /// Whether messages are padded to fixed sizes; on until told otherwise.
+    pub fn set_padding(&mut self, on: bool) {
+        self.padding = on;
+    }
+
     pub fn encrypt(&mut self, conversation: [u8; 16], content: &Content) -> Result<Vec<u8>> {
         let (signer, _) = self.signer()?;
+        let plain = Zeroizing::new(match self.padding {
+            true => pad(content),
+            false => content.encode_to_vec(),
+        });
         self.group(conversation)?
-            .create_message(&self.provider, &signer, &Zeroizing::new(pad(content)))
+            .create_message(&self.provider, &signer, &plain)
             .map_err(|_| Error::State("cannot encrypt now"))?
             .to_bytes()
             .map_err(|_| Error::Crypto("message encoding"))

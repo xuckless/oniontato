@@ -39,7 +39,9 @@ pub mod choices;
 mod rules;
 mod settings;
 pub use rules::{Refusal, Said};
+mod syntax;
 pub use settings::{SETTINGS, keys};
+pub use syntax::{IpRange, version};
 
 pub const KIB: i64 = 1024;
 pub const MIB: i64 = 1024 * KIB;
@@ -93,6 +95,8 @@ pub enum Kind {
     Text {
         max_chars: u32,
     },
+    /// The id of a picture that is sent and fetched by itself; empty: none.
+    Picture,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -211,15 +215,23 @@ impl Setting {
                 }
                 "is not one of the choices".to_owned()
             }
-            (Kind::Text { max_chars }, Value::Text(text)) => {
-                if text.chars().count() <= max_chars as usize {
-                    return Ok(());
-                }
+            (Kind::Text { max_chars }, Value::Text(text))
+                if text.chars().count() > max_chars as usize =>
+            {
                 format!("is longer than {max_chars} characters")
+            }
+            (Kind::Text { .. } | Kind::Picture, Value::Text(text)) => {
+                let rule = syntax::RULES.iter().find(|(key, ..)| *key == self.key);
+                match rule {
+                    Some((_, reads, problem)) if !text.is_empty() && !reads(text) => {
+                        (*problem).to_owned()
+                    }
+                    _ => return Ok(()),
+                }
             }
             (Kind::Flag, _) => "must be on or off".to_owned(),
             (Kind::Number { .. }, _) => "must be a whole number".to_owned(),
-            (Kind::Choice(_) | Kind::Text { .. }, _) => "must be text".to_owned(),
+            (Kind::Choice(_) | Kind::Text { .. } | Kind::Picture, _) => "must be text".to_owned(),
         };
         Err(PolicyError::Invalid {
             key: self.key,
@@ -289,6 +301,15 @@ impl Who {
     }
 }
 
+/// The "who may" settings a custom role can add to its base role. What the server may read stays the owner's.
+pub const GRANTS: [&str; 5] = [
+    keys::JOINING_WHO_MAY_INVITE,
+    keys::CHANNELS_WHO_MAY_CREATE,
+    keys::CHANNELS_WHO_MAY_CREATE_GROUPS,
+    keys::CHANNELS_WHO_MAY_MENTION_EVERYONE,
+    keys::CALLS_WHO_MAY_START_GROUP_CALLS,
+];
+
 /// An org's values. Keys not set answer their default.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Policy {
@@ -335,12 +356,7 @@ impl Policy {
 
     /// A comma separated text, trimmed, without empty entries.
     pub fn list(&self, key: &str) -> Vec<String> {
-        self.text(key)
-            .split(',')
-            .map(str::trim)
-            .filter(|item| !item.is_empty())
-            .map(str::to_owned)
-            .collect()
+        syntax::items(&self.text(key)).map(str::to_owned).collect()
     }
 
     /// A "who may" setting. Anything unreadable answers the strictest.
@@ -350,6 +366,24 @@ impl Policy {
             "admins" => Who::Admins,
             _ => Who::Owner,
         }
+    }
+
+    /// Whether someone with this role, and what their custom role adds, may do what a "who may" setting is about.
+    pub fn allows(&self, key: &str, role: protocol::Role, grants: &[String]) -> bool {
+        self.who(key).allows(role)
+            || (self.flag(keys::CHANNELS_CUSTOM_ROLES) && grants.iter().any(|grant| grant == key))
+    }
+
+    /// Whether the org takes connections from `address`.
+    pub fn admits(&self, address: std::net::IpAddr) -> bool {
+        let within = |key| {
+            syntax::items(&self.text(key))
+                .filter_map(IpRange::parse)
+                .any(|range| range.contains(address))
+        };
+        !within(keys::SECURITY_BLOCKED_IPS)
+            && (self.text(keys::SECURITY_ALLOWED_IPS).is_empty()
+                || within(keys::SECURITY_ALLOWED_IPS))
     }
 
     pub fn set(&mut self, key: &str, value: Value) -> Result<(), PolicyError> {

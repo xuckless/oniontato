@@ -222,6 +222,7 @@ impl Render for ListPane {
             Connection::Online => (None, false),
             Connection::Connecting => (Some("Connecting…".to_owned()), false),
             Connection::Offline => (Some("Offline".to_owned()), true),
+            Connection::Waiting => (Some("Waiting for an admin".to_owned()), false),
             Connection::Refused { message } => (Some(message.clone()), true),
         };
         let header = div()

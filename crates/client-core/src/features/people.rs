@@ -91,8 +91,8 @@ async fn moderate(ctx: &Ctx, user: Id, action: ModerationAction) -> Result<(), E
 pub(super) async fn handle(ctx: Arc<Ctx>, action: OrgAction) -> Result<(), Error> {
     match action {
         OrgAction::Open(OrgPage::Home | OrgPage::People) => {
-            for row in ctx.db.scan(Table::Members)? {
-                let Some(stored) = conversations::stored_member(&ctx.db, &row.key)? else {
+            for member in conversations::members(&ctx.db)? {
+                let Some(stored) = conversations::stored_member(&ctx.db, &member.id.0)? else {
                     continue;
                 };
                 let wire = protocol::Member::decode(stored.wire.as_slice())
@@ -118,12 +118,30 @@ pub(super) async fn handle(ctx: Arc<Ctx>, action: OrgAction) -> Result<(), Error
         OrgAction::SetVerified { member, verified } => {
             let mut stored: StoredMember = conversations::stored_member(&ctx.db, &member.0)?
                 .ok_or(Error::Invalid("That member is gone."))?;
+            let wire =
+                protocol::Member::decode(stored.wire.as_slice()).map_err(|_| Error::Protocol)?;
+            let accepted = verified && stored.key != wire.account_key;
+            if verified {
+                // The server may have changed the key since the person looked.
+                let number = ctx.core().safety_number(&wire.account_key)?;
+                let shown = ctx
+                    .me()
+                    .and_then(|a| a.members.get(&member)?.safety_number.clone());
+                if shown != Some(number) {
+                    return Err(Error::Invalid(
+                        "Open their profile and compare the safety number shown there first.",
+                    ));
+                }
+                stored.key = wire.account_key.to_vec();
+            }
             stored.verified = verified;
-            // Comparing the numbers again settles a changed key.
-            stored.key_changed &= !verified;
             stored.save(&ctx.db, &member.0)?;
             if let Some(view) = stored.view() {
                 tell(&ctx, FeatureEvent::People(Event::Trust(member, view.trust)));
+            }
+            if accepted {
+                // Signing in again brings the groups in line, now with their devices.
+                ctx.conn.reconnect();
             }
         }
         OrgAction::UpdateProfile {
@@ -141,6 +159,15 @@ pub(super) async fn handle(ctx: Arc<Ctx>, action: OrgAction) -> Result<(), Error
             let set = protocol::SetRole {
                 user_id: member.0.to_vec().into(),
                 role: role as i32 + 1,
+                ..Default::default()
+            };
+            changed(&ctx, client_frame::Body::SetRole(set)).await?;
+        }
+        OrgAction::SetCustomRole { member, role } => {
+            let set = protocol::SetRole {
+                user_id: member.0.to_vec().into(),
+                custom_role_id: role.0.to_vec().into(),
+                ..Default::default()
             };
             changed(&ctx, client_frame::Body::SetRole(set)).await?;
         }

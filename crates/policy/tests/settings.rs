@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use oniontato_policy::{EnforcedBy, Group, Policy, SETTINGS, Value, Who, find, keys};
+use oniontato_policy::{
+    EnforcedBy, GRANTS, Group, IpRange, Policy, SETTINGS, Value, Who, find, keys, version,
+};
 use oniontato_protocol::Role;
 
 const DOCS: &str = include_str!("../../../docs/org-settings.md");
@@ -224,6 +226,10 @@ const ROWS: &[(&str, &str)] = &[
         "Keep server-readable history",
         "retention.readable_history_days",
     ),
+    (
+        "Keep unanswered join requests",
+        "retention.join_request_days",
+    ),
     ("Last seen stored", "retention.last_seen"),
     (
         "Audit log; how long kept",
@@ -420,6 +426,17 @@ fn bad_changes_are_refused_and_change_nothing() {
         (keys::CALLS_MAX_PARTICIPANTS, Value::Number(1)),
         (keys::CALLS_ROUTE, Value::Text("tor".into())),
         (keys::ORG_NAME, Value::Text("x".repeat(65))),
+        (keys::ORG_ICON, Value::Text("icon.png".into())),
+        (keys::ORG_ACCENT_COLOUR, Value::Text("violet".into())),
+        (keys::SECURITY_MIN_CLIENT_VERSION, Value::Text("new".into())),
+        (
+            keys::SECURITY_ALLOWED_IPS,
+            Value::Text("10.0.0.0/8, home".into()),
+        ),
+        (
+            keys::SECURITY_BLOCKED_IPS,
+            Value::Text("10.0.0.0/33".into()),
+        ),
         (
             keys::MESSAGES_DISAPPEAR_MIN_MS,
             Value::Number(100 * 24 * 3_600_000),
@@ -462,4 +479,84 @@ fn wire_round_trips() {
     });
     assert_eq!(Policy::from_wire(&wire), policy);
     assert!(other.apply_wire(&wire).is_err());
+}
+
+#[test]
+fn versions_compare_by_number() {
+    for (text, read) in [
+        ("1.2.3", Some([1, 2, 3])),
+        ("0.10", Some([0, 10, 0])),
+        ("1", None),
+        ("1.2.3.4", None),
+        ("1.2.x", None),
+        ("", None),
+    ] {
+        assert_eq!(version(text), read, "{text}");
+    }
+    assert!(version("0.10.0") > version("0.9.9"));
+}
+
+#[test]
+fn address_ranges_hold_what_they_say() {
+    for (range, address, inside) in [
+        ("203.0.113.0/24", "203.0.113.9", true),
+        ("203.0.113.0/24", "203.0.114.9", false),
+        ("203.0.113.7", "203.0.113.7", true),
+        ("203.0.113.7", "203.0.113.8", false),
+        ("0.0.0.0/0", "1.2.3.4", true),
+        ("0.0.0.0/0", "::1", false),
+        ("10.0.0.0/8", "::ffff:10.1.2.3", true),
+        ("2001:db8::/32", "2001:db8:1::1", true),
+        ("2001:db8::/32", "2001:db9::1", false),
+        ("::/0", "2001:db9::1", true),
+    ] {
+        let read = IpRange::parse(range).unwrap();
+        assert_eq!(
+            read.contains(address.parse().unwrap()),
+            inside,
+            "{address} in {range}"
+        );
+    }
+    for bad in ["", "home", "1.2.3.4/33", "1.2.3/8", "::/129", "1.2.3.4/-1"] {
+        assert_eq!(IpRange::parse(bad), None, "{bad}");
+    }
+}
+
+#[test]
+fn blocked_addresses_stay_out_and_a_list_of_allowed_ones_is_the_whole_list() {
+    for (allowed, blocked, address, admitted) in [
+        ("", "", "1.2.3.4", true),
+        ("10.0.0.0/8", "", "10.1.1.1", true),
+        ("10.0.0.0/8", "", "1.2.3.4", false),
+        ("", "1.2.3.0/24, 5.6.7.8", "5.6.7.8", false),
+        ("10.0.0.0/8", "10.1.0.0/16", "10.1.1.1", false),
+        ("10.0.0.0/8", "10.1.0.0/16", "10.2.1.1", true),
+    ] {
+        let mut policy = Policy::default();
+        for (key, value) in [
+            (keys::SECURITY_ALLOWED_IPS, allowed),
+            (keys::SECURITY_BLOCKED_IPS, blocked),
+        ] {
+            policy.set(key, Value::Text(value.into())).unwrap();
+        }
+        assert_eq!(
+            policy.admits(address.parse().unwrap()),
+            admitted,
+            "{address}, allowed {allowed:?}, blocked {blocked:?}"
+        );
+    }
+}
+
+#[test]
+fn a_custom_role_adds_only_what_can_be_granted_and_only_while_they_are_on() {
+    let mut policy = Policy::default();
+    let grants = [keys::CHANNELS_WHO_MAY_CREATE.to_owned()];
+    let may = |policy: &Policy, key| policy.allows(key, Role::Member, &grants);
+    assert!(!may(&policy, keys::CHANNELS_WHO_MAY_CREATE));
+    policy
+        .set(keys::CHANNELS_CUSTOM_ROLES, Value::Flag(true))
+        .unwrap();
+    assert!(may(&policy, keys::CHANNELS_WHO_MAY_CREATE));
+    assert!(!may(&policy, keys::JOINING_WHO_MAY_INVITE));
+    assert!(!GRANTS.contains(&keys::SECURITY_WHO_MAY_CREATE_READABLE));
 }

@@ -1,26 +1,27 @@
-//! The org's administration: devices, invites and settings.
+//! The org's administration: devices, invites, join requests, its own roles, pictures and settings.
 
 use std::sync::Arc;
 
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use oniontato_policy::Policy;
-use oniontato_protocol::{self as protocol, client_frame, prost::Message as _};
+use oniontato_protocol::{self as protocol, client_frame, server_frame};
 
 use super::{FeatureEvent, tell};
 use crate::{
     AccountId, Id,
-    action::OrgAction,
+    action::{OrgAction, Picture},
     conversations,
     ctx::{Ctx, Error, reply},
     join::{self, Facts},
     reducer,
-    state::{AppState, Device, Invite, OrgPage},
+    state::{AppState, CustomRole, Device, Invite, JoinRequest, OrgPage, Role},
 };
 
 pub(crate) enum Event {
     Devices(Vec<Device>),
     Invites(Vec<Invite>),
     InviteLink(String),
+    JoinRequests(Vec<JoinRequest>),
+    CustomRoles(Vec<CustomRole>),
 }
 
 pub(super) fn reduce(state: &mut AppState, account: AccountId, event: Event) {
@@ -31,7 +32,82 @@ pub(super) fn reduce(state: &mut AppState, account: AccountId, event: Event) {
         Event::Devices(devices) => account.devices = devices,
         Event::Invites(invites) => account.invites = invites,
         Event::InviteLink(link) => account.new_invite_link = Some(link),
+        Event::JoinRequests(requests) => account.join_requests = requests,
+        Event::CustomRoles(roles) => account.custom_roles = roles,
     }
+}
+
+fn join_requests(ctx: &Ctx, list: protocol::JoinRequests) {
+    let requests = list
+        .requests
+        .into_iter()
+        .filter_map(|r| {
+            Some(JoinRequest {
+                id: Id::from_slice(&r.request_id)?,
+                member: Id::from_slice(&r.user_id),
+                username: r.username,
+                display_name: r.display_name,
+                device_name: r.device_name,
+                created_at: r.created_at,
+            })
+        })
+        .collect();
+    tell(ctx, FeatureEvent::Org(Event::JoinRequests(requests)));
+}
+
+fn custom_roles(ctx: &Ctx, list: protocol::CustomRoles) {
+    let roles = list
+        .roles
+        .into_iter()
+        .filter_map(|r| {
+            Some(CustomRole {
+                id: Id::from_slice(&r.role_id)?,
+                base: conversations::role(r.base),
+                name: r.name,
+                grants: r.grants,
+            })
+        })
+        .collect();
+    tell(ctx, FeatureEvent::Org(Event::CustomRoles(roles)));
+}
+
+/// What the server pushes, or answers, of the org's administration. False: it was something else.
+pub(super) fn on_push(ctx: &Ctx, body: &server_frame::Body) -> bool {
+    match body {
+        server_frame::Body::JoinRequests(list) => join_requests(ctx, list.clone()),
+        server_frame::Body::CustomRoles(list) => custom_roles(ctx, list.clone()),
+        _ => return false,
+    }
+    true
+}
+
+/// A request answered by a list that [`on_push`] reads too.
+async fn ask(ctx: &Ctx, body: client_frame::Body) -> Result<(), Error> {
+    let answer = ctx.conn.request(body).await?;
+    match on_push(ctx, &answer) {
+        true => Ok(()),
+        false => Err(Error::Protocol),
+    }
+}
+
+/// What isn't pushed until it changes: the org's roles, and for admins who waits.
+pub(super) async fn signed_in(ctx: &Ctx, role: Role) -> Result<(), Error> {
+    let roles = protocol::ListCustomRoles {};
+    ask(ctx, client_frame::Body::ListCustomRoles(roles)).await?;
+    if role >= Role::Admin {
+        let requests = protocol::ListJoinRequests {};
+        ask(ctx, client_frame::Body::ListJoinRequests(requests)).await?;
+    }
+    Ok(())
+}
+
+fn link(facts: &Facts, addresses: Vec<String>, code: String) -> String {
+    join::invite_link(&protocol::InviteLink {
+        addresses,
+        org: facts.org.clone(),
+        code,
+        server_key: facts.server_key.clone().into(),
+    })
 }
 
 async fn devices(ctx: &Ctx) -> Result<(), Error> {
@@ -45,6 +121,7 @@ async fn devices(ctx: &Ctx) -> Result<(), Error> {
             created_at: d.created_at,
             last_seen_at: d.last_seen_at,
             current: d.current,
+            pending: d.pending,
         })
         .collect();
     tell(ctx, FeatureEvent::Org(Event::Devices(devices)));
@@ -101,22 +178,12 @@ pub(super) async fn handle(ctx: Arc<Ctx>, action: OrgAction) -> Result<(), Error
                 Invite
             )?;
             let facts = Facts::load(&ctx.db)?;
-            let link = protocol::InviteLink {
-                // The server knows where it can be reached today; the addresses joined with may be stale.
-                addresses: if invite.addresses.is_empty() {
-                    facts.addresses
-                } else {
-                    invite.addresses
-                },
-                org: facts.org,
-                code: invite.code,
-                server_key: facts.server_key.into(),
+            // The server knows where it can be reached today; the addresses joined with may be stale.
+            let addresses = match invite.addresses.is_empty() {
+                true => facts.addresses.clone(),
+                false => invite.addresses,
             };
-            let link = format!(
-                "{}{}",
-                join::INVITE_PREFIX,
-                URL_SAFE_NO_PAD.encode(link.encode_to_vec())
-            );
+            let link = link(&facts, addresses, invite.code);
             if !invite.warning.is_empty() {
                 ctx.emit.problem(invite.warning);
             }
@@ -142,7 +209,55 @@ pub(super) async fn handle(ctx: Arc<Ctx>, action: OrgAction) -> Result<(), Error
                 ctx.conn.request(client_frame::Body::SetPolicy(set)).await?,
                 Policy
             )?;
-            join::set_policy(&ctx, policy.settings)?;
+            join::set_policy(&ctx, policy.settings).await?;
+        }
+        OrgAction::ShareLink => {
+            let facts = Facts::load(&ctx.db)?;
+            let link = link(&facts, facts.addresses.clone(), String::new());
+            tell(&ctx, FeatureEvent::Org(Event::InviteLink(link)));
+        }
+        OrgAction::AnswerJoinRequest { request, accept } => {
+            let answer = protocol::AnswerJoinRequest {
+                request_id: request.0.to_vec().into(),
+                accept,
+            };
+            ask(&ctx, client_frame::Body::AnswerJoinRequest(answer)).await?;
+        }
+        OrgAction::SaveCustomRole {
+            role,
+            name,
+            base,
+            grants,
+        } => {
+            let save = protocol::SaveCustomRole {
+                role: Some(protocol::CustomRole {
+                    role_id: role.map(|id| id.0.to_vec()).unwrap_or_default().into(),
+                    name,
+                    // The wire counts roles from `ROLE_GUEST` = 1, in the same order.
+                    base: base as i32 + 1,
+                    grants,
+                }),
+            };
+            ask(&ctx, client_frame::Body::SaveCustomRole(save)).await?;
+        }
+        OrgAction::DeleteCustomRole(role) => {
+            let delete = protocol::DeleteCustomRole {
+                role_id: role.0.to_vec().into(),
+            };
+            ask(&ctx, client_frame::Body::DeleteCustomRole(delete)).await?;
+        }
+        OrgAction::SetOrgPicture { picture, image } => {
+            let picture = match picture {
+                Picture::Icon => protocol::OrgPicture::Icon,
+                Picture::Banner => protocol::OrgPicture::Banner,
+            };
+            let set = protocol::SetOrgPicture {
+                picture: picture as i32,
+                image: image.into(),
+            };
+            let body = client_frame::Body::SetOrgPicture(set);
+            let policy = reply!(ctx.conn.request(body).await?, Policy)?;
+            join::set_policy(&ctx, policy.settings).await?;
         }
         _ => {}
     }

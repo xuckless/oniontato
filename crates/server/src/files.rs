@@ -1,11 +1,12 @@
 //! Files: made and finished over the socket, their bytes moved over HTTP, one file on disk for each chunk.
 
 use std::collections::HashSet;
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
-use axum::extract::{Path, State};
+use axum::extract::{ConnectInfo, Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -401,10 +402,11 @@ impl IntoResponse for Failed {
     }
 }
 
-/// Who sends an HTTP request, and which file it is about. Only a ticket is taken here, never a session's token, and
+/// Who sends an HTTP request and from where, and which file it is about. Only a ticket is taken here, never a session's token, and
 /// the session it was made in must still stand.
 async fn caller(
     app: &App,
+    peer: SocketAddr,
     headers: &HeaderMap,
     file: &str,
     direction: TransferDirection,
@@ -416,7 +418,7 @@ async fn caller(
         .and_then(unhex::<32>)
         .and_then(|ticket| app.tickets.admit(&ticket, id, direction, app.now()))
         .ok_or_else(|| Error::unauthenticated("Ask for a new ticket."))?;
-    let s = session::current(app, session).await?;
+    let s = session::current(app, session, peer.ip(), true).await?;
     app.rate("requests", &s.user, app.limits.rates.requests)?;
     policy::require_on(app, s.org, keys::FILES_ENABLED).await?;
     Ok((s, id))
@@ -424,11 +426,12 @@ async fn caller(
 
 async fn upload(
     State(app): State<Arc<App>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path((file, index)): Path<(String, u32)>,
     headers: HeaderMap,
     body: Body,
 ) -> Result<StatusCode, Failed> {
-    let (s, id) = match caller(&app, &headers, &file, TransferDirection::Up).await {
+    let (s, id) = match caller(&app, peer, &headers, &file, TransferDirection::Up).await {
         Ok(caller) => caller,
         Err(error) => {
             // Answering a sender that is still sending breaks the connection before it can read why.
@@ -501,10 +504,11 @@ async fn upload(
 
 async fn download(
     State(app): State<Arc<App>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path((file, index)): Path<(String, u32)>,
     headers: HeaderMap,
 ) -> Result<Response, Failed> {
-    let (s, id) = caller(&app, &headers, &file, TransferDirection::Down).await?;
+    let (s, id) = caller(&app, peer, &headers, &file, TransferDirection::Down).await?;
     let policy = policy::of(&app, s.org).await?;
     let (user, now) = (s.user, app.now());
     let speed = keys::FILES_DOWNLOAD_SPEED_BPS;

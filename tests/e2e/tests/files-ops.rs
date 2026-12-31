@@ -199,6 +199,7 @@ async fn session_of(server: &Server, username: &str) -> (Session, String) {
                         role: protocol::Role::try_from(row.get::<_, i32>(3)?).unwrap(),
                         username: username.clone(),
                         token_hash,
+                        grants: Vec::new(),
                     })
                 },
             )?)
@@ -1461,4 +1462,56 @@ async fn a_backup_taken_while_running_restores_into_a_new_folder_and_clients_car
         .await;
     pair.ben.say(pair.b, pair.direct, "and back");
     pair.ann.reads(pair.a, pair.direct, "and back").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_address_the_org_refuses_moves_no_file_with_a_ticket_it_holds() {
+    let pair = Pair::new().await;
+    let server = &pair.server;
+    let (s, _) = session_of(server, "ann").await;
+    let (file, up) = created(server, &s, pair.direct, 4).await;
+    assert_eq!(put(server, &file, 0, &up).await, StatusCode::NO_CONTENT);
+    let finish = protocol::FinishFile {
+        file_id: file.clone().into(),
+    };
+    files::finish_file(&server.app, &s, finish).await.unwrap();
+    // A file no message carries yet: its sender takes it down, and takes another up.
+    let (next, up) = created(server, &s, pair.direct, 4).await;
+    let down = ticket_for(server, &s, &file, TransferDirection::Down)
+        .await
+        .unwrap();
+
+    let none = || Value::Text(String::new());
+    for (name, blocked, allowed, refused) in [
+        ("blocked", "127.0.0.0/8", "", Some(StatusCode::FORBIDDEN)),
+        (
+            "not among the allowed",
+            "",
+            "10.0.0.0/8",
+            Some(StatusCode::FORBIDDEN),
+        ),
+        ("neither", "", "", None),
+    ] {
+        let value = |range: &str| match range {
+            "" => none(),
+            range => Value::Text(range.into()),
+        };
+        set(
+            server,
+            &[
+                (keys::SECURITY_BLOCKED_IPS, value(blocked)),
+                (keys::SECURITY_ALLOWED_IPS, value(allowed)),
+            ],
+        )
+        .await;
+        for (method, on, ticket, taken) in [
+            (Method::PUT, &next, &up, StatusCode::NO_CONTENT),
+            (Method::GET, &file, &down, StatusCode::OK),
+        ] {
+            let shown = format!("Ticket {}", hex(ticket));
+            let body: &[u8] = if method == Method::PUT { b"abcd" } else { b"" };
+            let status = http(server, method.clone(), on, 0, Some(&shown), body).await;
+            assert_eq!(status, refused.unwrap_or(taken), "{name}: {method}");
+        }
+    }
 }

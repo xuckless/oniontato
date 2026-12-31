@@ -15,10 +15,13 @@ mod features;
 #[cfg(any(test, feature = "fixtures"))]
 pub mod fixtures;
 mod join;
+mod lock;
 mod messages;
 mod net;
 mod reducer;
 mod trust;
+#[cfg(test)]
+mod trust_tests;
 
 pub use action::Action;
 pub use client::{Client, ClientConfig, MediaEvents, MediaFactory};

@@ -41,6 +41,8 @@ pub struct Core {
     pub(crate) provider: Provider,
     pub(crate) stage: Stage,
     pub(crate) devices: BTreeMap<[u8; 16], Vec<u8>>,
+    /// Not stored: the org's setting, given again at each start.
+    pub(crate) padding: bool,
     sealer: Sealer,
     /// Hashes, so secrets are not held twice.
     persisted: BTreeMap<String, [u8; 32]>,
@@ -75,6 +77,7 @@ impl Core {
             provider: Provider::new().map_err(|_| Error::Crypto("crypto provider"))?,
             stage: Stage::Empty,
             devices: BTreeMap::new(),
+            padding: true,
             sealer: Sealer::new(storage_key),
             persisted: BTreeMap::new(),
         };

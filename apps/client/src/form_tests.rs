@@ -70,6 +70,7 @@ fn typed_settings_commit_on_enter_or_on_leaving(cx: &mut TestAppContext) {
     ];
     for (what, steps, sent) in rows {
         let mut screen = open(cx, settings(&[]), WIDE);
+        screen.tall();
         steps.iter().for_each(|step| screen.act(step));
         assert_eq!(screen.taken(), sent, "{what}");
         screen.close();
@@ -79,6 +80,7 @@ fn typed_settings_commit_on_enter_or_on_leaving(cx: &mut TestAppContext) {
 #[gpui::test]
 fn leaving_the_page_commits(cx: &mut TestAppContext) {
     let mut screen = open(cx, settings(&[]), WIDE);
+    screen.tall();
     screen.click(TTL);
     screen.type_text("0");
     screen.show(at(OrgPage::People, |_| {}));
@@ -97,6 +99,7 @@ fn a_refused_value_is_kept_and_explained(cx: &mut TestAppContext) {
         .map(|problem| problem.to_string())
         .expect("letters are no number");
     let mut screen = open(cx, settings(&[]), WIDE);
+    screen.tall();
     screen.click(TTL);
     screen.type_text("x");
     screen.press("enter");
@@ -111,6 +114,7 @@ fn a_refused_value_is_kept_and_explained(cx: &mut TestAppContext) {
 #[gpui::test]
 fn new_values_from_the_org_take_neither_focus_nor_draft(cx: &mut TestAppContext) {
     let mut screen = open(cx, settings(&[]), WIDE);
+    screen.tall();
     screen.click(MEMBERS);
     screen.type_text("4");
     screen.show(settings(&[

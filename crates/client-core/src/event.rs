@@ -8,8 +8,9 @@ use tokio::sync::mpsc;
 use crate::{
     AccountId, Action, Id,
     features::FeatureEvent,
+    join::Joined,
     state::{
-        Account, Aside, Connection, Conversation, Join, Keeps, Link, LocalSettings, Member,
+        Account, Aside, Connection, Conversation, Join, Keeps, Link, LocalSettings, Lock, Member,
         Message, Older,
     },
 };
@@ -18,8 +19,8 @@ use crate::{
 pub(crate) enum Input {
     Action(Action),
     Event(Event),
-    /// An account is on disk and ready to run.
-    Start(AccountId),
+    /// An account is ready to run.
+    Start(Box<Joined>),
     /// The interface let go of the client.
     Stop,
 }
@@ -32,6 +33,7 @@ pub(crate) enum Event {
     },
     Join(Join),
     Link(Link),
+    Lock(Lock),
     /// An account as loaded from disk.
     Account(Box<Account>),
     Change(AccountId, Change),
@@ -45,6 +47,7 @@ pub(crate) enum Change {
     Org {
         name: String,
         icon: Option<Arc<[u8]>>,
+        banner: Option<Arc<[u8]>>,
         me: Id,
     },
     Policy(Arc<Policy>),
@@ -54,6 +57,11 @@ pub(crate) enum Change {
     Conversation(Box<Conversation>),
     ConversationRemoved(Id),
     Open(Id),
+    /// What was typed comes back to the composer.
+    Draft {
+        conversation: Id,
+        text: String,
+    },
     /// The newest page, replacing what was loaded.
     Timeline {
         conversation: Id,

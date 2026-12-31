@@ -32,6 +32,7 @@ parallax-system = "0.12"
 parallax-tray-icon = "0.12"
 
 anyhow = "1"
+argon2 = "0.5"
 axum = { version = "0.8", features = ["ws"] }
 base64 = "0.22"
 bytes = "1"
@@ -94,6 +95,12 @@ debug = "line-tables-only"
 # Unoptimised cryptography takes over a second for one commit of a large group, which tests and daily use both feel.
 [profile.dev.package."*"]
 opt-level = 2
+# The PIN hash is slow on purpose; unoptimised it is unbearable.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
 
 [profile.dev.package.sqzer-rav1d]
 opt-level = 3

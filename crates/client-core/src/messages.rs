@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     Id,
     action::OrgAction,
+    client,
     conversations::{self, Chat},
     ctx::{Ctx, Due, Error, now, random, reply},
     db::{Row, Table},
@@ -733,7 +734,10 @@ async fn deliver(
         let content = protocol::Content::decode(bytes).map_err(|_| Error::Protocol)?;
         send.epoch = epoch;
         send.ciphertext = ctx
-            .crypto(|core| core.encrypt(conversation.0, &content))?
+            .crypto(|core| {
+                core.set_padding(ctx.me().is_none_or(|me| ctx.state().pads(&me)));
+                core.encrypt(conversation.0, &content)
+            })?
             .into();
     }
     let body = client_frame::Body::SendMessage(send);
@@ -869,6 +873,7 @@ async fn incoming(ctx: &Ctx, event: protocol::Event, source: Source) -> Result<(
             Ok(()) => {}
         }
     }
+    let readable = || Chat::load(&ctx.db, conversation).map(|chat| chat.server_readable());
     match body {
         event::Body::MlsMessage(_) | event::Body::Readable(_) if known => {}
         // What was still on its way when we left.
@@ -877,6 +882,8 @@ async fn incoming(ctx: &Ctx, event: protocol::Event, source: Source) -> Result<(
                 .db
                 .read(Table::Conversations, &conversation.0)?
                 .is_none() => {}
+        // In an encrypted conversation it could only come from the server itself.
+        event::Body::Readable(_) if !readable()? => return Err(Error::Protocol),
         event::Body::MlsMessage(bytes) => {
             let (sender, content) = match listed(ctx, conversation, |core| {
                 core.decrypt(conversation.0, &bytes)
@@ -1405,7 +1412,8 @@ fn keep(ctx: &Ctx, key: Id, action: OrgAction) -> Result<bool, Error> {
 
 /// [`keep`], after which the action is no longer waiting; a refused one isn't either, the person hears why.
 fn settle_action(ctx: &Ctx, key: Id, action: OrgAction) -> Result<bool, Error> {
-    let kept = keep(ctx, key, action);
+    // Refused here whichever way it came: just typed, or left from before the app closed.
+    let kept = client::allowed(ctx, &action).and_then(|()| keep(ctx, key, action));
     done(ctx, key)?;
     kept
 }

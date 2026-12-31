@@ -10,11 +10,13 @@ use std::{
 };
 
 use futures::{Stream, StreamExt};
+use oniontato_crypto::Core;
 use oniontato_media::{CallMedia, MediaConfig, MediaEvent};
 use oniontato_protocol::{self as protocol, client_frame, server_frame};
 use tokio::{
     sync::{mpsc, watch},
     task::AbortHandle,
+    time::timeout,
 };
 
 use crate::{
@@ -24,13 +26,15 @@ use crate::{
     ctx::{Ctx, Due, Error},
     db::{Db, Table},
     event::{Change, Emit, Event, Input},
-    features, join, messages,
+    features, join, lock, messages,
     net::{Conn, Farewell, Link},
     reducer,
-    state::{self, AppState, Join, LocalSettings, OrgPage, Privacy, Route},
+    state::{self, AppState, Join, LocalSettings, Lock, OrgPage, Privacy, Route},
 };
 
 const TYPING_SHOWS: Duration = Duration::from_secs(6);
+/// How long stopping an account waits for its server to hear that a call is over.
+const SIGN_OUT_WAIT: Duration = Duration::from_secs(5);
 
 pub struct ClientConfig {
     pub data_dir: PathBuf,
@@ -149,6 +153,8 @@ struct Engine {
     http: reqwest::Client,
     accounts: BTreeMap<AccountId, Running>,
     order: Vec<AccountId>,
+    /// The stores of accounts that are in memory only: they last as long as the app, locked or not.
+    kept: BTreeMap<AccountId, (Db, Arc<Mutex<Core>>)>,
     /// The join or link under way.
     attempt: Option<AbortHandle>,
 }
@@ -188,6 +194,7 @@ async fn run(
         http: crate::trust::http(),
         accounts: BTreeMap::new(),
         order: Vec::new(),
+        kept: BTreeMap::new(),
         attempt: None,
     };
     if let Err(error) = engine.load() {
@@ -196,6 +203,11 @@ async fn run(
     while let Some(input) = queue.recv().await {
         match input {
             Input::Action(action) => {
+                let refusal = reducer::refusal(&engine.publish.borrow(), &action);
+                if let Some(why) = refusal {
+                    engine.emit.problem(why);
+                    continue;
+                }
                 let asked = engine.publish.borrow().link.clone();
                 engine
                     .publish
@@ -215,13 +227,18 @@ async fn run(
                 }
                 engine.apply(event);
             }
-            Input::Start(account) => {
-                engine.order.push(account);
-                if let Err(error) = engine.save_order().and_then(|()| engine.start(account)) {
+            Input::Start(joined) => {
+                if let Err(error) = engine.add(*joined) {
                     engine.emit.problem(error);
                 }
             }
             Input::Stop => break,
+        }
+    }
+    // What leaves no trace here shouldn't leave a device at its server either.
+    for account in engine.kept.keys().copied().collect::<Vec<_>>() {
+        if let Err(error) = engine.sign_out(account).await {
+            log::warn!("signing out: {error}");
         }
     }
 }
@@ -266,31 +283,75 @@ impl Engine {
             .iter()
             .map(|id| AccountId(*id))
             .collect();
-        for account in self.order.clone() {
-            if let Err(error) = self.start(account) {
-                self.emit.problem(error);
-            }
+        join::sweep(&self.config.data_dir, &self.config.storage_key, &self.order)?;
+        match lock::exists(&self.local)? {
+            true => self.apply(Event::Lock(Lock::Locked)),
+            false => self.start_all(),
         }
+        // Devices signed out here that their servers haven't heard of yet.
         for (row, farewell) in Farewell::all(&self.local)? {
             tokio::spawn(farewell.say(self.local.clone(), row, self.config.storage_key));
         }
         Ok(())
     }
 
+    fn start_all(&mut self) {
+        for account in self.order.clone() {
+            if let Err(error) = self.start(account) {
+                self.emit.problem(error);
+            }
+        }
+    }
+
+    fn add(&mut self, joined: join::Joined) -> Result<(), Error> {
+        let account = joined.account;
+        if let Some((db, core)) = joined.kept {
+            self.kept.insert(account, (db, Arc::new(Mutex::new(core))));
+        }
+        self.order.push(account);
+        self.save_order()?;
+        // One that was finished just as the app locked starts when it is unlocked.
+        match self.publish.borrow().lock {
+            Lock::Locked => return Ok(()),
+            Lock::Off | Lock::Open => {}
+        }
+        self.start(account)
+    }
+
+    /// Ends an account's call and its tasks.
+    async fn stop(running: Running) {
+        let end = features::handle(running.ctx.clone(), OrgAction::EndCall);
+        // The call goes with the tasks whatever the server says.
+        let _ = timeout(SIGN_OUT_WAIT, end).await;
+        running.tasks.iter().for_each(AbortHandle::abort);
+        // Nothing may write a download again once its account is stopped.
+        running.ctx.transfers.stop_all().await;
+    }
+
     fn save_order(&self) -> Result<(), Error> {
-        let bytes: Vec<u8> = self.order.iter().flat_map(|a| a.0).collect();
+        let stored = self.order.iter().filter(|a| !self.kept.contains_key(a));
+        let bytes: Vec<u8> = stored.flat_map(|a| a.0).collect();
         self.local.write(Table::Meta, b"accounts", 0, &bytes)
     }
 
     fn start(&mut self, account: AccountId) -> Result<(), Error> {
-        let (db, core) = join::open(&self.config.data_dir, &self.config.storage_key, account)?;
+        let kept = self.kept.get(&account);
+        let session_only = kept.is_some();
+        let (db, core) = match kept {
+            Some(store) => store.clone(),
+            None => {
+                let (db, core) =
+                    join::open(&self.config.data_dir, &self.config.storage_key, account)?;
+                (db, Arc::new(Mutex::new(core)))
+            }
+        };
         let facts = join::Facts::load(&db)?;
         let (conn, wire) = Conn::new();
         let ctx = Arc::new(Ctx {
             account,
             conn,
             db,
-            core: Arc::new(Mutex::new(core)),
+            core,
             emit: self.emit.clone(),
             http: self.http.clone(),
             dir: self.config.data_dir.clone(),
@@ -304,7 +365,8 @@ impl Engine {
             call_numbers: Mutex::default(),
             new_call_key: Arc::default(),
         });
-        let loaded = join::load(&ctx, &facts)?;
+        let mut loaded = join::load(&ctx, &facts)?;
+        loaded.session_only = session_only;
         self.apply(Event::Account(Box::new(loaded)));
         features::files::interrupted(&ctx)?;
         // What was accepted last time, before anything new is.
@@ -367,24 +429,33 @@ impl Engine {
                 }
             }
             Action::OpenInvite { link } => self.attempt(async move {
-                emit.send(join::preview(link).await.map_or_else(failed, Event::Join));
+                let preview = join::preview(link, None).await;
+                emit.send(preview.map_or_else(failed, Event::Join));
             }),
             Action::Join {
                 link,
                 username,
                 display_name,
+                rules,
+                session_only,
             } => self.attempt(async move {
                 let who = join::Newcomer {
-                    link,
+                    link: link.clone(),
                     username,
                     display_name,
                     device_name,
+                    rules,
+                    session_only,
                 };
                 match join::register(&dir, &key, who).await {
-                    Ok(account) => {
-                        let _ = emit.0.send(Input::Start(account));
+                    Ok(joined) => {
+                        let _ = emit.0.send(Input::Start(Box::new(joined)));
                     }
-                    Err(error) => emit.send(failed(error)),
+                    // Back to the form as the org now stands, so that the person can try again.
+                    Err(error) => {
+                        let form = join::preview(link, Some(error.to_string())).await;
+                        emit.send(form.map_or_else(|_| failed(error), Event::Join));
+                    }
                 }
             }),
             Action::CancelJoin | Action::CancelLink => {
@@ -392,10 +463,21 @@ impl Engine {
                     attempt.abort();
                 }
             }
-            Action::StartLink { invite } => self.attempt(async move {
-                match features::linking::start(dir, key, invite, device_name, emit.clone()).await {
-                    Ok(account) => {
-                        let _ = emit.0.send(Input::Start(account));
+            Action::StartLink {
+                invite,
+                session_only,
+            } => self.attempt(async move {
+                let started = features::linking::start(
+                    dir,
+                    key,
+                    invite,
+                    device_name,
+                    session_only,
+                    emit.clone(),
+                );
+                match started.await {
+                    Ok(joined) => {
+                        let _ = emit.0.send(Input::Start(Box::new(joined)));
                     }
                     Err(error) => emit.send(Event::Link(state::Link::Failed {
                         message: error.to_string(),
@@ -423,6 +505,25 @@ impl Engine {
                         }
                     });
                 }
+            }
+            Action::SetPin { old, new } => {
+                let lock = lock::set(&self.local, &old, &new)?;
+                self.apply(Event::Lock(lock));
+            }
+            Action::Lock => {
+                if let Some(attempt) = self.attempt.take() {
+                    attempt.abort();
+                }
+                for running in std::mem::take(&mut self.accounts).into_values() {
+                    Self::stop(running).await;
+                }
+                // Its idle connections close with it.
+                self.http = crate::trust::http();
+            }
+            Action::Unlock { pin } => {
+                lock::check(&self.local, &pin)?;
+                self.apply(Event::Lock(Lock::Open));
+                self.start_all();
             }
             Action::Go(Route::Org { account, page }) => self.job(account, OrgAction::Open(page)),
             Action::Go(_) | Action::DismissNotice(_) => {}
@@ -479,20 +580,26 @@ impl Engine {
         let Some(running) = self.accounts.remove(&account) else {
             return Ok(());
         };
-        running.tasks.iter().for_each(AbortHandle::abort);
-        match Farewell::keep(&running.ctx, &self.local) {
-            Ok((row, farewell)) => drop(tokio::spawn(farewell.say(
-                self.local.clone(),
-                row,
-                self.config.storage_key,
-            ))),
-            // The wipe goes on.
-            Err(error) => self.emit.problem(error),
+        if self.kept.contains_key(&account) {
+            // What leaves no trace here can't leave a note for later: the server hears it now or not at all.
+            if running.ctx.conn.online() {
+                let body = client_frame::Body::SignOut(protocol::SignOut {});
+                let _ = timeout(SIGN_OUT_WAIT, running.ctx.conn.request(body)).await;
+            }
+        } else {
+            match Farewell::keep(&running.ctx, &self.local) {
+                Ok((row, farewell)) => drop(tokio::spawn(farewell.say(
+                    self.local.clone(),
+                    row,
+                    self.config.storage_key,
+                ))),
+                // The wipe goes on.
+                Err(error) => self.emit.problem(error),
+            }
         }
-        // Nothing may write a download again once its folder is gone.
-        running.ctx.transfers.stop_all().await;
-        drop(running);
+        Self::stop(running).await;
         join::remove(&self.config.data_dir, account);
+        self.kept.remove(&account);
         self.order.retain(|a| *a != account);
         self.apply(Event::Change(account, Change::Removed));
         self.save_order()
@@ -560,8 +667,44 @@ async fn do_due(ctx: &Ctx, due: Due) -> Result<(), Error> {
     done
 }
 
-async fn do_job(ctx: &Arc<Ctx>, job: Job) -> Result<(), Error> {
+/// Where this would say something, a call included.
+fn speaks_in(ctx: &Ctx, action: &OrgAction) -> Option<Id> {
     use OrgAction as A;
+    match action {
+        A::Send { conversation, .. }
+        | A::SendInThread { conversation, .. }
+        | A::Edit { conversation, .. }
+        | A::React { conversation, .. }
+        | A::StartCall { conversation, .. }
+        | A::Forward {
+            to: conversation, ..
+        } => Some(*conversation),
+        A::AnswerCall { .. } => ctx.state().call.as_ref().map(|call| call.conversation),
+        _ => None,
+    }
+}
+
+/// Refuses what would be said where it must not be. The text is not lost: it goes back to the composer.
+pub(crate) fn allowed(ctx: &Ctx, action: &OrgAction) -> Result<(), Error> {
+    let Some(conversation) = speaks_in(ctx, action) else {
+        return Ok(());
+    };
+    let refused = conversations::may_speak(ctx, conversation);
+    if refused.is_err()
+        && let OrgAction::Send { text, .. } = action
+    {
+        let text = text.clone();
+        ctx.emit
+            .change(ctx.account, Change::Draft { conversation, text });
+    }
+    refused
+}
+
+pub(crate) async fn do_job(ctx: &Arc<Ctx>, job: Job) -> Result<(), Error> {
+    use OrgAction as A;
+    if let Job::Action(action) = &job {
+        allowed(ctx, action)?;
+    }
     match job {
         Job::Connected(challenge, session) => {
             features::calls::connected(ctx).await;
@@ -613,7 +756,7 @@ async fn push(ctx: &Arc<Ctx>, body: server_frame::Body) -> Result<(), Error> {
         B::Member(member) => conversations::members_changed(ctx, std::slice::from_ref(&member)),
         B::MemberRemoved(user) => conversations::member_removed(ctx, &user),
         B::Policy(policy) => {
-            join::set_policy(ctx, policy.settings)?;
+            join::set_policy(ctx, policy.settings).await?;
             // It may show or hide who is online.
             conversations::fetch_members(ctx).await
         }

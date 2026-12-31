@@ -4,13 +4,15 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use oniontato_admin_api::{MemberChange, MemberRow, member_change};
-use oniontato_policy::{Policy, keys};
-use oniontato_protocol::{self as protocol, ModerationAction, Role, server_frame};
+use oniontato_policy::{DAY_MS, Policy, keys};
+use oniontato_protocol::{self as protocol, ErrorCode, ModerationAction, Role, server_frame};
 use rusqlite::{Connection, OptionalExtension, Row, ToSql, params};
 
-use crate::app::App;
+use crate::app::{App, random};
 use crate::session::Session;
-use crate::{Error, Reply, account, audit, conversations, devices, files, policy};
+use crate::{
+    Error, Reply, account, approvals, audit, conversations, devices, files, policy, roles,
+};
 
 const ROLES: [(Role, &str); 5] = [
     (Role::Guest, "guest"),
@@ -51,6 +53,30 @@ pub(crate) fn given_role(value: i32) -> Result<Role, Error> {
         .ok_or_else(|| Error::bad_request("There is no such role."))
 }
 
+/// A picture of a known kind, within the limit.
+pub(crate) fn check_picture(image: &[u8], most: usize) -> Result<(), Error> {
+    if image.len() > most {
+        return Err(Error::too_large(format!(
+            "A picture here may be at most {} KiB.",
+            most / 1024
+        )));
+    }
+    let known = IMAGES.iter().any(|(head, at, mark)| {
+        image.starts_with(head) && image.get(*at..).is_some_and(|rest| rest.starts_with(mark))
+    });
+    if known {
+        Ok(())
+    } else {
+        Err(Error::bad_request("A picture must be PNG, JPEG or WebP."))
+    }
+}
+
+/// The settings a custom role lets its members through, as stored.
+pub(crate) fn grants(stored: &str) -> Vec<String> {
+    let split = stored.split(',').filter(|grant| !grant.is_empty());
+    split.map(str::to_owned).collect()
+}
+
 /// A display name, device name or org name.
 pub(crate) fn valid_name(name: &str) -> Result<String, Error> {
     let name = name.trim();
@@ -69,7 +95,8 @@ enum Standing {
 }
 
 enum Change {
-    Role(Role),
+    /// And the custom role it comes from.
+    Role(Role, Option<[u8; 16]>),
     Suspend,
     Restore,
     Kick,
@@ -87,7 +114,7 @@ impl Standing {
             | (Removed, Change::Ban(_)) => Some(Removed),
             (Active | Suspended, Change::Suspend) => Some(Suspended),
             (Active | Suspended, Change::Restore) => Some(Active),
-            (state @ (Active | Suspended), Change::Role(_)) => Some(state),
+            (state @ (Active | Suspended), Change::Role(..)) => Some(state),
             (Removed, _) => None,
         }
     }
@@ -95,7 +122,8 @@ impl Standing {
 
 const COLUMNS: &str =
     "SELECT id, org_id, username, display_name, account_key, role, joined_at, last_seen_at,
-     avatar_version, suspended, removed_at IS NOT NULL FROM users";
+     avatar_version, suspended, removed_at IS NOT NULL, custom_role, leaves_at, coalesce(grants, '')
+     FROM users LEFT JOIN roles ON role_id = custom_role";
 
 pub(crate) struct UserRow {
     pub id: [u8; 16],
@@ -108,6 +136,11 @@ pub(crate) struct UserRow {
     pub last_seen_at: i64,
     pub avatar_version: u32,
     pub suspended: bool,
+    pub custom_role: Option<[u8; 16]>,
+    /// What it lets through besides `role`.
+    pub grants: Vec<String>,
+    /// Guests: when their time is over.
+    pub leaves_at: Option<i64>,
     removed: bool,
 }
 
@@ -125,6 +158,9 @@ impl UserRow {
             avatar_version: row.get(8)?,
             suspended: row.get(9)?,
             removed: row.get(10)?,
+            custom_role: row.get(11)?,
+            leaves_at: row.get(12)?,
+            grants: grants(&row.get::<_, String>(13)?),
         })
     }
 
@@ -150,8 +186,164 @@ impl UserRow {
             last_seen_at: if presence { self.last_seen_at } else { 0 },
             avatar_version: self.avatar_version,
             suspended: self.suspended,
+            custom_role_id: self
+                .custom_role
+                .map(|id| id.to_vec())
+                .unwrap_or_default()
+                .into(),
+            leaves_at: self.leaves_at.unwrap_or(0),
         }
     }
+
+    /// Whether they may still use the org now.
+    pub(crate) fn check_standing(&self, now: i64) -> Result<(), Error> {
+        if self.suspended {
+            return Err(Error::forbidden("Your account is suspended."));
+        }
+        if self.leaves_at.is_some_and(|end| end <= now) {
+            return Err(Error::forbidden("Your time as a guest is over."));
+        }
+        Ok(())
+    }
+}
+
+/// Someone who joins, or the member a new device belongs to, as they presented themselves; the cert was checked.
+pub(crate) struct Newcomer {
+    pub username: String,
+    pub display_name: String,
+    pub account_key: Vec<u8>,
+    pub device: [u8; 32],
+    pub cert: Vec<u8>,
+    pub device_name: String,
+    pub platform: i32,
+}
+
+pub(crate) fn default_role(policy: &Policy) -> Role {
+    match policy.text(keys::JOINING_DEFAULT_ROLE).as_str() {
+        "guest" => Role::Guest,
+        _ => Role::Member,
+    }
+}
+
+pub(crate) fn check_guest(policy: &Policy, role: Role) -> Result<(), Error> {
+    if role == Role::Guest && !policy.flag(keys::JOINING_GUESTS_ALLOWED) {
+        return Err(Error::policy(
+            keys::JOINING_GUESTS_ALLOWED,
+            "This org takes no guests.",
+        ));
+    }
+    Ok(())
+}
+
+/// When someone given this role now has to leave.
+fn leaves_at(policy: &Policy, role: Role, now: i64) -> Option<i64> {
+    (role == Role::Guest).then(|| now + policy.number(keys::JOINING_GUEST_TTL_DAYS) * DAY_MS)
+}
+
+/// Whether the name, account and device can be taken into the org.
+pub(crate) fn check_vacant(
+    c: &Connection,
+    org: [u8; 16],
+    policy: &Policy,
+    who: &Newcomer,
+) -> Result<(), Error> {
+    let reserved = policy.list(keys::JOINING_RESERVED_USERNAMES);
+    let (taken, banned, known): (bool, bool, bool) = c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM users WHERE org_id = ?1 AND username = ?2)
+             OR EXISTS (SELECT 1 FROM approvals WHERE org_id = ?1 AND username = ?2 AND user_id IS NULL),
+                EXISTS (SELECT 1 FROM bans WHERE org_id = ?1 AND account_key = ?3),
+                EXISTS (SELECT 1 FROM users WHERE org_id = ?1 AND account_key = ?3 AND removed_at IS NULL)
+             OR EXISTS (SELECT 1 FROM devices WHERE id = ?4)
+             OR EXISTS (SELECT 1 FROM approvals WHERE device_id = ?4)",
+        params![org, who.username, who.account_key, who.device],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    if taken
+        || reserved
+            .iter()
+            .any(|name| name.to_lowercase() == who.username)
+    {
+        return Err(Error::new(
+            ErrorCode::UsernameTaken,
+            "That username is taken.",
+        ));
+    }
+    if banned {
+        return Err(Error::forbidden("This account is banned from the org."));
+    }
+    if known {
+        return Err(Error::conflict(
+            "This account or device is already registered.",
+        ));
+    }
+    Ok(())
+}
+
+/// Makes the member and their first device. Call inside the transaction that decided to let them in.
+pub(crate) fn enroll(
+    c: &Connection,
+    org: [u8; 16],
+    policy: &Policy,
+    who: &Newcomer,
+    role: Role,
+    now: i64,
+) -> Result<[u8; 16], Error> {
+    check_vacant(c, org, policy, who)?;
+    check_guest(policy, role)?;
+    if let Some(most) = policy.limit(keys::JOINING_MAX_MEMBERS) {
+        let members: i64 = c.query_row(
+            "SELECT count(*) FROM users WHERE org_id = ?1 AND removed_at IS NULL",
+            [org],
+            |row| row.get(0),
+        )?;
+        if u64::try_from(members).unwrap_or(u64::MAX) >= most {
+            return Err(Error::policy(
+                keys::JOINING_MAX_MEMBERS,
+                "This org is full.",
+            ));
+        }
+    }
+    let user: [u8; 16] = random()?;
+    c.execute(
+        "INSERT INTO users (id, org_id, username, display_name, account_key, role, leaves_at, joined_at, last_seen_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0)",
+        params![
+            user,
+            org,
+            who.username,
+            who.display_name,
+            who.account_key,
+            role as i32,
+            leaves_at(policy, role, now),
+            now
+        ],
+    )?;
+    devices::insert(c, org, user, who, now)?;
+    audit::record(c, org, &who.username, "joined", now)?;
+    Ok(user)
+}
+
+/// The admins and owners who can act.
+pub(crate) fn admins(c: &Connection, org: [u8; 16]) -> Result<Vec<[u8; 16]>, Error> {
+    let filter = "removed_at IS NULL AND suspended = 0 AND role >= ?2";
+    let admins = select(c, org, filter, &(Role::Admin as i32))?;
+    Ok(admins.iter().map(|admin| admin.id).collect())
+}
+
+/// Whether the member who made an invite could still make it: one who left or was demoted leaves no way in behind.
+pub(crate) fn may_invite(
+    c: &Connection,
+    org: [u8; 16],
+    policy: &Policy,
+    inviter: [u8; 16],
+    role: Role,
+    now: i64,
+) -> Result<bool, Error> {
+    let inviter = find(c, org, inviter)?;
+    Ok(!inviter.removed
+        && inviter.check_standing(now).is_ok()
+        && inviter.role >= role
+        && policy.allows(keys::JOINING_WHO_MAY_INVITE, inviter.role, &inviter.grants))
 }
 
 /// Rows of the org matching `filter`, a clause over `?1` (the org) and `?2`.
@@ -181,21 +373,20 @@ pub(crate) fn by_device(c: &Connection, device: &[u8; 32]) -> Result<Option<User
     Ok(c.query_row(&sql, [device], UserRow::read).optional()?)
 }
 
-/// Whom the viewer may see in the directory; None is everyone. Sharing a conversation goes both ways.
+/// Whom the viewer may see; None is everyone. Sharing a conversation goes both ways, and always shows the others:
+/// their names and keys are needed there. `browsing` is the directory itself.
 fn visible(
     c: &Connection,
     policy: &Policy,
     viewer: [u8; 16],
     role: Role,
+    browsing: bool,
 ) -> Result<Option<HashSet<[u8; 16]>>, Error> {
-    let shared = match policy.text(keys::JOINING_DIRECTORY_VISIBILITY).as_str() {
-        "all" => return Ok(None),
-        "shared_channels" => true,
-        _ => false,
-    };
-    if role >= Role::Admin {
+    let directory = policy.text(keys::JOINING_DIRECTORY_VISIBILITY);
+    if directory == "all" || role >= Role::Admin {
         return Ok(None);
     }
+    let shared = directory == "shared_channels" || !browsing;
     let mut seen: HashSet<[u8; 16]> = if shared {
         conversations::peers(c, viewer)?.into_iter().collect()
     } else {
@@ -211,13 +402,9 @@ pub(crate) async fn announce(app: &Arc<App>, org: [u8; 16], user: [u8; 16]) -> R
         .db
         .read(move |c| {
             let row = find(c, org, user)?;
-            let mut audience = visible(c, &policy::load(c, org)?, user, Role::Member)?;
+            let mut audience = visible(c, &policy::load(c, org)?, user, Role::Member, false)?;
             if let Some(seen) = &mut audience {
-                seen.extend(
-                    select(c, org, "role >= ?2", &(Role::Admin as i32))?
-                        .iter()
-                        .map(|admin| admin.id),
-                );
+                seen.extend(admins(c, org)?);
             }
             Ok((row, audience))
         })
@@ -243,11 +430,17 @@ pub async fn list_members(app: &Arc<App>, s: &Session, req: protocol::ListMember
         0 => 100,
         limit => limit.min(500),
     } as usize;
+    // Asked for by id, all of them are answered.
+    let limit = limit.max(req.user_ids.len());
+    if req.user_ids.len() > 500 {
+        return Err(Error::too_large("At most 500 members at once."));
+    }
     let (org, viewer, role) = (s.org, s.user, s.role);
     let mut rows = app
         .db
         .read(move |c| {
-            let seen = visible(c, &policy::load(c, org)?, viewer, role)?;
+            let browsing = req.user_ids.is_empty();
+            let seen = visible(c, &policy::load(c, org)?, viewer, role, browsing)?;
             let query = req.query.to_lowercase();
             let mut rows = select(
                 c,
@@ -257,6 +450,7 @@ pub async fn list_members(app: &Arc<App>, s: &Session, req: protocol::ListMember
             )?;
             rows.retain(|row| {
                 seen.as_ref().is_none_or(|seen| seen.contains(&row.id))
+                    && (browsing || req.user_ids.iter().any(|id| id[..] == row.id))
                     && (row.username.contains(&query)
                         || row.display_name.to_lowercase().contains(&query))
             });
@@ -282,7 +476,7 @@ pub async fn get_avatar(app: &Arc<App>, s: &Session, req: protocol::GetAvatar) -
     let (version, image) = app
         .db
         .read(move |c| {
-            if visible(c, &policy::load(c, org)?, viewer, role)?.is_some_and(|seen| !seen.contains(&user)) {
+            if visible(c, &policy::load(c, org)?, viewer, role, false)?.is_some_and(|seen| !seen.contains(&user)) {
                 return Err(Error::not_found("There is no such member."));
             }
             c.query_row(
@@ -306,14 +500,15 @@ pub async fn update_profile(app: &Arc<App>, s: &Session, req: protocol::UpdatePr
     let name = req.display_name.as_deref().map(valid_name).transpose()?;
     // An empty avatar removes it.
     if let Some(image) = req.avatar.as_deref().filter(|image| !image.is_empty()) {
-        if image.len() > AVATAR_MAX {
-            return Err(Error::too_large("A picture may be at most 512 KiB."));
-        }
-        let known = IMAGES.iter().any(|(head, at, mark)| {
-            image.starts_with(head) && image.get(*at..).is_some_and(|rest| rest.starts_with(mark))
-        });
-        if !known {
-            return Err(Error::bad_request("A picture must be PNG, JPEG or WebP."));
+        check_picture(image, AVATAR_MAX)?;
+    }
+    for (key, asked) in [
+        (keys::JOINING_CHANGE_DISPLAY_NAME, name.is_some()),
+        (keys::JOINING_CHANGE_AVATAR, req.avatar.is_some()),
+    ] {
+        // Admins may always.
+        if asked && s.role < Role::Admin {
+            policy::require_on(app, s.org, key).await?;
         }
     }
     let (org, user) = (s.org, s.user);
@@ -345,10 +540,12 @@ fn permit(
     change: &Change,
 ) -> Result<(), Error> {
     let Some(actor) = actor else { return Ok(()) };
-    let owner = actor.role == Role::Owner;
+    let own = target.id == actor.user;
     let allowed = match change {
-        Change::Role(role) => {
-            actor.role >= Role::Admin && *role <= actor.role && (owner || target.role < actor.role)
+        // Stepping down is one's own choice; nobody else touches their equals.
+        Change::Role(role, _) if own => *role < actor.role,
+        Change::Role(role, _) => {
+            actor.role >= Role::Admin && *role <= actor.role && target.role < actor.role
         }
         Change::Delete => target.id == actor.user,
         _ if !policy.flag(keys::MODERATION_ACTIONS) => {
@@ -357,7 +554,7 @@ fn permit(
                 "Moderation is turned off in this org.",
             ));
         }
-        _ => actor.role >= Role::Moderator && target.role < actor.role && target.id != actor.user,
+        _ => actor.role >= Role::Moderator && target.role < actor.role && !own,
     };
     if allowed {
         Ok(())
@@ -386,8 +583,9 @@ async fn apply(
         .write(move |c| {
             let row = find(c, org, target)?;
             let next = row.standing().after(&change).ok_or_else(|| Error::not_found("There is no such member."))?;
-            permit(&policy::load(c, org)?, actor.as_ref(), &row, &change)?;
-            let stays_owner = matches!(change, Change::Role(Role::Owner) | Change::Restore);
+            let policy = policy::load(c, org)?;
+            permit(&policy, actor.as_ref(), &row, &change)?;
+            let stays_owner = matches!(change, Change::Role(Role::Owner, _) | Change::Restore);
             if row.role == Role::Owner && !stays_owner {
                 let owners = select(c, org, "removed_at IS NULL AND suspended = 0 AND role = ?2", &(Role::Owner as i32))?;
                 if owners.iter().all(|owner| owner.id == target) {
@@ -395,8 +593,12 @@ async fn apply(
                 }
             }
             let done: String = match &change {
-                Change::Role(role) => {
-                    c.execute("UPDATE users SET role = ?2 WHERE id = ?1", params![target, *role as i32])?;
+                Change::Role(role, custom) => {
+                    check_guest(&policy, *role)?;
+                    c.execute(
+                        "UPDATE users SET role = ?2, custom_role = ?3, leaves_at = ?4 WHERE id = ?1",
+                        params![target, *role as i32, custom, leaves_at(&policy, *role, now)],
+                    )?;
                     format!("made {} {}", row.username, role_name(*role))
                 }
                 Change::Suspend => format!("suspended {}", row.username),
@@ -417,6 +619,7 @@ async fn apply(
             )?;
             if next == Standing::Removed {
                 devices::revoke(c, target, None, now)?;
+                approvals::withdraw(c, target, None)?;
                 if matches!(change, Change::Delete) || policy::load(c, org)?.text(keys::RETENTION_ON_LEAVE) == "erase" {
                     account::erase(c, target)?;
                 }
@@ -446,9 +649,15 @@ pub async fn set_role(app: &Arc<App>, s: &Session, req: protocol::SetRole) -> Re
         .as_ref()
         .try_into()
         .map_err(|_| Error::bad_request("The user id must be 16 bytes."))?;
-    let role = given_role(req.role)?;
-    apply(app, s.org, Some(s), target, Change::Role(role)).await?;
     let org = s.org;
+    let change = if req.custom_role_id.is_empty() {
+        Change::Role(given_role(req.role)?, None)
+    } else {
+        let id = conversations::id16(&req.custom_role_id)?;
+        let base = app.db.read(move |c| roles::base(c, org, id)).await?;
+        Change::Role(base, Some(id))
+    };
+    apply(app, org, Some(s), target, change).await?;
     let row = app.db.read(move |c| find(c, org, target)).await?;
     Ok(server_frame::Body::Member(row.wire(app)))
 }
@@ -475,6 +684,25 @@ pub async fn moderate(app: &Arc<App>, s: &Session, req: protocol::Moderate) -> R
     let change = moderation(req.action(), req.reason.chars().take(500).collect())?;
     apply(app, s.org, Some(s), target, change).await?;
     Ok(server_frame::Body::Ack(protocol::Ack {}))
+}
+
+/// Guests whose time is over leave, like anyone who is removed.
+pub async fn remove_expired_guests(app: &Arc<App>) -> Result<(), Error> {
+    let now = app.now();
+    let expired: Vec<([u8; 16], [u8; 16])> = app
+        .db
+        .read(move |c| {
+            let mut statement = c.prepare(
+                "SELECT org_id, id FROM users WHERE removed_at IS NULL AND leaves_at <= ?1",
+            )?;
+            let rows = statement.query_map([now], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        })
+        .await?;
+    for (org, guest) in expired {
+        apply(app, org, None, guest, Change::Kick).await?;
+    }
+    Ok(())
 }
 
 /// Every member still in the org, or the one called `username` (removed ones too).
@@ -526,7 +754,7 @@ pub async fn admin_change(
     change: MemberChange,
 ) -> Result<MemberRow, Error> {
     let change = match change.change {
-        Some(member_change::Change::SetRole(role)) => Change::Role(given_role(role)?),
+        Some(member_change::Change::SetRole(role)) => Change::Role(given_role(role)?, None),
         Some(member_change::Change::Moderate(action)) => moderation(
             ModerationAction::try_from(action).unwrap_or_default(),
             String::new(),

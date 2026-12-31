@@ -7,24 +7,48 @@ use oniontato_protocol::{self as protocol, server_frame};
 use rusqlite::{Connection, params};
 
 use crate::app::App;
+use crate::members::Newcomer;
 use crate::session::Session;
-use crate::{Error, Reply, audit, conversations, policy};
+use crate::{Error, Reply, approvals, audit, conversations, policy};
 
 /// Adds a certified device, within the org's limit. Call inside the sign-up's or link's transaction.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn insert(
     c: &Connection,
     org: [u8; 16],
     user: [u8; 16],
-    device: [u8; 32],
-    cert: &[u8],
-    name: &str,
-    platform: i32,
+    who: &Newcomer,
     now: i64,
 ) -> Result<(), Error> {
+    check_room(c, org, user, &who.device)?;
+    // Signing in records when it was last seen, if the org keeps that.
+    c.execute(
+        "INSERT INTO devices (id, user_id, org_id, cert, name, platform, created_at, last_seen_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)",
+        params![
+            who.device,
+            user,
+            org,
+            who.cert,
+            who.device_name,
+            who.platform,
+            now
+        ],
+    )?;
+    Ok(())
+}
+
+/// Whether the member may have one more device, and this one is new. Those waiting for approval count.
+pub(crate) fn check_room(
+    c: &Connection,
+    org: [u8; 16],
+    user: [u8; 16],
+    device: &[u8; 32],
+) -> Result<(), Error> {
     let (held, known): (i64, bool) = c.query_row(
-        "SELECT (SELECT count(*) FROM devices WHERE user_id = ?1 AND revoked_at IS NULL),
-                EXISTS (SELECT 1 FROM devices WHERE id = ?2)",
+        "SELECT (SELECT count(*) FROM devices WHERE user_id = ?1 AND revoked_at IS NULL)
+              + (SELECT count(*) FROM approvals WHERE user_id = ?1),
+                EXISTS (SELECT 1 FROM devices WHERE id = ?2)
+             OR EXISTS (SELECT 1 FROM approvals WHERE device_id = ?2)",
         params![user, device],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
@@ -37,12 +61,6 @@ pub(crate) fn insert(
             "You have as many devices as this org allows.",
         ));
     }
-    // Signing in records when it was last seen, if the org keeps that.
-    c.execute(
-        "INSERT INTO devices (id, user_id, org_id, cert, name, platform, created_at, last_seen_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)",
-        params![device, user, org, cert, name, platform, now],
-    )?;
     Ok(())
 }
 
@@ -92,14 +110,21 @@ pub(crate) fn revoke(
 /// Revokes one of the caller's devices, tells it and closes its sockets.
 async fn remove(app: &Arc<App>, s: &Session, device: [u8; 32]) -> Result<(), Error> {
     let (org, user, username, now) = (s.org, s.user, s.username.clone(), app.now());
-    app.db
+    let waited = app
+        .db
         .write(move |c| {
-            if revoke(c, user, Some(device), now)? == 0 {
+            let waited = approvals::withdraw(c, user, Some(device))? > 0;
+            if !waited && revoke(c, user, Some(device), now)? == 0 {
                 return Err(Error::not_found("There is no such device."));
             }
-            audit::record(c, org, &username, "removed a device", now)
+            audit::record(c, org, &username, "removed a device", now)?;
+            Ok(waited)
         })
         .await?;
+    if waited {
+        app.lobby.decided(&device, false);
+        return approvals::tell_admins(app, org).await;
+    }
     app.registry.push_device(
         &device,
         server_frame::Body::DeviceRevoked(device.to_vec().into()),
@@ -126,9 +151,12 @@ pub async fn list_devices(app: &Arc<App>, s: &Session, _req: protocol::ListDevic
                     created_at: row.get(3)?,
                     last_seen_at: row.get(4)?,
                     current: id == current,
+                    pending: false,
                 })
             })?;
-            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+            let mut devices = rows.collect::<Result<Vec<_>, _>>()?;
+            devices.extend(approvals::devices_of(c, user)?);
+            Ok(devices)
         })
         .await?;
     Ok(server_frame::Body::Devices(protocol::Devices { devices }))

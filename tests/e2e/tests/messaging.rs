@@ -56,6 +56,7 @@ async fn session_of(server: &Server, user: Id, role: oniontato_protocol::Role) -
         user: user.0,
         device,
         role,
+        grants: Vec::new(),
         username,
         token_hash: [0; 32],
     }
@@ -1073,6 +1074,7 @@ async fn announcements_mentions_typing_presence_pins_threads_and_forwarding() {
                         |row| row.get(0),
                     )?,
                     role: oniontato_protocol::Role::Member,
+                    grants: Vec::new(),
                     username: "cat".into(),
                     token_hash: [0; 32],
                 })

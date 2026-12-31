@@ -225,11 +225,12 @@ fn free_port() -> u16 {
         .port()
 }
 
+/// A client's engine over this folder, as a restart finds it.
 pub struct Person {
     pub client: Client,
-    dir: TempDir,
+    pub dir: TempDir,
     /// Where the stand-in of a stopped app lives. Its engine writes there, so the folder lasts as long as it does.
-    away: Option<TempDir>,
+    pub away: Option<TempDir>,
     pub name: &'static str,
 }
 
@@ -242,7 +243,7 @@ impl Person {
     pub fn new(name: &'static str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         Self {
-            client: Self::open(dir.path()),
+            client: Self::client(dir.path()),
             dir,
             away: None,
             name,
@@ -252,17 +253,17 @@ impl Person {
     /// Quits the app; until [`Person::start`] another one runs in its place, on an empty folder.
     pub fn stop(&mut self) {
         let empty = tempfile::tempdir().unwrap();
-        self.client = Self::open(empty.path());
+        self.client = Self::client(empty.path());
         self.away = Some(empty);
     }
 
     /// Opens the app again on the same folder.
     pub fn start(&mut self) {
         self.stop();
-        self.client = Self::open(self.dir.path());
+        self.client = Self::client(self.dir.path());
     }
 
-    fn open(dir: &Path) -> Client {
+    pub fn client(dir: &Path) -> Client {
         Client::start(ClientConfig {
             data_dir: dir.to_owned(),
             storage_key: [7; 32],
@@ -278,7 +279,7 @@ impl Person {
     /// Ends this app and starts it again on the same data.
     pub async fn restart(&mut self) {
         let mut old = self.client.changes();
-        self.client = Self::open(self.dir.path());
+        self.client = Self::client(self.dir.path());
         // The old engine has let go of the data once its changes end.
         tokio::time::timeout(PATIENCE, async { while old.next().await.is_some() {} })
             .await
@@ -313,6 +314,8 @@ impl Person {
             link,
             username: self.name.into(),
             display_name: self.name.into(),
+            rules: String::new(),
+            session_only: false,
         });
         self.until("joining", |s| {
             s.accounts
@@ -390,7 +393,10 @@ impl Person {
 
 /// Links `new`'s device to the account `from` holds, and returns the account there.
 pub async fn link(new: &Person, from: &Person, account: AccountId, invite: String) -> AccountId {
-    new.client.send(Action::StartLink { invite });
+    new.client.send(Action::StartLink {
+        invite,
+        session_only: false,
+    });
     let code = new
         .until("the link code", |s| match &s.link {
             Link::Showing { code, .. } => Some(code.clone()),

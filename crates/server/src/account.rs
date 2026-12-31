@@ -27,7 +27,8 @@ pub(crate) fn erase(c: &Connection, user: [u8; 16]) -> Result<(), Error> {
         "DELETE FROM mailbox WHERE device_id IN (SELECT id FROM devices WHERE user_id = ?1)",
         "DELETE FROM sent WHERE device_id IN (SELECT id FROM devices WHERE user_id = ?1)",
         "UPDATE devices SET name = '', last_seen_at = 0 WHERE user_id = ?1",
-        "UPDATE users SET display_name = '', avatar = NULL, last_seen_at = 0 WHERE id = ?1",
+        "UPDATE users SET display_name = '', avatar = NULL, custom_role = NULL, leaves_at = NULL, last_seen_at = 0
+         WHERE id = ?1",
     ] {
         c.execute(sql, [user])?;
     }
@@ -83,8 +84,9 @@ fn holdings(c: &Connection, user: [u8; 16], skip: u64) -> Result<protocol::Accou
         protocol::AccountData::default()
     } else {
         c.query_row(
-        "SELECT o.name, u.username, u.display_name, u.role, u.joined_at, u.last_seen_at, u.avatar
-         FROM users u JOIN orgs o ON o.id = u.org_id WHERE u.id = ?1",
+        "SELECT o.name, u.username, u.display_name, u.role, u.joined_at, u.last_seen_at, u.avatar,
+                r.title, u.leaves_at
+         FROM users u JOIN orgs o ON o.id = u.org_id LEFT JOIN roles r ON r.role_id = u.custom_role WHERE u.id = ?1",
         [user],
         |row| {
             Ok(protocol::AccountData {
@@ -95,6 +97,8 @@ fn holdings(c: &Connection, user: [u8; 16], skip: u64) -> Result<protocol::Accou
                 joined_at: row.get(4)?,
                 last_seen_at: row.get(5)?,
                 avatar: row.get::<_, Option<Vec<u8>>>(6)?.unwrap_or_default().into(),
+                custom_role: row.get::<_, Option<String>>(7)?.unwrap_or_default(),
+                leaves_at: row.get::<_, Option<i64>>(8)?.unwrap_or_default(),
                 ..Default::default()
             })
         },
@@ -201,6 +205,20 @@ fn holdings(c: &Connection, user: [u8; 16], skip: u64) -> Result<protocol::Accou
             })
         },
         &mut all.reports,
+    )?;
+    // Devices an admin has yet to approve.
+    page.fill(
+        c,
+        "SELECT device_name, created_at FROM approvals WHERE user_id = ?1 ORDER BY created_at, id",
+        user,
+        |row| {
+            Ok(export::Device {
+                name: row.get(0)?,
+                created_at: row.get(1)?,
+                ..Default::default()
+            })
+        },
+        &mut all.waiting_devices,
     )?;
     all.more = page.more;
     Ok(all)

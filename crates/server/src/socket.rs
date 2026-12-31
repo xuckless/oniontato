@@ -17,11 +17,11 @@ use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep_until};
 
 use crate::app::{App, Outbound, QUEUE};
-use crate::session::{self, Greeting, Session, SignedIn};
+use crate::session::{self, Entry, Greeting, Session, SignedIn};
 use crate::tls::CertHash;
 use crate::{
-    Error, Reply, account, calls, conversations, delivery, devices, files, history, invites,
-    keys as key_packages, linking, mailbox, members, policy, reports,
+    Error, Reply, account, approvals, calls, conversations, delivery, devices, files, history,
+    invites, keys as key_packages, linking, mailbox, members, orgs, policy, reports, roles,
 };
 
 pub fn routes() -> Router<Arc<App>> {
@@ -65,6 +65,8 @@ enum Conn {
     New(CertHash),
     Greeted(Greeting),
     Linking(Greeting, [u8; 16], mpsc::Receiver<Outbound>),
+    /// For an admin to let the device in.
+    Waiting(Greeting, [u8; 32], u64, mpsc::Receiver<Outbound>),
     SignedIn(Box<SignedIn>, u64, mpsc::Receiver<Outbound>),
 }
 
@@ -74,13 +76,15 @@ impl Conn {
         Duration::from_secs(match self {
             Self::New(_) | Self::Greeted(_) => 30,
             Self::Linking(..) => linking::TTL_MS as u64 / 1000,
-            Self::SignedIn(..) => 300,
+            Self::Waiting(..) | Self::SignedIn(..) => 300,
         })
     }
 
     async fn pushed(&mut self) -> Option<Outbound> {
         match self {
-            Self::Linking(_, _, rx) | Self::SignedIn(_, _, rx) => rx.recv().await,
+            Self::Linking(_, _, rx) | Self::SignedIn(_, _, rx) | Self::Waiting(_, _, _, rx) => {
+                rx.recv().await
+            }
             Self::New(_) | Self::Greeted(_) => std::future::pending().await,
         }
     }
@@ -99,9 +103,15 @@ async fn serve(
         let frame = tokio::select! {
             () = sleep_until(deadline) => break,
             pushed = conn.pushed() => match (pushed, &conn) {
+                // The offer or the decision, which is all a waiting device is sent: it may sign in from here on, so
+                // that its answer can't overtake the change.
+                (Some(Outbound::Frame(frame)), Conn::Linking(greeting, ..) | Conn::Waiting(greeting, ..)) => {
+                    conn = Conn::Greeted(greeting.clone());
+                    *frame
+                }
                 (Some(Outbound::Frame(frame)), _) => *frame,
-                // The offer was delivered and the link is gone; the new device now signs in.
-                (None, Conn::Linking(greeting, ..)) => {
+                // It was let go without one.
+                (None, Conn::Linking(greeting, ..) | Conn::Waiting(greeting, ..)) => {
                     conn = Conn::Greeted(greeting.clone());
                     continue;
                 }
@@ -124,7 +134,7 @@ async fn serve(
                 // is asked again once the client has signed in anew.
                 if reply.is_err()
                     && let Conn::SignedIn(signed, ..) = &conn
-                    && session::over(&app, signed.token_hash).await
+                    && session::over(&app, signed.token_hash, address).await
                 {
                     break;
                 }
@@ -156,6 +166,7 @@ async fn close(app: &Arc<App>, conn: Conn) {
     match conn {
         Conn::New(_) | Conn::Greeted(_) => {}
         Conn::Linking(_, link, _) => app.links.close(&link),
+        Conn::Waiting(_, _, id, _) => app.lobby.leave(id),
         Conn::SignedIn(signed, id, _) => {
             let session = signed.session;
             app.registry.remove(id);
@@ -169,6 +180,38 @@ async fn close(app: &Arc<App>, conn: Conn) {
     }
 }
 
+/// The session, or why it ended: then the socket goes too, so it gets no more pushes and the app signs in anew.
+async fn still_valid(
+    app: &App,
+    signed: &SignedIn,
+    id: u64,
+    address: IpAddr,
+    active: bool,
+) -> Result<Session, Error> {
+    let session = session::current(app, signed.token_hash, address, active).await;
+    if matches!(session, Err(Error::Api { .. })) {
+        app.registry.close(id);
+    }
+    session
+}
+
+/// Lets a waiting device go on if its request is no longer open, however it ended.
+async fn settled(app: &App, device: [u8; 32]) -> Result<(), Error> {
+    let (waits, accepted) = app
+        .db
+        .read(move |c| {
+            Ok((
+                approvals::waits(c, &device)?,
+                members::by_device(c, &device)?.is_some(),
+            ))
+        })
+        .await?;
+    if !waits {
+        app.lobby.decided(&device, accepted);
+    }
+    Ok(())
+}
+
 /// Every transition of [`Conn`] is an arm here.
 async fn handle(
     app: &Arc<App>,
@@ -179,9 +222,18 @@ async fn handle(
 ) -> Reply {
     use client_frame::Body as B;
     match (&*conn, body) {
-        (_, B::Ping(_)) => Ok(server_frame::Body::Pong(protocol::Pong {
-            server_time: app.now(),
-        })),
+        (state, B::Ping(_)) => {
+            match state {
+                Conn::Waiting(_, device, ..) => settled(app, *device).await?,
+                Conn::SignedIn(signed, id, _) => {
+                    still_valid(app, signed, *id, address, false).await?;
+                }
+                _ => {}
+            }
+            Ok(server_frame::Body::Pong(protocol::Pong {
+                server_time: app.now(),
+            }))
+        }
         (&Conn::New(certificate), B::Hello(req)) => {
             let (greeting, challenge) = session::hello(app, req, address, web, certificate).await?;
             *conn = Conn::Greeted(greeting);
@@ -189,11 +241,21 @@ async fn handle(
         }
         (Conn::Greeted(greeting), body @ (B::Authenticate(_) | B::Resume(_) | B::Register(_))) => {
             let joined = matches!(body, B::Register(_));
-            let (signed, reply) = match body {
+            let entry = match body {
                 B::Authenticate(req) => session::authenticate(app, greeting, req, address).await?,
                 B::Resume(req) => session::resume(app, greeting, req, address).await?,
                 B::Register(req) => session::register(app, greeting, req, address).await?,
                 _ => return Err(Error::internal("not a sign-in")),
+            };
+            let (signed, reply) = match entry {
+                Entry::SignedIn(signed, reply) => (signed, reply),
+                Entry::Waits(device) => {
+                    let (id, rx) = app.lobby.enter(device);
+                    *conn = Conn::Waiting(greeting.clone(), device, id, rx);
+                    // An admin may have been faster than this socket.
+                    settled(app, device).await?;
+                    return Ok(server_frame::Body::JoinPending(protocol::JoinPending {}));
+                }
             };
             let Session {
                 org, user, device, ..
@@ -202,7 +264,7 @@ async fn handle(
             let (tx, rx) = mpsc::channel(QUEUE);
             let id = mailbox::connect(app, org, user, device, tx).await;
             let session = signed.session.clone();
-            *conn = Conn::SignedIn(Box::new(signed), id, rx);
+            *conn = Conn::SignedIn(signed, id, rx);
             // The sign-in has happened; what follows may fail without undoing it.
             if joined && let Err(error) = conversations::member_joined(app, org, user).await {
                 log::error!("{error}");
@@ -216,7 +278,7 @@ async fn handle(
             if let Err(error) = calls::greet(app, &session).await {
                 log::error!("{error}");
             }
-            Ok(server_frame::Body::Session(reply))
+            Ok(server_frame::Body::Session(*reply))
         }
         (Conn::Greeted(greeting), B::LinkOpen(req)) => {
             let (tx, rx) = mpsc::channel(QUEUE);
@@ -228,8 +290,10 @@ async fn handle(
             Conn::SignedIn(..),
             B::Hello(_) | B::Authenticate(_) | B::Resume(_) | B::Register(_) | B::LinkOpen(_),
         ) => Err(Error::bad_request("This connection is already signed in.")),
-        (Conn::SignedIn(signed, ..), body) => {
-            let s = session::current(app, signed.token_hash).await?;
+        (Conn::SignedIn(signed, id, _), body) => {
+            // Sent by the app on its own.
+            let active = !matches!(body, B::AckEvents(_));
+            let s = still_valid(app, signed, *id, address, active).await?;
             app.rate("requests", &s.user, app.limits.rates.requests)?;
             match body {
                 B::ListMembers(r) => members::list_members(app, &s, r).await,
@@ -240,7 +304,7 @@ async fn handle(
                 B::CreateInvite(r) => invites::create_invite(app, &s, r).await,
                 B::ListInvites(r) => invites::list_invites(app, &s, r).await,
                 B::RevokeInvite(r) => invites::revoke_invite(app, &s, r).await,
-                B::SetPolicy(r) => policy::set_policy(app, &s, r).await,
+                B::SetPolicy(r) => policy::set_policy(app, &s, address, r).await,
                 B::ListDevices(r) => devices::list_devices(app, &s, r).await,
                 B::RevokeDevice(r) => devices::revoke_device(app, &s, r).await,
                 B::SignOut(r) => devices::sign_out(app, &s, r).await,
@@ -279,6 +343,13 @@ async fn handle(
                 B::JoinCall(r) => calls::join_call(app, &s, r).await,
                 B::LeaveCall(r) => calls::leave_call(app, &s, r).await,
                 B::CallSignal(r) => calls::call_signal(app, &s, r).await,
+                B::ListJoinRequests(r) => approvals::list_join_requests(app, &s, r).await,
+                B::AnswerJoinRequest(r) => approvals::answer_join_request(app, &s, r).await,
+                B::SetOrgPicture(r) => orgs::set_org_picture(app, &s, r).await,
+                B::GetOrgPicture(r) => orgs::get_org_picture(app, &s, r).await,
+                B::ListCustomRoles(r) => roles::list_custom_roles(app, &s, r).await,
+                B::SaveCustomRole(r) => roles::save_custom_role(app, &s, r).await,
+                B::DeleteCustomRole(r) => roles::delete_custom_role(app, &s, r).await,
                 B::Ping(_)
                 | B::Hello(_)
                 | B::Authenticate(_)

@@ -485,6 +485,8 @@ impl Caller {
                 c.kind == ConversationKind::Direct && c.members.contains(&id)
             })
             .await;
+        // The other side can be welcomed before this one has heard that its own commit was taken.
+        self.knows(direct).await;
         other.knows(direct).await;
         self.open(direct);
         other.open(direct);

@@ -5,7 +5,7 @@
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
-use oniontato_admin_api::DashboardAccess;
+use oniontato_admin_api::{DashboardAccess, Direct};
 use oniontato_server::{App, admin, config::Config, reach, router};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -74,7 +74,7 @@ impl Server {
         }
     }
 
-    /// The status line of a plain HTTP request for `path`, or nothing when the server gives no HTTP answer.
+    /// The status line of a plain HTTP request for `path`, or nothing when the server hangs up.
     async fn plain(&self, host: IpAddr, path: &str) -> Option<String> {
         let mut stream = TcpStream::connect((host, self.port)).await.unwrap();
         let request =
@@ -86,9 +86,7 @@ impl Server {
         };
         let _ = timeout(PATIENCE, talk).await.expect("an end");
         let answer = String::from_utf8_lossy(&answer);
-        let line = answer.lines().next();
-        line.filter(|line| line.starts_with("HTTP/"))
-            .map(str::to_owned)
+        answer.lines().next().map(str::to_owned)
     }
 }
 
@@ -115,28 +113,40 @@ async fn only_this_computer_speaks_plain_http_unless_the_owner_says_otherwise() 
     }
 }
 
-/// Without a domain the server makes its own certificate. TLS with it opens to others what a certificate of theirs
-/// would, but never the admin API.
+/// Without a domain the server makes its own certificate. Until the owner chose a way that needs it, only this
+/// computer gets an answer under it; and it never opens the admin API to another.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_server_s_own_certificate_never_opens_the_admin_api() {
+async fn a_server_s_own_certificate_answers_others_only_when_chosen() {
+    use Direct::{Home, Off, Router};
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let http = reqwest::Client::builder()
         .danger_accept_invalid_certs(true)
         .build()
         .unwrap();
-    for (access, path, status) in [
-        (DashboardAccess::ThisComputer, FILE, 401),
-        (DashboardAccess::ThisComputer, "/admin/api/status", 403),
-        (DashboardAccess::Network, "/admin/api/status", 403),
+    let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+    const STATUS: &str = "/admin/api/status";
+    // What was chosen, from where, what is asked, the answer; None: closed before TLS.
+    for (direct, from, path, answer) in [
+        (Off, loopback, FILE, Some(401)),
+        (Off, lan(), FILE, None),
+        (Off, lan(), STATUS, None),
+        (Home, lan(), FILE, Some(401)),
+        (Home, lan(), STATUS, Some(403)),
+        (Router, lan(), FILE, Some(401)),
+        (Router, lan(), STATUS, Some(403)),
     ] {
-        let server = Server::start(|config| config.0.dashboard_access = access as i32).await;
-        let token = admin::token(server._dir.path()).unwrap();
-        let url = format!("https://{}{path}", SocketAddr::new(lan(), server.port));
+        let server = Server::start(|config| {
+            config.0.direct = direct as i32;
+            config.0.dashboard_access = DashboardAccess::Network as i32;
+        })
+        .await;
+        let url = format!("https://{}{path}", SocketAddr::new(from, server.port));
         let mut request = http.get(url);
-        if path != FILE {
+        if path == STATUS {
+            let token = admin::token(server._dir.path()).unwrap();
             request = request.bearer_auth(token);
         }
-        let answer = request.send().await.unwrap();
-        assert_eq!(answer.status(), status, "{access:?} {path}");
+        let got = request.send().await.ok().map(|got| got.status().as_u16());
+        assert_eq!(got, answer, "{direct:?} {from} {path}");
     }
 }

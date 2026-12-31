@@ -24,6 +24,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ".oniontato.admin.v1.ServerConfig.tunnel",
         "#[serde(default, with = \"crate::tunnel_text\")]",
     );
+    config.field_attribute(
+        ".oniontato.admin.v1.ServerConfig.direct",
+        "#[serde(default, with = \"crate::direct_text\")]",
+    );
     // A list may be left out of the file, as the other settings that have no value are.
     config.field_attribute(
         ".oniontato.admin.v1.ServerConfig.public_origins",

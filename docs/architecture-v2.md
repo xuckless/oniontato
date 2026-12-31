@@ -59,6 +59,11 @@ accept that certificate and no other. The handshake's signature is checked as al
 this. A name with an unknown certificate is refused. The admin API is never opened to another computer by this
 certificate.
 
+**Who gets an answer under it.** Only this computer (and a proxy the owner named), until the owner chooses a way that
+needs others: *Only my home network*, or people anywhere through the router's port (`direct` in the server's settings,
+off by default). Until then a connection from another computer is closed before TLS, also on a machine with a public
+address. A server with a domain, certificate files or a proxy of its own doesn't go by this.
+
 ### Behind your own tunnel or proxy
 
 The owner enters the address people use (`public_origins`). `https://` anywhere; `http://` only for this computer and a

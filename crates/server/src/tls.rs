@@ -27,6 +27,7 @@ use tokio_rustls::server::TlsStream;
 
 use crate::Error;
 use crate::app::App;
+use crate::config::Config;
 use crate::reach::{self, Way};
 
 const HTTP: &[u8] = b"http/1.1";
@@ -128,6 +129,15 @@ fn private_file(path: &Path, content: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
+/// Whether connections to this server's own port are served the certificate it made itself.
+pub(crate) fn serves_own_certificate(cfg: &Config) -> bool {
+    match cfg.certificate {
+        None => true,
+        Some(Certificate::Automatic(_)) => cfg.domain.is_none(),
+        Some(Certificate::Files(_)) => false,
+    }
+}
+
 /// The TLS for connections that arrive under `domain`. There is always some. `way` is where the state of an automatic
 /// certificate is reported.
 pub(crate) fn acceptor(
@@ -211,7 +221,6 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::config::Config;
 
     #[tokio::test]
     async fn a_certificate_that_cant_be_ordered_says_why_and_keys_stay_private() {

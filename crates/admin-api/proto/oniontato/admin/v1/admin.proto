@@ -123,6 +123,15 @@ message ServerConfig {
   repeated string public_origins = 21;
   // Changed only by `PUT way`, never by `PUT config`.
   Tunnel tunnel = 22;
+  // Who on other computers may connect straight to a server that made its own certificate. A domain, certificate files
+  // and a proxy don't go by this.
+  Direct direct = 23;
+}
+
+enum Direct {
+  DIRECT_OFF = 0;     // nobody: such a connection is closed before TLS
+  DIRECT_HOME = 1;    // only my home network
+  DIRECT_ROUTER = 2;  // people anywhere, through a port the router opened
 }
 
 message OrgSummary {

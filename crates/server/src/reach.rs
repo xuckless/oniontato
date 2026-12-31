@@ -14,6 +14,7 @@ use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::get;
 use axum::serve::{IncomingStream, Listener};
+use oniontato_admin_api::Direct;
 use oniontato_admin_api::server_config::Certificate;
 use oniontato_admin_api::status::Reach;
 use oniontato_admin_api::tunnel_status::State as TunnelState;
@@ -611,6 +612,17 @@ fn may_be_plain(cfg: &Config, from: IpAddr, to: IpAddr) -> bool {
         || on_tailnet(from) && on_tailnet(to) && tailnet_named()
 }
 
+/// Whether TLS is spoken with `from` on the server's own port. Under the certificate the server made itself, other
+/// computers come in only once the owner chose a way that needs them; what has a certificate of the owner's, and this
+/// computer and the named proxy, always do.
+fn may_use_tls(cfg: &Config, from: IpAddr) -> bool {
+    let from = from.to_canonical();
+    !tls::serves_own_certificate(cfg)
+        || from.is_loopback()
+        || cfg.named_proxy() == Some(from)
+        || cfg.direct() != Direct::Off
+}
+
 /// Others may speak plain HTTP only as [`may_be_plain`] says, unless the owner opened it to all of them.
 async fn listen(
     app: Arc<App>,
@@ -635,7 +647,7 @@ async fn listen(
                 continue;
             }
         };
-        let tls = tls.clone();
+        let tls = tls.clone().filter(|_| may_use_tls(&app.cfg, address.ip()));
         let local = tcp.local_addr().map(|local| local.ip());
         let trusted = local.is_ok_and(|local| may_be_plain(&app.cfg, address.ip(), local));
         hand_over(permit, to.clone(), address, false, async move {
@@ -829,6 +841,8 @@ pub async fn serve_with(app: Arc<App>, router: Router<()>, options: Options) -> 
 
 #[cfg(test)]
 mod tests {
+    use oniontato_admin_api::{AutomaticCertificate, CertificateFiles};
+
     use super::*;
 
     #[tokio::test]
@@ -844,6 +858,41 @@ mod tests {
         let status = tunnel_status(&app);
         assert_eq!(status.state, Some(TunnelState::Starting(Ack {})));
         assert_eq!(status.address, "");
+    }
+
+    #[test]
+    fn the_server_s_own_certificate_answers_others_only_when_chosen() {
+        let files = || {
+            Some(Certificate::Files(CertificateFiles {
+                cert: "c.pem".into(),
+                key: "k.pem".into(),
+            }))
+        };
+        let automatic = || Some(Certificate::Automatic(AutomaticCertificate::default()));
+        let domain = Some("chat.example.org");
+        // The certificate, the domain, what the owner chose, who connects, whether TLS is spoken.
+        let rows = [
+            (None, None, Direct::Off, "203.0.113.5", false),
+            (None, None, Direct::Off, "192.168.1.9", false),
+            (None, None, Direct::Off, "127.0.0.1", true),
+            (None, None, Direct::Off, "::ffff:127.0.0.1", true),
+            (None, None, Direct::Off, "172.18.0.5", true),
+            (None, None, Direct::Home, "192.168.1.9", true),
+            (None, None, Direct::Router, "203.0.113.5", true),
+            (None, domain, Direct::Off, "203.0.113.5", false),
+            (automatic(), None, Direct::Off, "203.0.113.5", false),
+            (automatic(), domain, Direct::Off, "203.0.113.5", true),
+            (files(), None, Direct::Off, "203.0.113.5", true),
+        ];
+        for (certificate, domain, direct, from, spoken) in rows {
+            let mut config = Config::default();
+            config.0.certificate = certificate;
+            config.0.domain = domain.map(str::to_owned);
+            config.0.direct = direct as i32;
+            config.0.proxy = Some("172.18.0.5".into());
+            let answer = may_use_tls(&config, from.parse().unwrap());
+            assert_eq!(answer, spoken, "{:?} {from}", config.0);
+        }
     }
 
     #[test]

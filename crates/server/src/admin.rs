@@ -235,7 +235,8 @@ fn created(app: &App, org: &str, invite: InviteRow, code: String) -> CreatedInvi
     CreatedInvite {
         invite: Some(invite),
         link: format!(
-            "oniontato://join/{}",
+            "{}{}",
+            oniontato_protocol::invite::APP,
             URL_SAFE_NO_PAD.encode(link.encode_to_vec())
         ),
         warning,

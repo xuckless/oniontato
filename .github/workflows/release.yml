@@ -1,0 +1,60 @@
+name: Release
+
+# By hand only. It builds the archives and makes a draft release; nothing is signed here and no signing key is ever
+# given to GitHub. The owner signs and publishes (docs/releasing.md).
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        # The older Ubuntu, so that the programs also start on older distributions.
+        os: [ubuntu-22.04, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    # No build cache: nothing that another run could have filled goes into what is released.
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - if: runner.os == 'Linux'
+        run: >-
+          sudo apt-get update && sudo apt-get install -y libclang-dev libfontconfig1-dev libfreetype-dev libglib2.0-dev
+          libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev
+      - if: runner.os == 'macOS'
+        run: cargo install cargo-parallax --version "^0.12" --locked
+      # `python` is what all three have.
+      - run: python scripts/package.py
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ runner.os }}
+          if-no-files-found: error
+          path: |
+            dist/oniontato-*
+            dist/install.sh
+            dist/install.ps1
+
+  draft:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: built
+      - name: Make the draft, and print what is in it
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir files
+          cp built/*/oniontato-* built/Linux/install.sh built/Linux/install.ps1 files/
+          version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+          # scripts/sign-release.sh compares these lines with the draft's files.
+          echo "RELEASE $version $GITHUB_SHA"
+          (cd files && sha256sum * | sed 's/^/SUM /')
+          gh release create "v$version" files/* --draft --target "$GITHUB_SHA" --title "Oniontato $version" \
+            --notes "Built by run $GITHUB_RUN_ID from $GITHUB_SHA."

@@ -26,6 +26,8 @@ pub const FILES_PATH: &str = "/v2/files";
 /// Every encrypted file chunk but the last holds this many plaintext bytes.
 pub const FILE_CHUNK: usize = 1024 * 1024;
 
+pub mod invite;
+
 /// What a signature covers is [`sign::input`]: `CONTEXT || 0x00 || parts`, every part fixed in length unless it is the
 /// last, in the order given. An id is [`sign::id`] of a public key; wherever a signature names a key, it names its id.
 pub mod context {
@@ -54,4 +56,6 @@ pub mod context {
     pub const CALL_EXPORT: &str = "oniontato call v2";
     /// MLS exporter label for the key one device's call frames are under; the context is the call id, then the device id.
     pub const MEDIA_EXPORT: &str = "oniontato media v1";
+    /// The release key signs the list of a release's files and their sums.
+    pub const RELEASE: &[u8] = b"oniontato-release-v1";
 }

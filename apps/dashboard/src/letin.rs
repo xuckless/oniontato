@@ -6,7 +6,8 @@ use oniontato_admin_api::{
     Ack, ApiError, CreatedInvite, CreatedOrg, NewInvite, NewOrg, Orgs, Role, RouterStatus, Status,
     Tunnel, TunnelStatus, WayChoice, router_status, tunnel_status::State, way_choice::Way,
 };
-use oniontato_ui_kit::{choice, qr::qr_code};
+use oniontato_protocol::invite;
+use oniontato_ui_kit::choice;
 use parallax::{
     prelude::*,
     widgets::{
@@ -20,7 +21,7 @@ use reqwest::Method;
 use crate::{
     api::{Answer, Api},
     dashboard::{Dashboard, Shown},
-    pages::{button, copy, mono, muted, text},
+    pages::{button, copy, link, mono, muted, text},
     server::Link,
 };
 
@@ -263,21 +264,13 @@ fn make(api: &Api, org: Option<&str>, wanted: &Wanted) -> Answer<Invites> {
     })
 }
 
-/// One invite: what it is for, the link as text and as a picture, and what copies it.
+/// One invite: what it is for, then the link.
 fn one(
     title: &'static str,
     id: &'static str,
     made: &CreatedInvite,
 ) -> impl Iterator<Item = AnyElement> {
-    let link = made.link.clone();
-    [
-        Some(text(title)),
-        Some(mono(link.clone())),
-        qr_code(&link),
-        Some(copy(id, "Copy link", link)),
-    ]
-    .into_iter()
-    .flatten()
+    std::iter::once(text(title)).chain(link(id, &made.link))
 }
 
 impl Invites {
@@ -297,9 +290,12 @@ impl Invites {
             "" => "You're invited".to_owned(),
             from => format!("{from} invites you"),
         };
+        // The web form works for somebody who doesn't have the app yet.
+        let link = invite::web(&self.others.link).filter(|_| invite::SITE_IS_UP);
         let message = format!(
-            "{who} to join {} on Oniontato. Open this link in the app:\n{}",
-            self.org, self.others.link
+            "{who} to join {} on Oniontato. Open this link:\n{}",
+            self.org,
+            link.unwrap_or_else(|| self.others.link.clone())
         );
         shown.push(copy("copy-message", "Copy as a message", message));
         shown

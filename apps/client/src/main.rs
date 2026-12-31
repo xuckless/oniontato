@@ -1,3 +1,6 @@
+// No console window beside the app on Windows.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 #[cfg(test)]
 mod action_tests;
 mod app;

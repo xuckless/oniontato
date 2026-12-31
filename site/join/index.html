@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>An invite to Oniontato</title>
+<link rel="icon" href="../icon.svg">
+<link rel="stylesheet" href="../style.css">
+<script src="invite.js" defer></script>
+<script src="join.js" defer></script>
+</head>
+<body>
+<main>
+<img src="../icon.svg" alt="">
+<h1>You have an invite to Oniontato</h1>
+<noscript><p>This page needs JavaScript to read the invite. You can also paste the whole address of this page into the
+Oniontato app.</p></noscript>
+
+<p id="broken" hidden>This link is not a whole invite. Part of it may have been cut off on the way: ask for it
+again.</p>
+
+<div id="invite" hidden>
+<div class="card">
+<p>What the link says (nothing here has been checked):</p>
+<dl>
+<dt>Org</dt>
+<dd id="org"></dd>
+<dt>Server</dt>
+<dd id="servers"></dd>
+</dl>
+</div>
+<p>Only go on if you expected this from somebody you know.</p>
+<p><a id="open" class="button" rel="noreferrer">Open in Oniontato</a></p>
+
+<h2>I don't have it yet</h2>
+<p>1. Install the app: <a href="../" target="_blank" rel="noopener noreferrer">the download page</a> shows the one
+command for your computer.</p>
+<p>2. Then open this same link again, or paste it into the app.</p>
+<p><button type="button" id="copy">Copy this link</button> <span id="copied" class="quiet" role="status"></span></p>
+</div>
+
+<p class="quiet">The invite is the part of the address after <code>#</code>. Your browser keeps that part to itself: it
+is never sent to the web server that gave you this page.</p>
+</main>
+</body>
+</html>

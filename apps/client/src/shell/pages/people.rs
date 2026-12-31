@@ -2,16 +2,17 @@
 
 use oniontato_client_core::{
     AccountId,
+    action::OrgAction,
     state::{OrgPage, Trust},
 };
-use oniontato_ui_kit::{avatar, empty_state, row};
+use oniontato_ui_kit::{avatar, empty_state, note as note_words, row};
 use parallax::{
     gpui::Role,
     prelude::*,
-    widgets::{AvatarSize, Text, generic::TextField},
+    widgets::{AvatarSize, Space, Text, button::elastic::Variant, generic::TextField},
 };
 
-use super::{account, follow, page, role_name};
+use super::{account, action_button, follow, page, standing};
 use crate::shell::Run;
 
 pub struct PeoplePage {
@@ -51,6 +52,37 @@ impl Render for PeoplePage {
                 }))
                 .into_any_element(),
         ];
+        // Admins are sent who waits; everyone else has an empty list.
+        body.extend(account.join_requests.iter().map(|request| {
+            let id = account.id;
+            let asks = match request.member {
+                Some(_) => "asks for a new device",
+                None => "asks to join",
+            };
+            let words = format!(
+                "{} (@{}) {asks} · {}",
+                request.display_name, request.username, request.device_name
+            );
+            let answer = |label: &'static str, accept| {
+                let request = request.id;
+                action_button(
+                    SharedString::from(format!("{label}-{:?}", request.0)),
+                    label,
+                    id,
+                    OrgAction::AnswerJoinRequest { request, accept },
+                )
+            };
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(Space::Related.px(window, cx))
+                .child(div().flex_1().min_w_0().child(note_words(words)))
+                .child(answer("Let in", true))
+                .child(answer("Turn away", false).variant(Variant::Secondary))
+                .into_any_element()
+        }));
+        let listed = body.len();
         body.extend(
             account
                 .members
@@ -97,11 +129,11 @@ impl Render for PeoplePage {
                             ),
                     )
                     .child(Text::caption(note))
-                    .child(Text::caption(role_name(member.role)))
+                    .child(note_words(standing(&account, member)))
                     .into_any_element()
                 }),
         );
-        if body.len() == 1 {
+        if body.len() == listed {
             let words = if query.is_empty() {
                 "No people yet"
             } else {

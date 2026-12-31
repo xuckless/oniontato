@@ -13,7 +13,10 @@ use oniontato_policy::{Value, keys};
 use oniontato_ui_kit::text::{READABLE_WARNING, SESSION_ONLY};
 use parallax::gpui::{self, TestAppContext};
 
-use crate::testing::{Core as _, NARROW, WIDE, open};
+use crate::{
+    action_tests::administered,
+    testing::{Core as _, NARROW, WIDE, open},
+};
 
 type Condition = fn(&mut Account);
 
@@ -441,4 +444,43 @@ fn keeping_nothing_is_chosen_with_its_cost_said(cx: &mut TestAppContext) {
     screen.show(kept_nothing);
     screen.draw();
     assert!(!screen.says("Save a copy of my data"));
+}
+
+/// What an org says about its people and devices, and the level it asks for at least.
+#[gpui::test]
+fn what_the_org_says_of_people_and_devices_shows(cx: &mut TestAppContext) {
+    let ana = Id([2; 16]);
+    let said = |page: OrgPage| {
+        let mut state = administered(page);
+        let account = Arc::make_mut(&mut state.accounts[0]);
+        account.members.entry(ana).and_modify(|m| {
+            m.custom_role = Some(Id([70; 16]));
+            m.leaves_at = Some(1_798_675_199_000);
+        });
+        account.devices[0].pending = true;
+        Arc::make_mut(&mut account.policy)
+            .set(keys::SECURITY_MIN_PRIVACY, Value::Text("private".into()))
+            .expect("a choice");
+        state
+    };
+    let mut screen = open(cx, said(OrgPage::People), WIDE);
+    let rows: [(OrgPage, &[&str]); 4] = [
+        (
+            OrgPage::People,
+            &["Moss (@moss) asks to join · Laptop", "Digger · access ends"],
+        ),
+        (OrgPage::Profile(ana), &["Digger · access ends"]),
+        (OrgPage::Devices, &["Waiting for an admin to approve"]),
+        (OrgPage::Invites, &["an admin decides"]),
+    ];
+    for (page, lines) in rows {
+        screen.show(said(page.clone()));
+        screen.draw();
+        for line in lines {
+            assert!(screen.says(line), "{page:?} {line}: {:#?}", screen.words());
+        }
+    }
+    // The org's least level counts, whatever the person chose.
+    screen.click("Privacy and retention");
+    assert!(screen.says("don't see your IP address"));
 }

@@ -5,9 +5,12 @@ use std::{collections::BTreeSet, sync::Arc};
 use oniontato_client_core::{
     Action, Id,
     action::OrgAction,
-    state::{AppState, Body, CallPhase, Delivery, Join, Link, Lock, OrgPage, Route, Transfer},
+    state::{
+        AppState, Body, CallPhase, CustomRole, Delivery, Join, JoinRequest, Link, Lock, OrgPage,
+        Role, Route, Transfer,
+    },
 };
-use oniontato_policy::{Kind, SETTINGS};
+use oniontato_policy::{Kind, SETTINGS, Value, keys};
 use parallax::gpui::{self, TestAppContext};
 
 use crate::{
@@ -83,7 +86,6 @@ fn name(action: &Action) -> &'static str {
             // The core sends it itself after `ChangeSettings`: it has no control.
             O::UseCallDevices => "UseCallDevices",
             O::CaptureCall { .. } => "CaptureCall",
-            // No screen draws these yet either.
             O::SetCustomRole { .. } => "SetCustomRole",
             O::ShareLink => "ShareLink",
             O::AnswerJoinRequest { .. } => "AnswerJoinRequest",
@@ -143,7 +145,7 @@ const MESSAGES: [&str; 11] = [
     "Download",
     "CancelUpload",
 ];
-const ORG: [&str; 10] = [
+const ORG: [&str; 16] = [
     "UpdateProfile",
     "SetVerified",
     "SetRole",
@@ -154,6 +156,12 @@ const ORG: [&str; 10] = [
     "ForgetInviteLink",
     "RevokeInvite",
     "ChangePolicy",
+    "SetCustomRole",
+    "ShareLink",
+    "AnswerJoinRequest",
+    "SaveCustomRole",
+    "DeleteCustomRole",
+    "SetOrgPicture",
 ];
 const CALLS: [&str; 9] = [
     "StartCall",
@@ -173,7 +181,7 @@ const PIN: [&str; 3] = ["SetPin", "Lock", "Unlock"];
 fn no_action_is_left_out_of_every_area() {
     let areas: [&[&str]; 6] = [&JOINING, &CONVERSATIONS, &MESSAGES, &ORG, &CALLS, &PIN];
     let names: BTreeSet<_> = areas.into_iter().flatten().collect();
-    assert_eq!(names.len(), 58);
+    assert_eq!(names.len(), 64);
 }
 
 /// Acts out every row, each in a window of its own so that no view keeps what the last row did, and gives what they
@@ -386,6 +394,38 @@ fn messages_have_controls(cx: &mut TestAppContext) {
     all_sent(&acted(cx, rows), &MESSAGES);
 }
 
+/// The demo as its owner sees it in an org with a role of its own, someone waiting, an icon and joining by approval.
+pub fn administered(page: OrgPage) -> AppState {
+    let mut state = at(page, |a| {
+        let me = a.me;
+        a.members.entry(me).and_modify(|m| m.role = Role::Owner);
+        a.custom_roles = vec![CustomRole {
+            id: Id([70; 16]),
+            name: "Digger".into(),
+            base: Role::Member,
+            grants: Vec::new(),
+        }];
+        a.join_requests = vec![JoinRequest {
+            id: Id([71; 16]),
+            member: None,
+            username: "moss".into(),
+            display_name: "Moss".into(),
+            device_name: "Laptop".into(),
+            created_at: 0,
+        }];
+        a.org_icon = Some(vec![0].into());
+        let policy = Arc::make_mut(&mut a.policy);
+        policy
+            .set(keys::CHANNELS_CUSTOM_ROLES, Value::Flag(true))
+            .expect("a flag");
+        policy
+            .set(keys::JOINING_MODE, Value::Text("approval".into()))
+            .expect("a choice");
+    });
+    state.notices.clear();
+    state
+}
+
 #[gpui::test]
 fn people_invites_and_settings_have_controls(cx: &mut TestAppContext) {
     let ana = || {
@@ -420,6 +460,32 @@ fn people_invites_and_settings_have_controls(cx: &mut TestAppContext) {
         ),
         (invites(), vec![Click("Revoke"), Over("Revoke")]),
         (at(OrgPage::OrgSettings, |_| {}), vec![Click(flag)]),
+        (administered(OrgPage::People), vec![Click("Let in")]),
+        (
+            administered(OrgPage::Profile(Id([2; 16]))),
+            vec![Click("Custom role"), Press("end"), Press("enter")],
+        ),
+        (
+            administered(OrgPage::Invites),
+            vec![Click("Make a link without an invite")],
+        ),
+        (
+            administered(OrgPage::OrgSettings),
+            vec![
+                Click("New role"),
+                Click("Role name"),
+                Type("Gardener"),
+                Click("Save role"),
+            ],
+        ),
+        (
+            administered(OrgPage::OrgSettings),
+            vec![Click("Delete role"), Over("Delete role")],
+        ),
+        (
+            administered(OrgPage::OrgSettings),
+            vec![Click("Remove icon")],
+        ),
     ];
     all_sent(&acted(cx, rows), &ORG);
 }

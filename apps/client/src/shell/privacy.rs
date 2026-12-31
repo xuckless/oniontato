@@ -19,7 +19,7 @@ pub fn open(account: AccountId, window: &mut Window, cx: &mut App) {
                 let Some(account) = state.accounts.iter().find(|a| a.id == account) else {
                     return Text::muted("You're no longer in this org.").into_any_element();
                 };
-                let relayed = state.settings.privacy == Privacy::Private
+                let relayed = state.privacy(account) == Privacy::Private
                     || account.policy.text(keys::CALLS_ROUTE) == "server";
                 let mut body = div()
                     .id("privacy")

@@ -204,7 +204,10 @@ impl Scene {
 }
 
 async fn choose(server: &Server, choice: Choice) -> Result<TunnelStatus, (u16, String)> {
-    let choice = WayChoice { way: Some(choice) };
+    let choice = WayChoice {
+        way: Some(choice),
+        keep_address_private: None,
+    };
     let answer = server.try_admin(Method::PUT, "way", choice).await;
     answer.map_err(|(status, error)| (status, error.message))
 }

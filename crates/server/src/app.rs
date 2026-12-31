@@ -80,6 +80,7 @@ impl App {
         let directory = Directory::new(
             kept_secret(&db, "directory_key").await?,
             kept_secret(&db, "directory_reading_key").await?,
+            cfg.keep_address_private,
         );
         let tunnels = Tunnels::new(cfg.tunnel());
         let portmap = Portmap::new(cfg.direct() == Direct::Router);

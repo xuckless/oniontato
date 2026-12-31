@@ -1,10 +1,10 @@
 //! "Let people in": from nothing to a link someone can join by. One click starts the server if need be, opens the way
-//! in, waits until its address answers, makes the org if there is none and shows the invites. Every step is a row of
+//! in (for people anywhere the router's port, or the free tunnel where the router gives none), waits until it stands, makes the org if there is none and shows the invites. Every step is a row of
 //! [`Setup::on`]; what fails can be tried again, and never makes a second org.
 
 use oniontato_admin_api::{
-    ApiError, CreatedInvite, CreatedOrg, NewInvite, NewOrg, Orgs, Role, Status, Tunnel,
-    TunnelStatus, WayChoice, tunnel_status::State, way_choice::Way,
+    Ack, ApiError, CreatedInvite, CreatedOrg, NewInvite, NewOrg, Orgs, Role, RouterStatus, Status,
+    Tunnel, TunnelStatus, WayChoice, router_status, tunnel_status::State, way_choice::Way,
 };
 use oniontato_ui_kit::{choice, qr::qr_code};
 use parallax::{
@@ -12,7 +12,7 @@ use parallax::{
     widgets::{
         Spinner,
         button::elastic::Variant,
-        generic::{Button, Select},
+        generic::{Button, Select, Switch},
     },
 };
 use reqwest::Method;
@@ -32,6 +32,8 @@ pub enum Who {
     Own,
     /// Anywhere, at an address that stays.
     OneAddress,
+    /// The free tunnel outright, offered when the router's port can't be checked.
+    Tunnel,
 }
 
 /// The choices of "Who will join?", the first chosen beforehand, and what to know before choosing.
@@ -40,16 +42,17 @@ const WHO: [(Who, &str, &[&str]); 3] = [
         Who::Anywhere,
         "People anywhere",
         &[
-            "This runs a free Cloudflare quick tunnel: no account, and the program is downloaded from Cloudflare on the first click. Its terms apply: https://www.cloudflare.com/website-terms/",
-            "Cloudflare ends the connection's encryption, so it can see who connects from where and when, sizes, names, topics, profiles, everything in server-readable channels, invite codes and session tokens. It can't read end-to-end encrypted content.",
-            "Calls may not connect, and the address changes when the server restarts. It is for starting out, not for good.",
+            "Oniontato asks your router to open a port for the server. Invited people can then see your home's internet address.",
+            "If the router doesn't, it runs a free Cloudflare quick tunnel instead: no account, and the program is downloaded from Cloudflare the first time. Its terms apply: https://www.cloudflare.com/website-terms/",
+            "With the tunnel, Cloudflare ends the connection's encryption, so it can see who connects from where and when, sizes, names, topics, profiles, everything in server-readable channels, invite codes and session tokens. It can't read end-to-end encrypted content.",
+            "With the tunnel, calls may not connect, and the address changes when the server restarts.",
         ],
     ),
     (
         Who::ThisComputer,
         "Only this computer",
         &[
-            "The invite works only on this computer: apps elsewhere, at home too, need a certificate they trust. For your other computers, install Tailscale and pick another way here, or choose People anywhere.",
+            "The invite works only on this computer: the server answers no other. For anyone else, choose People anywhere.",
         ],
     ),
     (
@@ -63,6 +66,11 @@ const WHO: [(Who, &str, &[&str]); 3] = [
 
 const KEEP_ONE_ADDRESS: &str = "Or keep one address with Tailscale Funnel: it stays the same, and only this computer can read what passes. It needs Tailscale, signed in.";
 const CHANGED: &str = "The address changed. People who were away need this new link.";
+const FOUND: &str =
+    "The address changed. People find the server again by themselves; no new link is needed.";
+const KEEP_INVITES: &str = "Keep invites working when the address changes";
+const KEEP_INVITES_COST: &str = "Computers in BitTorrent's public network then see this computer's internet address, and so can invited people.";
+const INSTEAD: &str = "Using the free tunnel instead.";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Wanted {
@@ -72,25 +80,41 @@ pub struct Wanted {
     /// The hoster's own name, for the message they send with the link. May be empty.
     pub name: String,
     pub origin: String,
+    /// What the host chose about being posted in the public directory, where the form asked.
+    pub private: Option<bool>,
 }
 
 impl Wanted {
     fn way(&self) -> WayChoice {
         let tunnel = |tunnel: Tunnel| Way::Tunnel(tunnel as i32);
         let way = match self.who {
-            Who::Anywhere => tunnel(Tunnel::Cloudflare),
+            Who::Anywhere => Way::Anywhere(Ack {}),
+            Who::Tunnel => tunnel(Tunnel::Cloudflare),
             Who::OneAddress => tunnel(Tunnel::Tailscale),
             Who::ThisComputer => tunnel(Tunnel::None),
             Who::Own => Way::Origin(self.origin.clone()),
         };
-        WayChoice { way: Some(way) }
+        WayChoice {
+            way: Some(way),
+            keep_address_private: self.private,
+        }
     }
 
     /// Whether the way asked for is one to make an invite on.
     fn ready(&self, status: &Status) -> bool {
         let online = |t: &TunnelStatus| matches!(t.state, Some(State::Online(_)));
+        let tunnelled = || status.tunnel.as_ref().is_some_and(online);
+        let opened = || {
+            use router_status::State::{Online, Unchecked};
+            let router = status
+                .router
+                .as_ref()
+                .and_then(|router| router.state.as_ref());
+            matches!(router, Some(Online(_) | Unchecked(_)))
+        };
         match self.who {
-            Who::Anywhere | Who::OneAddress => status.tunnel.as_ref().is_some_and(online),
+            Who::Anywhere => opened() || tunnelled(),
+            Who::OneAddress | Who::Tunnel => tunnelled(),
             Who::ThisComputer => true,
             Who::Own => {
                 // As the server writes it.
@@ -304,6 +328,25 @@ fn standing(tunnel: &TunnelStatus) -> String {
     }
 }
 
+/// Where the router's port stands, in words; nothing when the router isn't the way.
+pub(crate) fn router_says(router: &RouterStatus) -> Option<(String, String)> {
+    use router_status::State::*;
+    let said = |words: &str, address: &str| Some((words.to_owned(), address.to_owned()));
+    match router.state.as_ref()? {
+        Off(_) => None,
+        Asking(_) => said("Asking your router to open a port…", ""),
+        Unchecked(address) => said(
+            "The router opened the port. Not checked from outside.",
+            address,
+        ),
+        Online(address) => said(
+            "Online. Checked from outside, through your router.",
+            address,
+        ),
+        Problem(problem) => said(problem, ""),
+    }
+}
+
 /// Chooses a way, or none.
 fn choose(api: &Api, way: &WayChoice) -> Result<TunnelStatus, ApiError> {
     api.call(Method::PUT, "way", Some(way))
@@ -363,7 +406,11 @@ impl Dashboard {
         self.act(
             std::sync::Arc::new(|api| {
                 let off = Way::Tunnel(Tunnel::None as i32);
-                choose(api, &WayChoice { way: Some(off) })?;
+                let none = WayChoice {
+                    way: Some(off),
+                    keep_address_private: None,
+                };
+                choose(api, &none)?;
                 Ok(Shown::Nothing)
             }),
             cx,
@@ -372,12 +419,21 @@ impl Dashboard {
 
     /// What is typed, as what is wanted.
     fn wanted(&self, who: Who) -> Wanted {
+        let asked = matches!(who, Who::Anywhere | Who::OneAddress);
         Wanted {
+            private: asked.then(|| self.keeps_private()),
             who,
             org: self.draft("org-name"),
             name: self.draft("your-name"),
             origin: self.draft("own-address"),
         }
+    }
+
+    /// The host's choice on the form, or else what the server has.
+    fn keeps_private(&self) -> bool {
+        let there = matches!(&self.link, Link::Up { seen, .. } if seen.status.address_private);
+        let picked = self.picks.get("keep-private");
+        picked.map_or(there, |picked| *picked == 1)
     }
 
     /// Sends the form off, starting the server if it isn't running.
@@ -420,6 +476,18 @@ impl Dashboard {
             body.push(self.field("own-address", "Your address (https://…)", cx));
         }
         body.extend(notice.iter().map(|line| muted(*line)));
+        if who == Who::Anywhere {
+            body.push(
+                Switch::new("keep-invites", !self.keeps_private())
+                    .label(KEEP_INVITES)
+                    .on_change(cx.listener(|this, on: &bool, _, cx| {
+                        this.picks.insert("keep-private", usize::from(!on));
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            );
+            body.push(muted(KEEP_INVITES_COST));
+        }
         let nameless = new && self.draft("org-name").is_empty();
         let label = if new {
             "Create and get the invite"
@@ -472,8 +540,19 @@ impl Dashboard {
             Setup::Waiting(wanted) => {
                 let tunnel = status.and_then(|status| status.tunnel.as_ref());
                 let mut body = vec![spinner()];
+                let router = status.and_then(|status| status.router.as_ref());
+                let router = router
+                    .and_then(router_says)
+                    .filter(|_| wanted.who == Who::Anywhere);
+                let tunnelling = tunnel.is_some_and(|tunnel| tunnel.chosen() != Tunnel::None);
+                if let Some((words, _)) = &router {
+                    let instead = if tunnelling { INSTEAD } else { "" };
+                    body.push(text(format!("{words} {instead}").trim_end().to_owned()));
+                }
                 match (wanted.who, tunnel) {
-                    (Who::Anywhere | Who::OneAddress, Some(tunnel)) => {
+                    // The router is still the way: nothing to say of a tunnel.
+                    (Who::Anywhere, _) if router.is_some() && !tunnelling => {}
+                    (Who::Anywhere | Who::OneAddress | Who::Tunnel, Some(tunnel)) => {
                         body.push(text(standing(tunnel)));
                         let address = Some(tunnel.address.clone()).filter(|a| !a.is_empty());
                         body.extend(address.map(mono));
@@ -522,6 +601,47 @@ impl Dashboard {
                 this.let_in(Step::Invite(wanted), cx);
             })
         };
+        let router = status.router.as_ref().and_then(router_says);
+        let stop = |cx: &mut Context<Self>| {
+            button(
+                "stop-tunnel",
+                "Stop letting people in",
+                cx,
+                Self::stop_tunnel,
+            )
+        };
+        let way = |id: &'static str, label: &'static str, who: Who, cx: &mut Context<Self>| {
+            button(id, label, cx, move |this, cx| {
+                let wanted = this.wanted(who);
+                this.submit(wanted, cx);
+            })
+        };
+        if let Some((words, address)) = router.clone().filter(|_| tunnel.chosen() == Tunnel::None) {
+            let mut body = vec![text("Way in: your router's port"), text(words)];
+            if !address.is_empty() {
+                body.push(mono(address));
+            }
+            if !seen.orgs.is_empty() {
+                body.push(invite(cx));
+            }
+            body.push(stop(cx));
+            let unchecked = matches!(
+                status
+                    .router
+                    .as_ref()
+                    .and_then(|router| router.state.as_ref()),
+                Some(router_status::State::Unchecked(_))
+            );
+            if unchecked {
+                body.push(way(
+                    "use-tunnel",
+                    "Use the free tunnel instead",
+                    Who::Tunnel,
+                    cx,
+                ));
+            }
+            return body;
+        }
         if tunnel.chosen() == Tunnel::None {
             let mut body = Vec::new();
             let own = status
@@ -538,31 +658,35 @@ impl Dashboard {
             body.extend(self.let_in_form(cx));
             return body;
         }
-        let mut body = vec![
+        let mut body = Vec::new();
+        // The tunnel stands in for the router: why, first.
+        let standing_in = router.is_some();
+        body.extend(router.map(|(words, _)| text(format!("{words} {INSTEAD}"))));
+        body.extend([
             text(format!("Way in: {}", called(tunnel.chosen()))),
             text(standing(&tunnel)),
-        ];
+        ]);
         if !tunnel.address.is_empty() {
             body.push(mono(tunnel.address.clone()));
         }
         if tunnel.address_changed {
-            body.push(text(CHANGED));
+            let said = if status.address_private {
+                CHANGED
+            } else {
+                FOUND
+            };
+            body.push(text(said));
         }
         if !seen.orgs.is_empty() {
             body.push(invite(cx));
         }
-        body.push(button(
-            "stop-tunnel",
-            "Stop letting people in",
-            cx,
-            Self::stop_tunnel,
-        ));
+        body.push(stop(cx));
+        if standing_in {
+            body.push(way("ask-router", "Ask the router again", Who::Anywhere, cx));
+        }
         if tunnel.chosen() == Tunnel::Cloudflare {
             body.push(muted(KEEP_ONE_ADDRESS));
-            body.push(button("keep-one", "Keep one address", cx, |this, cx| {
-                let wanted = this.wanted(Who::OneAddress);
-                this.submit(wanted, cx);
-            }));
+            body.push(way("keep-one", "Keep one address", Who::OneAddress, cx));
         }
         body
     }
@@ -570,8 +694,6 @@ impl Dashboard {
 
 #[cfg(test)]
 mod tests {
-    use oniontato_admin_api::Ack;
-
     use super::*;
 
     fn wanted(who: Who) -> Wanted {
@@ -580,6 +702,7 @@ mod tests {
             org: "The Farm".into(),
             name: "Ann".into(),
             origin: "https://chat.example.org".into(),
+            private: None,
         }
     }
 
@@ -597,6 +720,8 @@ mod tests {
             people_in_calls: 0,
             files_moving: 0,
             worst: None,
+            router: None,
+            address_private: false,
             tunnel: Some(TunnelStatus {
                 chosen: 0,
                 state: tunnel,
@@ -616,6 +741,16 @@ mod tests {
         let online = || status(Some(State::Online(Ack {})), &[]);
         let opening = || status(Some(State::Starting(Ack {})), &[]);
         let way = Effect::Choose(w().way());
+        let routed = |state: router_status::State| {
+            let mut status = status(None, &[]);
+            status.router = Some(RouterStatus { state: Some(state) });
+            status
+        };
+        let asking = || routed(router_status::State::Asking(Ack {}));
+        let problem = || routed(router_status::State::Problem("no".into()));
+        let unchecked = || routed(router_status::State::Unchecked("https://x".into()));
+        let checked = || routed(router_status::State::Online("https://x".into()));
+        let through = || wanted(Who::Tunnel);
         let lost = || Step::Lost("gone".into());
         let failed = |problem: &str| Failed(w(), problem.into());
         let make = |wanted: Wanted| Some(Effect::Make(wanted));
@@ -642,6 +777,23 @@ mod tests {
             (Choosing(w()), Step::Seen(online()), Choosing(w()), None),
             (Waiting(w()), Step::Seen(opening()), Waiting(w()), None),
             (Waiting(w()), Step::Seen(online()), Making(w()), make(w())),
+            // The router's port is enough; while it is asked, or gave none, the tunnel is waited for.
+            (Waiting(w()), Step::Seen(asking()), Waiting(w()), None),
+            (Waiting(w()), Step::Seen(problem()), Waiting(w()), None),
+            (
+                Waiting(w()),
+                Step::Seen(unchecked()),
+                Making(w()),
+                make(w()),
+            ),
+            (Waiting(w()), Step::Seen(checked()), Making(w()), make(w())),
+            // The tunnel asked for outright waits for the tunnel.
+            (
+                Waiting(through()),
+                Step::Seen(unchecked()),
+                Waiting(through()),
+                None,
+            ),
             (Waiting(own()), Step::Seen(online()), Waiting(own()), None),
             // Another address that passed says nothing of this one.
             (
@@ -710,7 +862,8 @@ mod tests {
     #[test]
     fn each_choice_asks_for_its_way() {
         for (who, way) in [
-            (Who::Anywhere, Way::Tunnel(Tunnel::Cloudflare as i32)),
+            (Who::Anywhere, Way::Anywhere(Ack {})),
+            (Who::Tunnel, Way::Tunnel(Tunnel::Cloudflare as i32)),
             (Who::OneAddress, Way::Tunnel(Tunnel::Tailscale as i32)),
             (Who::ThisComputer, Way::Tunnel(Tunnel::None as i32)),
             (Who::Own, Way::Origin("https://chat.example.org".into())),

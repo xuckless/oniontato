@@ -19,7 +19,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use oniontato_admin_api::{
     ApiError, AuditLog, BackupKey, BackupRow, Backups, CONTENT_TYPE, ChannelRow, Channels,
-    CreatedInvite, CreatedOrg, DashboardAccess, Health, InviteRow, Invites, Live, LogLevel,
+    CreatedInvite, CreatedOrg, DashboardAccess, Direct, Health, InviteRow, Invites, Live, LogLevel,
     LogLines, MemberChange, MemberRow, Members, NewChannel, NewInvite, NewOrg, OrgPatch,
     OrgSummary, Orgs, PATH, PolicyValues, ServerConfig, Status, TunnelStatus, WayChoice,
 };
@@ -264,6 +264,8 @@ async fn status(_: Owner, State(app): State<Arc<App>>) -> Answer<Status> {
         people_in_calls: app.calls.people(),
         files_moving: app.stats.files.count(),
         worst: health::check(&app).await?.into_iter().next(),
+        router: Some(app.portmap.outcome().status()),
+        address_private: app.directory.keeps_private(),
     }))
 }
 
@@ -312,7 +314,13 @@ async fn put_config(
     // The folder is where this file lives; it is not moved from here.
     config.data_dir.clone_from(&app.cfg.data_dir);
     // What runs a tunnel is a click of its own, and saving settings read before it must not undo it.
-    config.tunnel = Config::load(Path::new(&app.cfg.data_dir))?.0.tunnel;
+    let chosen = Config::load(Path::new(&app.cfg.data_dir))?.0;
+    config.tunnel = chosen.tunnel;
+    config.keep_address_private = chosen.keep_address_private;
+    let router = Direct::Router as i32;
+    if config.direct == router || chosen.direct == router {
+        config.direct = chosen.direct;
+    }
     let config = Config(config);
     config.save()?;
     Ok(Proto(config.0))

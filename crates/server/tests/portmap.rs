@@ -13,7 +13,8 @@ use axum::Router;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
-use oniontato_admin_api::Direct;
+use oniontato_admin_api::{Ack, Direct, Tunnel, WayChoice, way_choice::Way};
+use oniontato_server::helper::{self, Programs};
 use oniontato_server::portmap::{self, Outcome};
 use oniontato_server::{App, config::Config, reach, router, turn};
 use tokio::net::{TcpListener, UdpSocket};
@@ -335,7 +336,8 @@ async fn free_udp() -> u16 {
 /// The outside addresses among the server's own, and among those calls are offered.
 fn outside(app: &App) -> (Vec<String>, Vec<String>) {
     let mut origins = reach::addresses(app);
-    origins.retain(|origin| !origin.contains("//localhost"));
+    // Neither this computer by name, nor on the stand-in's network.
+    origins.retain(|origin| !origin.contains("//localhost") && !origin.contains("//127."));
     let mut relays = app.calls.relay_addresses();
     relays.retain(|relay| !relay.starts_with(':'));
     (origins, relays)
@@ -346,7 +348,7 @@ struct Server {
     app: Arc<App>,
     serving: JoinHandle<()>,
     _relay: turn::Server,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
 }
 
 impl Server {
@@ -359,6 +361,13 @@ impl Server {
         config.0.direct = Direct::Router as i32;
         let app = App::open(config, dir.path()).await.unwrap();
         let relay = turn::start(&app).await.unwrap();
+        // No program to run: a tunnel that stands in for the router is chosen, and goes no further.
+        let programs = Programs {
+            cloudflared: None,
+            tailscale: Vec::new(),
+            ..Programs::default()
+        };
+        app.tunnels.programs.set(programs).unwrap();
         app.portmap.ask(portmap::Router::At {
             address: router_at.inner.host,
             search: router_at.search,
@@ -371,7 +380,7 @@ impl Server {
             app,
             serving,
             _relay: relay,
-            _dir: dir,
+            dir,
         }
     }
 
@@ -412,6 +421,15 @@ fn is(outcome: Outcome) -> Is {
     }
 }
 
+async fn tunnelled(app: &App, expected: Tunnel, name: &str) {
+    let passes = timeout(PATIENCE, async {
+        while reach::tunnel_status(app).chosen() != expected {
+            sleep(Duration::from_millis(50)).await;
+        }
+    });
+    assert!(passes.await.is_ok(), "{name}: no {expected:?}");
+}
+
 /// Each router is asked once by a fresh server: what comes of it, what the server says of itself, and that the ports
 /// are given back.
 async fn settles(host: Ipv4Addr, rows: &[(&str, Behaviour, Is)]) {
@@ -423,6 +441,13 @@ async fn settles(host: Ipv4Addr, rows: &[(&str, Behaviour, Is)]) {
         let opened = matches!(outcome, Outcome::Opened { .. });
         assert_eq!(standin.open(), if opened { 2 } else { 0 }, "{name}");
         assert_eq!(outcome.problem().is_none(), opened, "{name}");
+        // Without a port the free tunnel stands in, by itself.
+        let tunnel = if opened {
+            Tunnel::None
+        } else {
+            Tunnel::Cloudflare
+        };
+        tunnelled(&server.app, tunnel, name).await;
         let (origins, relays) = outside(&server.app);
         assert_eq!(!origins.is_empty(), opened, "{name}: {origins:?}");
         assert_eq!(!relays.is_empty(), opened, "{name}: {relays:?}");
@@ -526,7 +551,7 @@ async fn becomes(app: &App, expected: Option<(Ipv4Addr, u16, u16)>, name: &str) 
 
 /// The two inside ports, as opened on a router that gives the same outside.
 fn ports(outcome: Outcome) -> (u16, u16) {
-    let Outcome::Opened { address, call } = outcome else {
+    let Outcome::Opened { address, call, .. } = outcome else {
         panic!("not opened: {outcome:?}");
     };
     (address.port(), call)
@@ -613,4 +638,88 @@ async fn the_address_is_read_again_over_nat_pmp_and_upnp() {
         server.stop().await;
         standin.stop().await;
     }
+}
+
+/// The clicks: people anywhere, another way, and whether to be posted. Each holds at once and is kept for the next
+/// start.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_click_chooses_the_way_and_it_holds_at_once() {
+    let standin = Standin::start(at(8), PCP).await;
+    let server = Server::start(&standin).await;
+    server.settled().await;
+    let app = &server.app;
+    let click = |way: Way, private: Option<bool>| {
+        helper::choose(
+            app,
+            WayChoice {
+                way: Some(way),
+                keep_address_private: private,
+            },
+        )
+    };
+    let kept = || Config::load(server.dir.path()).unwrap().0;
+    let (web, calls) = ports(app.portmap.outcome());
+    // People at home come first only after those outside: both are told, outside first.
+    let addresses = reach::addresses(app);
+    assert_eq!(
+        addresses,
+        [
+            format!("https://{PUBLIC}:{web}"),
+            format!("https://127.0.0.1:{web}"),
+        ]
+    );
+
+    click(Way::Tunnel(Tunnel::None as i32), None).await.unwrap();
+    server.outcome(|outcome| outcome == Outcome::Off).await;
+    becomes(app, None, "stopped").await;
+    assert_eq!(standin.open(), 0, "given back");
+    assert_eq!(kept().direct(), Direct::Off);
+    tunnelled(app, Tunnel::None, "stopped").await;
+
+    click(Way::Anywhere(Ack {}), Some(true)).await.unwrap();
+    becomes(app, Some((PUBLIC, web, calls)), "people anywhere").await;
+    assert_eq!(kept().direct(), Direct::Router);
+    assert!(kept().keep_address_private);
+
+    // The router says no this time: the tunnel is chosen, and stays chosen when clicked again.
+    standin.inner.behaviour.lock().unwrap().pmp = Pmp::Refusing { udp_only: false };
+    click(Way::Tunnel(Tunnel::None as i32), None).await.unwrap();
+    server.outcome(|outcome| outcome == Outcome::Off).await;
+    click(Way::Anywhere(Ack {}), Some(false)).await.unwrap();
+    server.outcome(|outcome| outcome == Outcome::Refused).await;
+    tunnelled(app, Tunnel::Cloudflare, "refused").await;
+    assert!(!kept().keep_address_private);
+    let problem = app.portmap.outcome().problem().unwrap();
+    assert!(problem.contains("doesn't let Oniontato open a port"));
+    let status = click(Way::Anywhere(Ack {}), None).await.unwrap();
+    assert_eq!(status.chosen(), Tunnel::Cloudflare);
+
+    // And it opens after all: the tunnel goes.
+    standin.inner.behaviour.lock().unwrap().pmp = Pmp::Pcp;
+    app.portmap.again();
+    tunnelled(app, Tunnel::None, "opened after all").await;
+    server.stop().await;
+    standin.stop().await;
+}
+
+/// The check that goes out and comes back passes for this server alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_address_leads_back_only_to_the_server_behind_it() {
+    let (ours, theirs) = (
+        Standin::start(at(9), PCP).await,
+        Standin::start(at(10), PCP).await,
+    );
+    let server = Server::start(&ours).await;
+    let other = Server::start(&theirs).await;
+    let (own, _) = ports(server.settled().await);
+    let (another, _) = ports(other.settled().await);
+    for (name, port, expected) in [("its own", own, true), ("another's", another, false)] {
+        let origin = format!("https://127.0.0.1:{port}");
+        let back = portmap::leads_back(&server.app, &origin).await;
+        assert_eq!(back, expected, "{name}");
+    }
+    server.stop().await;
+    other.stop().await;
+    ours.stop().await;
+    theirs.stop().await;
 }

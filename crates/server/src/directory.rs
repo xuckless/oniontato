@@ -5,6 +5,7 @@
 //! post is tried again after growing pauses; Posted -> (no way in) -> Idle, and the entry fades by itself.
 
 use std::net::Ipv4Addr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -36,15 +37,18 @@ pub struct Directory {
     /// Made for this alone: the seed the entry is signed with, and the key it is sealed with.
     signing: [u8; 32],
     reading: [u8; 32],
+    /// The host's choice not to post, which would show the home address.
+    private: AtomicBool,
     nodes: OnceLock<Nodes>,
     changed: Notify,
 }
 
 impl Directory {
-    pub(crate) fn new(signing: [u8; 32], reading: [u8; 32]) -> Self {
+    pub(crate) fn new(signing: [u8; 32], reading: [u8; 32], private: bool) -> Self {
         Self {
             signing,
             reading,
+            private: AtomicBool::new(private),
             nodes: OnceLock::new(),
             changed: Notify::new(),
         }
@@ -55,6 +59,15 @@ impl Directory {
         // Said once; a second say is the same program's.
         let _ = self.nodes.set(nodes);
         self.changed();
+    }
+
+    pub(crate) fn keeps_private(&self) -> bool {
+        self.private.load(Ordering::Relaxed)
+    }
+
+    /// From a click of the host's on; [`reach`] tells whoever it concerns.
+    pub(crate) fn keep_private(&self, private: bool) {
+        self.private.store(private, Ordering::Relaxed);
     }
 
     /// The addresses may be others now.
@@ -78,7 +91,7 @@ fn posted(keep_private: bool, lets_people_in: bool) -> bool {
 /// What invites and signed-in apps are given while the server is posted: where to look, and how to read it. Never
 /// logged.
 pub(crate) fn share(app: &App) -> Option<protocol::Directory> {
-    posted(app.cfg.keep_address_private, reach::lets_people_in(app)).then(|| protocol::Directory {
+    posted(app.directory.keeps_private(), reach::lets_people_in(app)).then(|| protocol::Directory {
         key: app.directory.public_key().to_vec().into(),
         reading_key: app.directory.reading.to_vec().into(),
     })
@@ -97,7 +110,7 @@ fn join(nodes: &Nodes) -> Result<AsyncDht, String> {
 /// The internet address the network's computers see this one at. Asked only where the server posts there anyway.
 pub(crate) async fn seen(app: &App) -> Option<Ipv4Addr> {
     let nodes = app.directory.nodes.get();
-    let dht = join(nodes.filter(|_| !app.cfg.keep_address_private)?).ok()?;
+    let dht = join(nodes.filter(|_| !app.directory.keeps_private())?).ok()?;
     timeout(POST, dht.bootstrapped()).await.ok()?;
     let seen = dht.info().await.public_address()?;
     Some(*seen.ip())

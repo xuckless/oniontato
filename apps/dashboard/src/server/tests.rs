@@ -70,6 +70,8 @@ fn seen() -> Seen {
             people_in_calls: 0,
             files_moving: 0,
             worst: None,
+            router: None,
+            address_private: false,
             tunnel: None,
             led_here: Vec::new(),
         },

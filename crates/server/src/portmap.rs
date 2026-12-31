@@ -19,12 +19,15 @@ use crab_nat::{
 use igd_next::aio::Gateway;
 use igd_next::aio::tokio::{Tokio, search_gateway};
 use igd_next::{AddPortError, PortMappingProtocol, SearchOptions};
+use oniontato_admin_api::router_status::State;
+use oniontato_admin_api::{RouterStatus, Tunnel};
+use oniontato_protocol::Ack;
 use oniontato_protocol::address::on_tailnet;
 use tokio::sync::watch;
 use tokio::time::{sleep, timeout};
 
 use crate::app::{App, asked_to_stop, random};
-use crate::{directory, reach};
+use crate::{directory, helper, reach};
 
 /// How long a mapping lasts unless renewed: what a server that crashed leaves behind.
 const LEASE: u32 = 60 * 60;
@@ -39,6 +42,8 @@ const TRIES: TimeoutConfig = TimeoutConfig {
 const CHECK: Duration = Duration::from_secs(2 * 60);
 /// How soon a check that failed is made again, before anything is taken back.
 const RECHECK: Duration = Duration::from_secs(10);
+/// How long an answer through the router is waited for.
+const CHECKING: Duration = Duration::from_secs(10);
 const UPNP: Duration = Duration::from_secs(3);
 /// Outside ports asked for over UPnP when one is taken.
 const PORTS_ASKED: usize = 3;
@@ -95,6 +100,8 @@ pub enum Outcome {
     Opened {
         address: SocketAddr,
         call: u16,
+        /// Whether a request to `address` went out and came back to this server.
+        checked: bool,
     },
     NoAnswer,
     Refused,
@@ -102,7 +109,32 @@ pub enum Outcome {
     Shared,
 }
 
+/// The server's address as an app writes it: with no port where it is the usual one, since it signs what it dialled.
+fn origin(address: SocketAddr) -> String {
+    format!("https://{address}")
+        .trim_end_matches(":443")
+        .to_owned()
+}
+
 impl Outcome {
+    /// As the dashboard is told.
+    pub(crate) fn status(self) -> RouterStatus {
+        let state = match self {
+            Self::Off => State::Off(Ack {}),
+            Self::Asking => State::Asking(Ack {}),
+            Self::Opened {
+                address, checked, ..
+            } => match checked {
+                true => State::Online(origin(address)),
+                false => State::Unchecked(origin(address)),
+            },
+            Self::NoAnswer | Self::Refused | Self::Shared => {
+                State::Problem(self.problem().unwrap_or_default().to_owned())
+            }
+        };
+        RouterStatus { state: Some(state) }
+    }
+
     /// Why there is no open port. The next step is the same for each, and needs nothing from the router's settings.
     pub fn problem(self) -> Option<&'static str> {
         match self {
@@ -293,6 +325,7 @@ struct Opened {
     web: Lease,
     calls: Lease,
     address: Ipv4Addr,
+    checked: bool,
 }
 
 /// Why open ports are no longer to be counted on.
@@ -307,6 +340,7 @@ impl Opened {
         Outcome::Opened {
             address: SocketAddr::new(self.address.into(), self.web.outside()),
             call: self.calls.outside(),
+            checked: self.checked,
         }
     }
 
@@ -327,7 +361,7 @@ impl Opened {
             if shared(address, directory::seen(app).await) {
                 return Err(Lost::Shared);
             }
-            self.address = address;
+            (self.address, self.checked) = (address, false);
         }
         Ok(())
     }
@@ -361,6 +395,7 @@ async fn open(
                 web,
                 calls,
                 address,
+                checked: false,
             });
         }
         Some(_) => Outcome::Shared,
@@ -411,6 +446,10 @@ impl Portmap {
     }
 
     /// Try again now, as the host asks.
+    pub(crate) fn wanted(&self) -> bool {
+        self.asked.borrow().wanted
+    }
+
     pub fn again(&self) {
         self.asked
             .send_modify(|asked| asked.again = asked.again.wrapping_add(1));
@@ -425,25 +464,54 @@ impl Portmap {
     }
 }
 
-/// The server's addresses and call relay as they are with these ports, or without.
-fn announce(app: &App, outcome: Outcome) {
-    let (origin, relay) = match outcome {
-        Outcome::Opened { address, call } => (
-            // An app writes no port where it is the usual one, and signs what it dialled.
-            Some(
-                format!("https://{address}")
-                    .trim_end_matches(":443")
-                    .to_owned(),
-            ),
+/// The server's addresses, call relay and tunnel as they are with these ports, or without. `home` is this server on
+/// its own network, while the router is the way.
+fn announce(app: &App, outcome: Outcome, home: Option<SocketAddr>) {
+    let (outside, relay) = match outcome {
+        Outcome::Opened { address, call, .. } => (
+            Some(origin(address)),
             Some(SocketAddr::new(address.ip(), call).to_string()),
         ),
         _ => (None, None),
     };
     app.calls.outside_relay(relay);
-    reach::router_is(app, origin);
+    reach::router_is(app, outside, home.map(origin));
+    // Said after the addresses, so that whoever hears it finds them.
     app.portmap
         .outcome
         .send_if_modified(|before| std::mem::replace(before, outcome) != outcome);
+    // Without a port, the free tunnel stands in; with one, it goes.
+    let tunnel = match outcome {
+        Outcome::Off | Outcome::Asking => return,
+        Outcome::Opened { .. } => Tunnel::None,
+        Outcome::NoAnswer | Outcome::Refused | Outcome::Shared => Tunnel::Cloudflare,
+    };
+    // Held while the tunnel is named: a click for another way waits, and then has the last word.
+    let asked = app.portmap.asked.borrow();
+    if asked.wanted {
+        app.tunnels
+            .choice
+            .send_if_modified(|before| std::mem::replace(before, tunnel) != tunnel);
+    }
+}
+
+/// Whether `origin` leads back to this server. The certificate isn't judged: apps do that, and all that rests on this
+/// is what the host is told.
+pub async fn leads_back(app: &App, origin: &str) -> bool {
+    let asker = helper::client(app.tunnels.programs())
+        .danger_accept_invalid_certs(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(CHECKING)
+        .build();
+    match asker {
+        Ok(asker) => reach::leads_here(&asker, origin, &app.key.id())
+            .await
+            .is_ok(),
+        Err(error) => {
+            log::error!("{error}");
+            false
+        }
+    }
 }
 
 /// Returns once this computer's way to the router is another than `near`.
@@ -464,19 +532,21 @@ pub(crate) async fn run(app: Arc<App>, web: u16) {
     loop {
         let now = *asked.borrow_and_update();
         let Some(router) = now.router.filter(|_| now.wanted) else {
-            announce(&app, Outcome::Off);
+            announce(&app, Outcome::Off, None);
             tokio::select! {
                 () = asked_to_stop(&mut stopping) => return,
                 _ = asked.changed() => continue,
             }
         };
-        announce(&app, Outcome::Asking);
         let near = router.near();
+        // People at home reach the server here whatever the router says.
+        let home = near.map(|near| SocketAddr::from((near.here, web)));
+        announce(&app, Outcome::Asking, home);
         let seen = directory::seen(&app).await;
         let mut opened = match open(router, web, calls, seen).await {
             Ok(opened) => opened,
             Err(outcome) => {
-                announce(&app, outcome);
+                announce(&app, outcome, home);
                 tokio::select! {
                     () = asked_to_stop(&mut stopping) => return,
                     _ = asked.changed() => continue,
@@ -484,15 +554,22 @@ pub(crate) async fn run(app: Arc<App>, web: u16) {
                 }
             }
         };
-        announce(&app, opened.outcome());
+        announce(&app, opened.outcome(), home);
         let mut missed = false;
         let stopped = loop {
             let pause = match missed {
                 true => opened.pause().min(RECHECK),
                 false => opened.pause(),
             };
+            let outside = origin(SocketAddr::new(opened.address.into(), opened.web.outside()));
             tokio::select! {
                 () = asked_to_stop(&mut stopping) => break true,
+                // Tried again after every check, until it passes once.
+                true = leads_back(&app, &outside), if !opened.checked => {
+                    opened.checked = true;
+                    announce(&app, opened.outcome(), home);
+                    continue;
+                }
                 // A host who asks again while they are open has them checked at once.
                 _ = asked.changed() => if !asked.borrow().wanted {
                     break false;
@@ -503,7 +580,7 @@ pub(crate) async fn run(app: Arc<App>, web: u16) {
             match opened.check(&app).await {
                 Ok(()) => {
                     missed = false;
-                    announce(&app, opened.outcome());
+                    announce(&app, opened.outcome(), home);
                 }
                 Err(Lost::Missed) if !missed => missed = true,
                 // Asked afresh, which says how things stand.

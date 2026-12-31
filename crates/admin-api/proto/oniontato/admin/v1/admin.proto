@@ -59,6 +59,8 @@ message Status {
   uint32 people_in_calls = 15;
   uint32 files_moving = 16;
   Check worst = 17;  // the worst of `GET health`
+  RouterStatus router = 18;
+  bool address_private = 19;  // nothing is posted in the public directory, so a new address needs a new invite
 }
 
 enum CheckState {
@@ -155,6 +157,21 @@ message WayChoice {
   oneof way {
     Tunnel tunnel = 1;
     string origin = 2;
+    // People anywhere: the router's port, and the Cloudflare tunnel by itself while the router gives none.
+    oniontato.v2.Ack anywhere = 3;
+  }
+  // Said with the click, to set ServerConfig's field of the same name. Unset keeps what it was.
+  optional bool keep_address_private = 4;
+}
+
+// Where the ports asked of the home router stand.
+message RouterStatus {
+  oneof state {
+    oniontato.v2.Ack off = 1;
+    oniontato.v2.Ack asking = 2;
+    string unchecked = 3;  // the outside address: the port is open, and no check went out and came back
+    string online = 4;     // the outside address, checked
+    string problem = 5;    // why there is no port, in plain words
   }
 }
 

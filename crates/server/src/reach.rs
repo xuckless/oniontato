@@ -37,7 +37,7 @@ use crate::bandwidth::{Pace, Paced};
 use crate::config::Config;
 use crate::directory;
 use crate::helper::{self, Programs};
-use crate::portmap;
+use crate::portmap::{self, Outcome};
 use crate::stats::{self, Metered, Tag};
 use crate::tls::{self, CertHash};
 
@@ -83,6 +83,8 @@ pub struct Reachability {
     ways: [Reach; Way::COUNT],
     /// The outside address, while the router keeps a port open for it.
     router: Option<String>,
+    /// This computer's address on its own network, while the router is the way: what people at home use.
+    home: Option<String>,
     /// The origin the relay gave, while the name is this server's.
     relay: Option<String>,
     /// Addresses the owner gave since the start.
@@ -100,6 +102,7 @@ impl Default for Reachability {
         Self {
             ways: std::array::from_fn(|_| Reach::LocalOnly(Ack {})),
             router: None,
+            home: None,
             relay: None,
             added: Vec::new(),
             led_here: Vec::new(),
@@ -150,10 +153,16 @@ fn as_reach(tunnel: &TunnelStatus) -> Reach {
 pub fn state(app: &App) -> Reach {
     let reach = reading(app);
     let tunnel = as_reach(&reach.tunnel);
+    let router = match app.portmap.outcome() {
+        Outcome::Asking => Reach::Connecting(Ack {}),
+        Outcome::Opened { checked: true, .. } => Reach::Online(Ack {}),
+        // Why there is no port is said by the router's own status; the tunnel takes over.
+        _ => Reach::LocalOnly(Ack {}),
+    };
     reach
         .ways
         .iter()
-        .chain([&tunnel])
+        .chain([&tunnel, &router])
         .max_by_key(|way| weight(way))
         .cloned()
         .unwrap_or(Reach::LocalOnly(Ack {}))
@@ -176,6 +185,9 @@ pub(crate) fn led_here(app: &App) -> Vec<String> {
     let mut led = reach.led_here.clone();
     if matches!(reach.tunnel.state, Some(TunnelState::Online(_))) {
         led.push(reach.tunnel.address.clone());
+    }
+    if matches!(app.portmap.outcome(), Outcome::Opened { checked: true, .. }) {
+        led.extend(reach.router.clone());
     }
     led
 }
@@ -290,6 +302,7 @@ fn known(app: &App) -> Vec<String> {
         .chain(app.cfg.public_origins.iter().cloned())
         .chain(reach.added.iter().cloned())
         .chain(reach.router.clone())
+        .chain(reach.home.clone())
         .chain(reach.relay.clone())
         .chain(tunnel)
     {
@@ -331,17 +344,32 @@ pub(crate) fn shareable(app: &App) -> Vec<String> {
 
 /// Whether the host lets people anywhere in by a way the server keeps open: only then is it posted in the directory.
 pub(crate) fn lets_people_in(app: &App) -> bool {
-    app.cfg.direct() == Direct::Router || reading(app).tunnel.chosen != Tunnel::None as i32
+    app.portmap.wanted() || reading(app).tunnel.chosen != Tunnel::None as i32
+}
+
+/// Who may connect straight to a server under its own certificate, as the last click or else the settings say.
+fn direct(app: &App) -> Direct {
+    match (app.portmap.wanted(), app.cfg.direct()) {
+        (true, _) => Direct::Router,
+        (false, Direct::Home) => Direct::Home,
+        (false, Direct::Off | Direct::Router) => Direct::Off,
+    }
+}
+
+/// The host chose whether to be posted in the directory.
+pub(crate) fn keep_private(app: &App, private: bool) {
+    moves(app, |_| app.directory.keep_private(private));
 }
 
 /// Changes where the server is, and tells whoever is signed in when that changes what they should keep.
 fn moves(app: &App, change: impl FnOnce(&mut Reachability)) {
-    let before = shareable(app);
+    let told = || (shareable(app), directory::share(app));
+    let before = told();
     change(&mut writing(app));
-    let addresses = shareable(app);
-    if addresses != before {
+    let now = told();
+    if now != before {
         app.directory.changed();
-        let directory = directory::share(app);
+        let (addresses, directory) = now;
         app.registry
             .push_all(server_frame::Body::Addresses(Addresses {
                 addresses,
@@ -350,9 +378,9 @@ fn moves(app: &App, change: impl FnOnce(&mut Reachability)) {
     }
 }
 
-/// Takes the outside address the router opened, or none.
-pub(crate) fn router_is(app: &App, origin: Option<String>) {
-    moves(app, |reach| reach.router = origin);
+/// Takes the outside address the router opened and the one on the home network, or none.
+pub(crate) fn router_is(app: &App, outside: Option<String>, home: Option<String>) {
+    moves(app, |reach| (reach.router, reach.home) = (outside, home));
 }
 
 /// Takes the relay's origin, or none.
@@ -413,6 +441,7 @@ fn own(app: &App) -> Vec<String> {
         let reach = reading(app);
         [
             reach.router.clone(),
+            reach.home.clone(),
             reach.relay.clone(),
             Some(reach.tunnel.address.clone()),
         ]
@@ -674,12 +703,12 @@ fn may_be_plain(cfg: &Config, from: IpAddr, to: IpAddr) -> bool {
 /// Whether TLS is spoken with `from` on the server's own port. Under the certificate the server made itself, other
 /// computers come in only once the owner chose a way that needs them; what has a certificate of the owner's, and this
 /// computer and the named proxy, always do.
-fn may_use_tls(cfg: &Config, from: IpAddr) -> bool {
+fn may_use_tls(cfg: &Config, direct: Direct, from: IpAddr) -> bool {
     let from = from.to_canonical();
     !tls::serves_own_certificate(cfg)
         || from.is_loopback()
         || cfg.named_proxy() == Some(from)
-        || cfg.direct() != Direct::Off
+        || direct != Direct::Off
 }
 
 /// Others may speak plain HTTP only as [`may_be_plain`] says, unless the owner opened it to all of them.
@@ -706,7 +735,9 @@ async fn listen(
                 continue;
             }
         };
-        let tls = tls.clone().filter(|_| may_use_tls(&app.cfg, address.ip()));
+        let tls = tls
+            .clone()
+            .filter(|_| may_use_tls(&app.cfg, direct(&app), address.ip()));
         let turned_away = Arc::clone(&app);
         let local = tcp.local_addr().map(|local| local.ip());
         let trusted = local.is_ok_and(|local| may_be_plain(&app.cfg, address.ip(), local));
@@ -714,8 +745,10 @@ async fn listen(
         let (traffic, counted) = (Arc::clone(&app.stats.traffic), tag.clone());
         hand_over(permit, to.clone(), address, tag, false, async move {
             let mut first = [0];
-            let plain = plain_for_all
-                || (trusted && tcp.peek(&mut first).await? > 0 && first[0] != TLS_HANDSHAKE);
+            // Whoever starts TLS gets it, also where plain HTTP would be taken.
+            let plain = (plain_for_all || trusted)
+                && tcp.peek(&mut first).await? > 0
+                && first[0] != TLS_HANDSHAKE;
             let tcp = Metered::new(tcp, traffic, counted);
             Ok(if plain {
                 (Box::new(tcp) as Io, CertHash::default())
@@ -962,7 +995,7 @@ mod tests {
             config.0.domain = domain.map(str::to_owned);
             config.0.direct = direct as i32;
             config.0.proxy = Some("172.18.0.5".into());
-            let answer = may_use_tls(&config, from.parse().unwrap());
+            let answer = may_use_tls(&config, config.direct(), from.parse().unwrap());
             assert_eq!(answer, spoken, "{:?} {from}", config.0);
         }
     }

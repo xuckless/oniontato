@@ -61,7 +61,7 @@ certificate.
 
 **Who gets an answer under it.** Only this computer (and a proxy the owner named), until the owner chooses a way that
 needs others: *Only my home network*, or people anywhere through the router's port (`direct` in the server's settings,
-off by default). Until then a connection from another computer is closed before TLS, also on a machine with a public
+off by default, set by the click *People anywhere*). Until then a connection from another computer is closed before TLS, also on a machine with a public
 address. A server with a domain, certificate files or a proxy of its own doesn't go by this.
 
 ### The public directory
@@ -74,8 +74,8 @@ apps. An app asks only when every address it knows has failed, at once and then 
 serves, and forgets the network afterwards. The server posts again every hour and when its addresses change. When the
 host stops letting people in, nothing more is posted and the entry fades within hours.
 
-**The host decides.** *Keep invites working when the address changes* is on by default
-(`keep_address_private` in the server's settings turns it off). It matters most with a tunnel: a host may pick Cloudflare's
+**The host decides.** *Keep invites working when the address changes* is on by default, shown with its cost before the
+click (`keep_address_private` in the server's settings). It matters most with a tunnel: a host may pick Cloudflare's
 tunnel so that nobody learns the home address, and posting would undo that, since the directory's computers see the
 poster's address and anyone with an invite knows the directory key and can look for it there. Off, nothing is posted and
 no invite or session says where to look.
@@ -95,6 +95,10 @@ from it is held to the same rules as one from a link, and the server's answer un
 
 ### The router's port
 
+*People anywhere* is one click with two ways, tried in order: the router's port, and while the router gives none the free
+Cloudflare quick tunnel, started by itself. The host is told both, and what each shows to whom, before clicking. The
+tunnel goes again if the router opens later; *Ask the router again* tries.
+
 With `direct = "router"` the server asks the home router to open two ports: its HTTPS port (TCP) and the call port (UDP).
 It asks over PCP, NAT-PMP or UPnP, and only the router that the computer's traffic leaves by. It only ever asks for a
 mapping with a lease of one hour, renews it, and gives it back when the server stops. It never reads or changes another
@@ -113,7 +117,11 @@ Limits: IPv4 only. A router that answers UPnP searches only when they are sent t
 answer", since the server asks the router alone.
 
 While it is open, the outside address is one of the server's addresses, and calls are offered the relay at both its home
-and its outside address.
+and its outside address. An invite lists the outside address first, then the one on the home network, then the tunnel's.
+
+The port counts as **online** only once a request to the outside address went out and came back. Many routers don't let a
+home reach its own outside address, so a check that fails says nothing: the dashboard says "The router opened the port.
+Not checked from outside." and offers the tunnel.
 
 ### Behind your own tunnel or proxy
 

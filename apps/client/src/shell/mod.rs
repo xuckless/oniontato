@@ -2,6 +2,7 @@
 
 mod band;
 mod list;
+mod lock;
 mod notices;
 pub mod pages;
 mod palette;
@@ -20,9 +21,10 @@ use crate::{conversation::open_create_dialog, store};
 
 pub use band::band;
 pub use list::ListPane;
+pub use lock::PinForm;
 pub use notices::{Announcer, destination};
 pub use palette::open as open_palette;
-pub use welcome::Welcome;
+pub use welcome::{Welcome, centred};
 
 actions!(shell, [OpenPalette]);
 

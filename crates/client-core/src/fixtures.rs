@@ -253,6 +253,7 @@ pub fn demo() -> AppState {
             text: "Could not reach Book Club.".into(),
             problem: true,
         }],
+        notices_made: 1,
         settings: LocalSettings {
             read_receipts: true,
             device_name: "Sam's laptop".into(),

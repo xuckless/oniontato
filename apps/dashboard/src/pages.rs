@@ -1,20 +1,23 @@
 //! What the window shows.
 
-use std::sync::Arc;
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use oniontato_admin_api::{
-    Ack, AutomaticCertificate, CertificateFiles, ChannelRow, CreatedInvite, CreatedOrg,
-    MemberChange, MemberRow, ModerationAction, NewChannel, NewInvite, NewOrg, OrgPatch, OrgSummary,
-    PolicyValues, Role, ServerConfig, member_change, prost::Message, server_config::Certificate,
-    status::Reach,
+    Ack, ApiError, BackupKey, BackupRow, ChannelRow, CreatedInvite, CreatedOrg, MemberChange,
+    MemberRow, ModerationAction, NewChannel, NewInvite, NewOrg, OrgPatch, OrgSummary, PolicyValues,
+    Role, ServerConfig, member_change, prost::Message, status::Reach,
 };
-use oniontato_policy::{GIB, choices::LOG_LEVELS};
+use oniontato_policy::SETTINGS;
 use oniontato_ui_kit::{
-    choice, page_header, row, section_label,
+    choice, note, page_header, row, section_label,
     text::{bytes, date},
 };
 use parallax::{
-    gpui::{ClipboardItem, ElementId},
+    TestTextExt as _,
+    gpui::{ClipboardItem, ElementId, accesskit::Role as A11yRole},
     prelude::*,
     widgets::{
         ScrollView, Space, Spinner, Text,
@@ -26,9 +29,9 @@ use parallax_system::{Alert, AlertButton, alert};
 use reqwest::Method;
 
 use crate::{
-    api::{Answer, Api},
-    dashboard::{Dashboard, Data, Job, Load, PAGES, Page},
-    server::{Host, Link, LinkEvent},
+    api::Api,
+    dashboard::{Dashboard, Data, Job, Load, PAGES, Page, Shown},
+    server::{Host, Link, LinkEvent, Then},
 };
 
 /// Width of the sidebar.
@@ -43,163 +46,11 @@ const ROLES: [(Role, &str); 5] = [
     (Role::Owner, "Owner"),
 ];
 
-type Fresh = fn() -> Option<Certificate>;
-
-const CERTIFICATES: [(&str, Fresh); 3] = [
-    ("None: this computer, or behind a proxy", || None),
-    ("Automatic (Let's Encrypt)", || {
-        Some(Certificate::Automatic(AutomaticCertificate {
-            contact_email: None,
-        }))
-    }),
-    ("Your own files", || {
-        Some(Certificate::Files(CertificateFiles {
-            cert: String::new(),
-            key: String::new(),
-        }))
-    }),
-];
-
-/// A server setting typed as text. `get` answers None when the field doesn't apply; `set` false for a bad value.
-struct Field {
-    id: &'static str,
-    label: &'static str,
-    get: fn(&ServerConfig) -> Option<String>,
-    set: fn(&mut ServerConfig, &str) -> bool,
-}
-
-fn optional(text: &str) -> Option<String> {
+pub(crate) fn optional(text: &str) -> Option<String> {
     Some(text.trim().to_owned()).filter(|text| !text.is_empty())
 }
 
-fn number<T: std::str::FromStr>(text: &str, into: &mut T) -> bool {
-    text.trim().parse().map(|value| *into = value).is_ok()
-}
-
-const FIELDS: [Field; 12] = [
-    Field {
-        id: "listen",
-        label: "Listen on (ip:port)",
-        get: |c| Some(c.listen.clone()),
-        set: |c, t| {
-            c.listen = t.to_owned();
-            true
-        },
-    },
-    Field {
-        id: "domain",
-        label: "Domain",
-        get: |c| Some(c.domain.clone().unwrap_or_default()),
-        set: |c, t| {
-            c.domain = optional(t);
-            true
-        },
-    },
-    Field {
-        id: "contact-email",
-        label: "Contact email for the certificate",
-        get: |c| match &c.certificate {
-            Some(Certificate::Automatic(automatic)) => {
-                Some(automatic.contact_email.clone().unwrap_or_default())
-            }
-            _ => None,
-        },
-        set: |c, t| {
-            let Some(Certificate::Automatic(automatic)) = &mut c.certificate else {
-                return false;
-            };
-            automatic.contact_email = optional(t);
-            true
-        },
-    },
-    Field {
-        id: "cert",
-        label: "Certificate file",
-        get: |c| match &c.certificate {
-            Some(Certificate::Files(files)) => Some(files.cert.clone()),
-            _ => None,
-        },
-        set: |c, t| {
-            let Some(Certificate::Files(files)) = &mut c.certificate else {
-                return false;
-            };
-            files.cert = t.to_owned();
-            true
-        },
-    },
-    Field {
-        id: "key",
-        label: "Private key file",
-        get: |c| match &c.certificate {
-            Some(Certificate::Files(files)) => Some(files.key.clone()),
-            _ => None,
-        },
-        set: |c, t| {
-            let Some(Certificate::Files(files)) = &mut c.certificate else {
-                return false;
-            };
-            files.key = t.to_owned();
-            true
-        },
-    },
-    Field {
-        id: "relay",
-        label: "Relay",
-        get: |c| Some(c.relay.clone().unwrap_or_default()),
-        set: |c, t| {
-            c.relay = optional(t);
-            true
-        },
-    },
-    Field {
-        id: "call-port",
-        label: "Call port",
-        get: |c| Some(c.call_port.to_string()),
-        set: |c, t| number(t, &mut c.call_port),
-    },
-    Field {
-        id: "max-orgs",
-        label: "Most orgs",
-        get: |c| Some(c.max_orgs.to_string()),
-        set: |c, t| number(t, &mut c.max_orgs),
-    },
-    Field {
-        id: "keep-free",
-        label: "Disk space to keep free (GB)",
-        get: |c| Some((c.keep_disk_free / GIB as u64).to_string()),
-        set: |c, t| {
-            let free = t
-                .trim()
-                .parse::<u64>()
-                .ok()
-                .and_then(|gb| gb.checked_mul(GIB as u64));
-            free.map(|free| c.keep_disk_free = free).is_some()
-        },
-    },
-    Field {
-        id: "backup-folder",
-        label: "Backup folder",
-        get: |c| Some(c.backup_folder.clone().unwrap_or_default()),
-        set: |c, t| {
-            c.backup_folder = optional(t);
-            true
-        },
-    },
-    Field {
-        id: "backup-hours",
-        label: "Back up every (hours, 0 is never)",
-        get: |c| Some(c.backup_every_hours.to_string()),
-        set: |c, t| number(t, &mut c.backup_every_hours),
-    },
-    Field {
-        id: "backup-keep",
-        label: "Backups to keep (deleted data stays in them until they are gone)",
-        get: |c| Some(c.backup_keep.to_string()),
-        set: |c, t| number(t, &mut c.backup_keep),
-    },
-];
-
-fn job(run: impl Fn(&Api) -> Answer<Option<String>> + Send + Sync + 'static) -> Job {
+fn job(run: impl Fn(&Api) -> Result<Shown, ApiError> + Send + Sync + 'static) -> Job {
     Arc::new(run)
 }
 
@@ -208,16 +59,78 @@ fn change(method: Method, path: String, body: impl Message + 'static) -> Job {
     job(move |api| {
         // Whatever the server answers, only that it did it matters.
         api.call::<Ack>(method.clone(), &path, Some(&body))?;
-        Ok(None)
+        Ok(Shown::Nothing)
     })
 }
 
-fn text(content: impl Into<SharedString>) -> AnyElement {
-    Text::body(content.into()).into_any_element()
+/// A line of text that tests can read back.
+pub(crate) fn words(text: Text, content: impl Into<SharedString>) -> AnyElement {
+    text.test_text(content.into()).into_any_element()
 }
 
-fn muted(content: impl Into<SharedString>) -> AnyElement {
-    Text::muted(content.into()).into_any_element()
+pub(crate) fn text(content: impl Into<SharedString>) -> AnyElement {
+    let content = content.into();
+    words(Text::body(content.clone()), content)
+}
+
+pub(crate) fn muted(content: impl Into<SharedString>) -> AnyElement {
+    note(content).into_any_element()
+}
+
+/// Puts `copied` on the clipboard.
+fn copy(id: impl Into<ElementId>, label: &'static str, copied: String) -> AnyElement {
+    Button::new(id, label)
+        .on_click(move |_, _, cx| {
+            cx.write_clipboard(
+                parallax::gpui::ClipboardKind::Standard,
+                ClipboardItem::new_string(copied.clone()),
+            )
+        })
+        .into_any_element()
+}
+
+/// Text to be copied exactly.
+fn mono(content: String) -> AnyElement {
+    words(Text::mono(content.clone()), content)
+}
+
+/// A path as it is typed into a shell.
+fn quoted(path: &std::path::Path) -> String {
+    format!("\"{}\"", path.display())
+}
+
+/// The invite just made, which isn't shown again.
+fn new_invite(
+    org: &str,
+    made: &CreatedInvite,
+    new: NewInvite,
+    cx: &mut Context<Dashboard>,
+) -> Vec<AnyElement> {
+    let mut shown = vec![
+        text("New invite link: copy it now, it isn't shown again"),
+        mono(made.link.clone()),
+    ];
+    shown.extend(made.warning.clone().map(text));
+    shown.push(copy("copy-invite", "Copy link", made.link.clone()));
+    let path = format!("orgs/{org}/invites");
+    let old = made.invite.as_ref().map(|invite| invite.id.clone());
+    let org = org.to_owned();
+    let again = job(move |api| {
+        let made: CreatedInvite = api.call(Method::POST, &path, Some(&new))?;
+        // The link it replaces stops working, once there is another.
+        if let Some(old) = &old {
+            api.call::<Ack>(Method::DELETE, &format!("{path}/{old}"), Some(&Ack {}))?;
+        }
+        let org = org.clone();
+        Ok(Shown::Invite { org, made, new })
+    });
+    shown.push(button(
+        "new-invite",
+        "Make a new invite in its place",
+        cx,
+        move |this, cx| this.act(again.clone(), cx),
+    ));
+    shown
 }
 
 /// A row of a list: what it is, then what can be done with it.
@@ -237,14 +150,14 @@ fn line(
             div()
                 .flex_1()
                 .min_w_0()
-                .child(Text::body(title))
-                .child(Text::caption(detail)),
+                .child(words(Text::body(title.clone()), title))
+                .child(words(Text::caption(detail.clone()), detail)),
         )
         .children(actions)
         .into_any_element()
 }
 
-fn button(
+pub(crate) fn button(
     id: impl Into<ElementId>,
     label: &'static str,
     cx: &mut Context<Dashboard>,
@@ -327,6 +240,7 @@ impl Dashboard {
             text("Run your Oniontato server on this computer. It stays on while this app runs."),
             button("run-here", "Run a server here", cx, Self::run_here),
             muted("Or manage a server that already runs. Its admin token comes from `oniontato-server admin-token`."),
+            muted("From another computer, that server needs a certificate, and its owner has to open its dashboard to the network in Server settings."),
             self.field("url", "Server address", cx),
             self.field("token", "Admin token", cx),
             button("attach", "Connect", cx, |this, cx| {
@@ -381,7 +295,7 @@ impl Dashboard {
             "Disconnect"
         };
         body.push(button("stop", leave, cx, |this, cx| {
-            this.send(LinkEvent::Stop, cx)
+            this.send(LinkEvent::Stop(Then::Nothing), cx)
         }));
         body
     }
@@ -455,7 +369,18 @@ impl Dashboard {
                     };
                     let run = job(move |api| {
                         let made: CreatedOrg = api.call(Method::POST, "orgs", Some(&new))?;
-                        Ok(made.owner_invite.map(|invite| invite.link))
+                        let owner = NewInvite {
+                            ttl_hours: None,
+                            uses: Some(1),
+                            role: Some(Role::Owner as i32),
+                        };
+                        Ok(made
+                            .owner_invite
+                            .map_or(Shown::Nothing, |made| Shown::Invite {
+                                org: new.slug.clone(),
+                                made,
+                                new: owner,
+                            }))
                     });
                     this.act(run, cx);
                 },
@@ -568,7 +493,7 @@ impl Dashboard {
             )
             .into_any_element(),
         ];
-        let target = path.clone();
+        let (target, slug) = (path.clone(), org.to_owned());
         body.push(button(
             "create-invite",
             "Create invite",
@@ -580,8 +505,7 @@ impl Dashboard {
                         .transpose()
                 };
                 let (Ok(ttl_hours), Ok(uses)) = (typed("ttl"), typed("uses")) else {
-                    this.notice = Some("Hours and uses are whole numbers.".to_owned());
-                    return cx.notify();
+                    return this.problem("Hours and uses are whole numbers.", cx);
                 };
                 let role = this
                     .picked("invite-role")
@@ -592,10 +516,11 @@ impl Dashboard {
                     uses,
                     role,
                 };
-                let path = target.clone();
+                let (path, org) = (target.clone(), slug.clone());
                 let run = job(move |api| {
                     let made: CreatedInvite = api.call(Method::POST, &path, Some(&new))?;
-                    Ok(Some(made.link))
+                    let org = org.clone();
+                    Ok(Shown::Invite { org, made, new })
                 });
                 this.act(run, cx);
             },
@@ -680,101 +605,73 @@ impl Dashboard {
         body
     }
 
-    fn server_settings(&self, config: &ServerConfig, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let mut body = vec![muted(format!("Data folder: {}", config.data_dir))];
-        let variant =
-            |certificate: &Option<Certificate>| certificate.as_ref().map(std::mem::discriminant);
-        let kind = CERTIFICATES
-            .iter()
-            .position(|(_, make)| variant(&make()) == variant(&config.certificate));
-        body.push(
-            choice(
-                Select::new("certificate", kind, CERTIFICATES.iter().map(|row| row.0))
-                    .label("Certificate")
-                    .on_change(cx.listener(|this, chosen: &Option<usize>, _, cx| {
-                        let Load::Ready(Data::Config(config)) = &mut this.load else {
-                            return;
-                        };
-                        if let Some((_, make)) = chosen.and_then(|at| CERTIFICATES.get(at)) {
-                            config.certificate = make();
-                            cx.notify();
-                        }
-                    })),
-            )
-            .into_any_element(),
-        );
-        let mut invalid = false;
-        for field in &FIELDS {
-            let Some(value) = (field.get)(config) else {
-                continue;
-            };
-            let draft = self.drafts.get(field.id);
-            let bad = draft.is_some_and(|draft| !(field.set)(&mut config.clone(), draft));
-            invalid |= bad;
-            body.push(
-                TextField::new(field.id, draft.cloned().unwrap_or_else(|| value.into()))
-                    .label(field.label)
-                    .error(bad.then(|| "This isn't a valid value.".into()))
-                    .on_change(cx.listener(move |this, typed: &SharedString, _, cx| {
-                        this.drafts.insert(field.id, typed.clone());
-                        if let Load::Ready(Data::Config(config)) = &mut this.load {
-                            (field.set)(config, typed);
-                        }
-                        cx.notify();
-                    }))
-                    .into_any_element(),
-            );
+    fn backups(
+        &self,
+        backups: &[BackupRow],
+        config: &ServerConfig,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let mut body = vec![muted(
+            "A backup can't be opened without the backup key. Keep a copy of the key somewhere other than this computer.",
+        )];
+        if !config.backup_encrypted {
+            body.push(text(
+                "Encryption is turned off in Server settings: new backups are not encrypted.",
+            ));
         }
-        let level = LOG_LEVELS
-            .iter()
-            .position(|level| level.0 == config.log_level);
-        body.push(
-            choice(
-                Select::new("log-level", level, LOG_LEVELS.iter().map(|level| level.1))
-                    .label("Log detail")
-                    .on_change(cx.listener(|this, chosen: &Option<usize>, _, cx| {
-                        let Load::Ready(Data::Config(config)) = &mut this.load else {
-                            return;
-                        };
-                        if let Some((level, _)) = chosen.and_then(|at| LOG_LEVELS.get(at)) {
-                            config.log_level = (*level).to_owned();
-                            cx.notify();
-                        }
-                    })),
-            )
-            .into_any_element(),
-        );
-        body.push(
-            Switch::new("start-at-login", config.start_at_login)
-                .label("Start when I log in")
-                .on_change(cx.listener(|this, on: &bool, _, cx| {
-                    if let Load::Ready(Data::Config(config)) = &mut this.load {
-                        config.start_at_login = *on;
-                        cx.notify();
-                    }
-                }))
-                .into_any_element(),
-        );
-        body.push(muted("Changes take effect when the server next starts."));
-        let save = config.clone();
-        body.push(
-            Button::new("save-config", "Save")
-                .disabled(invalid)
-                .on_click(cx.listener(move |this, _, _, cx| this.save_config(save.clone(), cx)))
-                .into_any_element(),
-        );
-        if matches!(
-            &self.link,
+        body.push(button("back-up", "Back up now", cx, |this, cx| {
+            this.act(change(Method::POST, "backups".to_owned(), Ack {}), cx);
+        }));
+        match &self.shown {
+            Shown::BackupKey(key) => body.extend([
+                mono(key.clone()),
+                copy("copy-key", "Copy key", key.clone()),
+                button("hide-key", "Hide the key", cx, |this, cx| {
+                    this.shown = Shown::Nothing;
+                    cx.notify();
+                }),
+            ]),
+            _ => body.push(button("show-key", "Show the backup key", cx, |this, cx| {
+                let run = job(|api| {
+                    let key: BackupKey = api.call(Method::GET, "backup-key", None::<&Ack>)?;
+                    Ok(Shown::BackupKey(key.key))
+                });
+                this.act(run, cx);
+            })),
+        }
+        // The server this dashboard runs is started from its own folder, so that is where it is restored to.
+        let (program, into) = match &self.link {
             Link::Up {
-                host: Host::Child { .. },
+                host: Host::Child { here, .. },
                 ..
-            }
-        ) {
-            body.push(button("restart", "Restart the server", cx, |this, cx| {
-                // The old process must have let go of its port first.
-                this.send(LinkEvent::Stop, cx);
-                this.run_here(cx);
-            }));
+            } => (quoted(&here.program), quoted(&here.data)),
+            _ => ("oniontato-server".to_owned(), "restored-data".to_owned()),
+        };
+        let folder = config.backup_folder.as_ref().map_or_else(
+            || Path::new(&config.data_dir).join("backups"),
+            PathBuf::from,
+        );
+        body.extend([
+            muted("To restore: save the key in a file named backup.key, stop the server, and run the command below a backup on the server's computer, from the folder that holds backup.key."),
+            muted(format!("It restores into an empty folder, {into}: move what is there away first.")),
+            muted("With a key given, a file that isn't encrypted with it is refused, so a swapped one is not restored. For a backup made with encryption off, leave --key out."),
+        ]);
+        for backup in backups {
+            let detail = format!("{} · {}", date(backup.at), bytes(backup.size));
+            let command = format!(
+                "{program} restore {} --key backup.key --data-dir {into}",
+                quoted(&folder.join(&backup.file))
+            );
+            body.extend([
+                line(backup.file.clone(), detail, Vec::new(), window, cx),
+                mono(command.clone()),
+                copy(
+                    SharedString::from(format!("copy-{}", backup.file)),
+                    "Copy command",
+                    command,
+                ),
+            ]);
         }
         body
     }
@@ -848,21 +745,7 @@ impl Dashboard {
                 }
                 body
             }
-            Data::Backups(backups) => {
-                let mut body = vec![
-                    muted(
-                        "Backups are encrypted unless that is turned off. Keep the key, which `oniontato-server backup-key` prints, away from this computer.",
-                    ),
-                    button("back-up", "Back up now", cx, |this, cx| {
-                        this.act(change(Method::POST, "backups".to_owned(), Ack {}), cx);
-                    }),
-                ];
-                body.extend(backups.iter().map(|backup| {
-                    let detail = format!("{} · {}", date(backup.at), bytes(backup.size));
-                    line(backup.file.clone(), detail, Vec::new(), window, cx)
-                }));
-                body
-            }
+            Data::Backups(backups, config) => self.backups(backups, config, window, cx),
         };
         match body.is_empty() {
             true => vec![muted("Nothing here yet.")],
@@ -900,6 +783,8 @@ impl Dashboard {
             .map(|entry| {
                 let page = entry.page;
                 row(entry.title, page == self.page, window, cx)
+                    .role(A11yRole::Button)
+                    .aria_label(entry.title)
                     .child(entry.title)
                     .on_click(cx.listener(move |this, _, _, cx| this.go(page, cx)))
             })
@@ -927,32 +812,32 @@ impl Render for Dashboard {
                 let mut body = vec![Spinner::new("connecting").into_any_element()];
                 body.extend(problem.clone().map(muted));
                 body.push(button("cancel", "Cancel", cx, |this, cx| {
-                    this.send(LinkEvent::Stop, cx)
+                    this.send(LinkEvent::Stop(Then::Nothing), cx)
                 }));
                 ("Connecting", body)
             }
+            Link::Stopping { then, .. } => {
+                let words = match then {
+                    Then::Nothing => "The server is stopping…",
+                    Then::StartAgain => "The server is restarting…",
+                };
+                let spinner = Spinner::new("stopping").into_any_element();
+                ("Stopping", vec![spinner, muted(words)])
+            }
             Link::Up { .. } => (PAGES[self.page as usize].title, self.body(window, cx)),
         };
-        let mut top: Vec<AnyElement> = self.notice.clone().map(text).into_iter().collect();
-        if let Some(invite) = &self.invite_link {
-            let copy = invite.clone();
-            top.extend([
-                section_label(
-                    "New invite link: copy it now, it isn't shown again",
-                    window,
-                    cx,
-                )
-                .into_any_element(),
-                Text::mono(invite.clone()).into_any_element(),
-                Button::new("copy-invite", "Copy link")
-                    .on_click(move |_, _, cx| {
-                        cx.write_clipboard(
-                            parallax::gpui::ClipboardKind::Standard,
-                            ClipboardItem::new_string(copy.clone()),
-                        )
-                    })
-                    .into_any_element(),
-            ]);
+        let mut top: Vec<AnyElement> = Vec::new();
+        if let Some(refused) = &self.notice {
+            let setting = SETTINGS
+                .iter()
+                .find(|setting| Some(setting.key) == refused.field.as_deref());
+            top.push(text(match setting {
+                Some(setting) => format!("{}: {}", setting.label, refused.message),
+                None => refused.message.clone(),
+            }));
+        }
+        if let Shown::Invite { org, made, new } = &self.shown {
+            top.extend(new_invite(org, made, *new, cx));
         }
         let sidebar = matches!(self.link, Link::Up { .. }).then(|| self.sidebar(window, cx));
         let content = div()

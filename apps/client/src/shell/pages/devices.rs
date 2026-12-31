@@ -1,7 +1,7 @@
 //! The devices signed in to this account, and adding one.
 
 use oniontato_client_core::{AccountId, action::OrgAction};
-use oniontato_ui_kit::{empty_state, text::date};
+use oniontato_ui_kit::{empty_state, note, text::date};
 use parallax::{
     prelude::*,
     widgets::{Space, Text},
@@ -50,9 +50,10 @@ impl Render for DevicesPage {
                         OrgAction::RevokeDevice(device.id.clone()),
                     )
                 });
-                let seen = match device.current {
-                    true => "This device".to_owned(),
-                    false => format!("Last seen {}", date(device.last_seen_at)),
+                let seen = match (device.pending, device.current) {
+                    (true, _) => "Waiting for an admin to approve".to_owned(),
+                    (false, true) => "This device".to_owned(),
+                    (false, false) => format!("Last seen {}", date(device.last_seen_at)),
                 };
                 div()
                     .flex()
@@ -63,10 +64,7 @@ impl Render for DevicesPage {
                             .flex_1()
                             .min_w_0()
                             .child(Text::body(device.name.clone()))
-                            .child(Text::caption(format!(
-                                "Added {} · {seen}",
-                                date(device.created_at)
-                            ))),
+                            .child(note(format!("Added {} · {seen}", date(device.created_at)))),
                     )
                     .children(revoke)
                     .into_any_element()

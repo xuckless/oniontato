@@ -1,6 +1,10 @@
 //! The banner and the call window in every phase, with several people and pictures.
 
-use std::sync::{Arc, Mutex};
+use std::{
+    cell::RefCell,
+    rc::Rc,
+    sync::{Arc, Mutex},
+};
 
 use futures::FutureExt as _;
 use oniontato_client_core::{
@@ -15,10 +19,10 @@ use oniontato_policy::{Policy, Value, keys};
 use oniontato_ui_kit::text::{SCREEN_SILENT, clock, now_ms};
 use parallax::gpui::{self, TestAppContext, VisualTestContext};
 
-use super::{Cue, Engine, captures, window};
+use super::{Cue, Engine, captures, follow, window};
 use crate::{
     app_tests::{at, home},
-    testing::{Screen, WIDE, open, open_view},
+    testing::{Core as _, Screen, WIDE, open, open_view},
 };
 
 /// An engine that only remembers what is being watched.
@@ -524,4 +528,123 @@ fn what_happens_during_the_call_is_told_in_its_window(cx: &mut TestAppContext) {
     assert!(screen.says("/tmp/call.png"), "{:#?}", screen.words());
     screen.click("Dismiss");
     assert_eq!(screen.taken(), [Action::DismissNotice(2)]);
+}
+
+/// A message read in the call window's chat is read: it rings nowhere else.
+#[gpui::test]
+fn what_is_read_beside_the_call_counts_as_watched(cx: &mut TestAppContext) {
+    let general = Id([10; 16]);
+    let unread = |count: u32| {
+        let mut state = in_call(CallPhase::Connecting, |_| {});
+        let account = Arc::make_mut(&mut state.accounts[0]);
+        for c in account.conversations.iter_mut().filter(|c| c.id == general) {
+            c.unread = count;
+        }
+        state
+    };
+    // The main window stands at the org, not in the conversation.
+    let mut app = open(cx, unread(0), WIDE);
+    let (mut call, _media) = call_window(cx, unread(0));
+    let posted = |call: &mut Screen| call.cx.platform().shown_system_notifications().len();
+    let read = mine(OrgAction::MarkRead(general));
+    // What is done first, whether the message that follows rings, and whether the chat marks it read.
+    type Before = fn(&mut Screen, &mut Screen);
+    let rows: [(&str, Before, bool, bool); 4] = [
+        ("no chat", |_, _| {}, true, false),
+        ("chat open", |call, _| call.click("Chat"), false, true),
+        (
+            "another window in front",
+            |_, app| app.cx.update(|window, _| window.activate_window()),
+            true,
+            false,
+        ),
+        (
+            "chat closed again",
+            |call, _| {
+                call.cx.update(|window, _| window.activate_window());
+                call.cx.run_until_parked();
+                call.click("Hide chat");
+            },
+            true,
+            false,
+        ),
+    ];
+    for (count, (what, before, rings, marks)) in (1..).zip(rows) {
+        before(&mut call, &mut app);
+        call.draw();
+        call.taken();
+        let already = posted(&mut call);
+        call.show(unread(count));
+        call.draw();
+        assert_eq!(posted(&mut call) > already, rings, "{what}");
+        assert_eq!(call.taken().contains(&read), marks, "{what}");
+    }
+}
+
+/// The window that is there for a call, followed as the call changes.
+#[gpui::test]
+fn the_call_window_comes_and_goes_with_the_call(cx: &mut TestAppContext) {
+    let mut app = open(cx, at(OrgPage::Home, |_| {}), WIDE);
+    // The sounds are asked for and not played: tests open no audio device.
+    let cues: Rc<RefCell<Vec<Cue>>> = Default::default();
+    let heard = cues.clone();
+    app.cx.update(|_, cx| {
+        follow(
+            Engine::default(),
+            move |cue, _| {
+                heard.borrow_mut().push(cue);
+                None
+            },
+            cx,
+        );
+    });
+    let call = |phase, id: u8| in_call(phase, |call| call.id = Id([id; 16]));
+    let none = || at(OrgPage::Home, |_| {});
+    let active = CallPhase::Active { since: 1 };
+    // The state, whether a call window is there then, whether it is the one of the row before, and the cue.
+    let rows = [
+        (none(), false, false, None),
+        (call(CallPhase::RingingIn, 1), false, false, Some(Cue::Ring)),
+        (
+            call(CallPhase::Connecting, 1),
+            true,
+            false,
+            Some(Cue::Quiet),
+        ),
+        (call(active.clone(), 1), true, true, Some(Cue::Connected)),
+        (call(active, 2), true, false, None),
+        (none(), false, false, Some(Cue::Ended)),
+        (
+            call(CallPhase::RingingOut, 3),
+            true,
+            false,
+            Some(Cue::Ringback),
+        ),
+        (
+            call(CallPhase::Failed("No answer.".into()), 3),
+            true,
+            true,
+            Some(Cue::Ended),
+        ),
+        (none(), false, false, None),
+    ];
+    let mut before = None;
+    for (row, (state, there, same, cue)) in rows.into_iter().enumerate() {
+        cues.borrow_mut().clear();
+        app.show(state);
+        app.draw();
+        let main = app.cx.update(|window, _| window.window_handle());
+        let others: Vec<_> = app
+            .cx
+            .cx
+            .windows()
+            .into_iter()
+            .filter(|window| *window != main)
+            .collect();
+        assert_eq!(others.len(), usize::from(there), "row {row}");
+        let window = others.first().copied();
+        assert_eq!(window.is_some() && window == before, same, "row {row}");
+        before = window;
+        assert_eq!(*cues.borrow(), Vec::from_iter(cue), "row {row}");
+    }
 }

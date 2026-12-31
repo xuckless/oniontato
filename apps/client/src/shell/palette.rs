@@ -21,7 +21,7 @@ pub fn open(window: &mut Window, cx: &mut App) {
         ("Join an org".into(), Run::Go(Route::Welcome)),
         ("Settings".into(), Run::Go(Route::AppSettings)),
     ];
-    for account in &state.accounts {
+    for account in state.accounts.iter().filter(|a| !state.needs_pin(a)) {
         let (id, org) = (account.id, &account.org_name);
         entries.extend(account.conversations.iter().map(|c| {
             (

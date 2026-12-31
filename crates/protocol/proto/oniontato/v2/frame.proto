@@ -65,6 +65,7 @@ message ClientFrame {
     ListCustomRoles list_custom_roles = 94;
     SaveCustomRole save_custom_role = 95;
     DeleteCustomRole delete_custom_role = 96;
+    WithdrawJoinRequest withdraw_join_request = 97;  // only while waiting
     // Files and accounts
     AbandonFile abandon_file = 100;
     ExportAccount export_account = 101;

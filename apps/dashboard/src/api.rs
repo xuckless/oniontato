@@ -14,6 +14,14 @@ pub struct Api {
 /// An error as a sentence to show.
 pub type Answer<T> = Result<T, String>;
 
+/// A refusal that names no setting.
+pub fn plain(message: impl Into<String>) -> ApiError {
+    ApiError {
+        message: message.into(),
+        field: None,
+    }
+}
+
 impl Api {
     pub fn new(base: &str, token: &str) -> Answer<Self> {
         let url = Url::parse(base)
@@ -38,6 +46,7 @@ impl Api {
 
     pub fn get<T: Message + Default>(&self, path: &str) -> Answer<T> {
         self.call(Method::GET, path, None::<&Ack>)
+            .map_err(|refused| refused.message)
     }
 
     pub fn call<T: Message + Default>(
@@ -45,7 +54,7 @@ impl Api {
         method: Method,
         path: &str,
         body: Option<&impl Message>,
-    ) -> Answer<T> {
+    ) -> Result<T, ApiError> {
         let mut request = self
             .http
             .request(method, format!("{}/{path}", self.base))
@@ -57,18 +66,16 @@ impl Api {
         }
         let response = request
             .send()
-            .map_err(|error| format!("The server doesn't answer: {error}"))?;
+            .map_err(|error| plain(format!("The server doesn't answer: {error}")))?;
         let status = response.status();
-        let bytes = response.bytes().map_err(|error| error.to_string())?;
+        let bytes = response.bytes().map_err(|error| plain(error.to_string()))?;
         if !status.is_success() {
             return Err(ApiError::decode(bytes)
                 .ok()
                 .filter(|error| !error.message.is_empty())
-                .map_or_else(
-                    || format!("The server answered {status}."),
-                    |error| error.message,
-                ));
+                .unwrap_or_else(|| plain(format!("The server answered {status}."))));
         }
-        T::decode(bytes).map_err(|error| format!("The server's answer can't be read: {error}"))
+        T::decode(bytes)
+            .map_err(|error| plain(format!("The server's answer can't be read: {error}")))
     }
 }

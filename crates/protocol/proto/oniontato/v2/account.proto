@@ -194,6 +194,8 @@ message JoinRequest {
 message ListJoinRequests {}
 message JoinRequests { repeated JoinRequest requests = 1; }
 message AnswerJoinRequest { bytes request_id = 1; bool accept = 2; }  // reply: JoinRequests
+// A waiting device takes its own request back; its socket has proved the device key. Reply: Ack.
+message WithdrawJoinRequest {}
 
 // The org's pictures. Their ids are the policy's org.icon and org.banner.
 enum OrgPicture {

@@ -519,15 +519,31 @@ impl Link {
     }
 
     /// Waits on the socket until an admin has decided, or the person asks to try again.
-    async fn decided(&self, socket: &mut Socket, wire: &Wire) -> Result<(), Error> {
+    async fn decided(&self, socket: &mut Socket, wire: &mut Wire) -> Result<(), Error> {
         self.report(Connection::Waiting);
-        let decided = socket.pushed(|body| match body {
-            server_frame::Body::JoinDecided(decided) => Some(decided.accepted),
-            _ => None,
-        });
-        let accepted = tokio::select! {
-            accepted = decided => accepted?,
-            () = wire.retry.notified() => return Err(Error::Offline),
+        let accepted = loop {
+            let decided = socket.pushed(|body| match body {
+                server_frame::Body::JoinDecided(decided) => Some(decided.accepted),
+                _ => None,
+            });
+            let request = tokio::select! {
+                accepted = decided => break accepted?,
+                () = wire.retry.notified() => return Err(Error::Offline),
+                Some(request) = wire.requests.recv() => request,
+            };
+            // All a waiting device may ask is to take its request back; anything else is dropped as offline.
+            if !matches!(request.body, client_frame::Body::WithdrawJoinRequest(_)) {
+                continue;
+            }
+            let reply = socket.call(request.body).await;
+            let refused = reply.is_err();
+            if let Some(to) = request.answer {
+                let _ = to.send(reply);
+            }
+            // The decision may have passed by while the reply was awaited: signing in again finds it.
+            if refused {
+                return Err(Error::Offline);
+            }
         };
         match accepted {
             true => Ok(()),

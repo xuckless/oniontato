@@ -13,14 +13,15 @@ use std::sync::Arc;
 use oniontato_client_core::{
     AccountId, Action,
     action::OrgAction,
-    state::{Account, Role},
+    state::{Account, Member, Role},
 };
-use oniontato_ui_kit::page_header;
+use oniontato_ui_kit::{page_header, text::date};
 use parallax::{
+    gpui::Task,
     prelude::*,
     widgets::{ScrollView, Space, generic::Button},
 };
-use parallax_system::{Alert, AlertButton, alert};
+use parallax_system::{Alert, AlertButton, ImageKinds, ImagePick, alert, pick_images};
 
 use crate::store;
 
@@ -60,6 +61,38 @@ fn my_role(account: &Account) -> Role {
         .map_or(Role::Guest, |me| me.role)
 }
 
+/// Takes back what a waiting device asked for.
+pub fn withdraw_button(account: AccountId) -> Button {
+    explained_button(
+        "withdraw-request",
+        "Withdraw request",
+        "Withdraw your request?".into(),
+        "This org is removed from this computer.",
+        account,
+        OrgAction::WithdrawRequest,
+    )
+}
+
+/// A member's role, their custom one, and when a guest's time is over.
+fn standing(account: &Account, member: &Member) -> String {
+    let custom = account
+        .custom_roles
+        .iter()
+        .find(|role| Some(role.id) == member.custom_role);
+    let until = member
+        .leaves_at
+        .map(|at| format!("access ends {}", date(at)));
+    [
+        Some(role_name(member.role).to_owned()),
+        custom.map(|role| role.name.clone()),
+        until,
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" · ")
+}
+
 /// Redraws the page after every new state.
 fn follow<V: 'static>(window: &mut Window, cx: &mut Context<V>) -> Subscription {
     store::observe(window, cx, |_: &mut V, _, cx| cx.notify())
@@ -90,6 +123,21 @@ fn page(
         .into_any_element()
 }
 
+/// The bytes of the picture the person chooses; `None` when they choose none.
+fn pick_picture(
+    window: &mut Window,
+    cx: &mut App,
+) -> Task<Result<Option<Vec<u8>>, parallax_system::Error>> {
+    let picked = pick_images(window, cx, ImagePick::new(ImageKinds::Images));
+    cx.spawn(async move |cx| {
+        // Closing the picker without a choice gives no files.
+        let Some(file) = picked.await?.into_iter().next() else {
+            return Ok(None);
+        };
+        cx.update(|cx| file.read(cx)).await.map(Some)
+    })
+}
+
 /// A button that asks the org to do something.
 pub fn action_button(
     id: impl Into<ElementId>,
@@ -109,12 +157,25 @@ pub fn confirmed_button(
     account: AccountId,
     action: OrgAction,
 ) -> Button {
+    let detail = "This can't be undone.";
+    explained_button(id, label, question, detail, account, action)
+}
+
+/// The same, with more said of what it does and doesn't.
+pub fn explained_button(
+    id: impl Into<ElementId>,
+    label: &'static str,
+    question: String,
+    detail: &'static str,
+    account: AccountId,
+    action: OrgAction,
+) -> Button {
     Button::new(id, label).on_click(move |_, window, cx| {
         let answer = alert(
             window,
             cx,
             Alert::new(question.clone())
-                .message("This can't be undone.")
+                .message(detail)
                 .button(AlertButton::cancel("Cancel"))
                 .button(AlertButton::destructive(label)),
         );

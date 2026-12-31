@@ -188,6 +188,8 @@ pub enum OrgAction {
     ExportAccount(PathBuf),
     /// Leaves the org for good: the server erases one's data, this device wipes its own.
     DeleteAccount,
+    /// Takes back the request of a device that waits for an admin, and forgets the org here.
+    WithdrawRequest,
 
     // Reports
     /// `include_text`: the person agreed to send the message's text along, readable by the server.

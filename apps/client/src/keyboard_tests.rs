@@ -6,6 +6,7 @@ use parallax::gpui::{self, TestAppContext};
 use crate::{
     app_tests::{at, home},
     testing::{
+        Core as _,
         Step::{self, *},
         WIDE, open,
     },

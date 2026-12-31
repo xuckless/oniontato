@@ -1,21 +1,23 @@
 //! What is set for this app on this device, and leaving orgs.
 
 use oniontato_client_core::{
-    Action,
+    AccountId, Action,
     action::OrgAction,
     state::{LocalSettings, Privacy},
 };
-use oniontato_ui_kit::section_label;
+use oniontato_policy::keys;
+use oniontato_ui_kit::{section_label, text::DELETE_ACCOUNT};
 use parallax::{
+    gpui::Entity,
     prelude::*,
     widgets::{
         Space, Text,
-        generic::{Switch, TextField},
+        generic::{Button, Switch, TextField},
     },
 };
 
-use super::{confirmed_button, follow, page};
-use crate::store;
+use super::{confirmed_button, explained_button, follow, page};
+use crate::{shell::PinForm, store};
 
 /// An on-off setting: id, label, how it reads and how it is written. A new one is a row.
 type Toggle = (
@@ -75,9 +77,27 @@ pub fn device_name_field<V: 'static>(
         .into_any_element()
 }
 
+/// Asks where to put a copy of what the org's server holds about this account.
+fn export_account(account: AccountId, cx: &mut App) {
+    let folder = dirs::download_dir()
+        .or_else(dirs::home_dir)
+        .unwrap_or_default();
+    let asked = cx.prompt_for_new_path(&folder, Some("oniontato-account.pb"));
+    cx.spawn(async move |cx| match asked.await {
+        Ok(Ok(Some(path))) => cx.update(|cx| {
+            store::send(Action::Org(account, OrgAction::ExportAccount(path)), cx);
+        }),
+        // Cancelled.
+        Ok(Ok(None)) | Err(_) => {}
+        Ok(Err(error)) => log::warn!("cannot ask where to save: {error}"),
+    })
+    .detach();
+}
+
 pub struct AppSettingsPage {
     /// What is typed; `None` until it is edited, so the field never waits for the store.
     device_name: Option<SharedString>,
+    pin: Entity<PinForm>,
     _state: Subscription,
 }
 
@@ -85,6 +105,7 @@ impl AppSettingsPage {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self {
             device_name: None,
+            pin: cx.new(|cx| PinForm::new(window, cx)),
             _state: follow(window, cx),
         }
     }
@@ -113,13 +134,37 @@ impl Render for AppSettingsPage {
             |this: &mut Self, v| this.device_name = Some(v),
             cx,
         ));
+        body.push(section_label("App lock", window, cx).into_any_element());
+        body.push(self.pin.clone().into_any_element());
         body.push(section_label("Orgs on this device", window, cx).into_any_element());
         if state.accounts.is_empty() {
             body.push(Text::muted("None.").into_any_element());
         }
         body.extend(state.accounts.iter().map(|account| {
+            // Offered where the org lets members do it themselves.
+            // Nothing of a session-only org may be written to disk.
+            let saves = account.policy.flag(keys::RETENTION_MEMBER_EXPORT) && !account.session_only;
+            let export = saves.then(|| {
+                let id = account.id;
+                Button::new(
+                    SharedString::from(format!("export-{:?}", id.0)),
+                    "Save a copy of my data",
+                )
+                .on_click(move |_, _, cx| export_account(id, cx))
+            });
+            let delete = account.policy.flag(keys::RETENTION_MEMBER_DELETE).then(|| {
+                explained_button(
+                    SharedString::from(format!("delete-{:?}", account.id.0)),
+                    "Delete account",
+                    format!("Delete your account in {}?", account.org_name),
+                    DELETE_ACCOUNT,
+                    account.id,
+                    OrgAction::DeleteAccount,
+                )
+            });
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap(Space::Related.px(window, cx))
                 .child(
@@ -135,6 +180,8 @@ impl Render for AppSettingsPage {
                     account.id,
                     OrgAction::SignOut,
                 ))
+                .children(export)
+                .children(delete)
                 .into_any_element()
         }));
         page("Settings", body, window, cx)

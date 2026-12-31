@@ -1,9 +1,13 @@
 //! The server's dashboard: one window and a tray icon over one [`Dashboard`].
 
 mod api;
+mod computer;
 mod dashboard;
+#[cfg(test)]
+mod page_tests;
 mod pages;
 mod server;
+mod settings;
 
 use oniontato_ui_kit::theme;
 use parallax::{
@@ -15,7 +19,7 @@ use parallax_desktop_app_lifecycle::{
 };
 use parallax_tray_icon::{Tray, TrayConfig, TrayEvent, TrayImage, TrayMenuItem, show_tray_icon};
 
-use crate::dashboard::Dashboard;
+use crate::{computer::Computer, dashboard::Dashboard};
 
 pub const APP_ID: &str = "com.oniontato.dashboard";
 pub const NAME: &str = "Oniontato Server";
@@ -50,7 +54,8 @@ fn launch(cx: &mut App) {
             Err(error) => log::warn!("cannot claim to be the only copy: {error}"),
         }
         cx.update(|cx| {
-            let dashboard = cx.new(|cx| Dashboard::new(dashboard::installed(), cx));
+            let dashboard =
+                cx.new(|cx| Dashboard::new(dashboard::installed(), Computer::default(), cx));
             // Without a tray there is no way back to a closed window, so closing it quits.
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() && !cx.has_global::<TrayIcon>() {

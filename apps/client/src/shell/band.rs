@@ -1,6 +1,9 @@
 //! The org band: one icon for each org, "+" to join, and the app's settings.
 
-use oniontato_client_core::state::{AppState, OrgPage, Route};
+use oniontato_client_core::{
+    Action,
+    state::{AppState, Lock, OrgPage, Route},
+};
 use oniontato_ui_kit::{avatar, count_badge, row};
 use parallax::{
     gpui::Role,
@@ -9,6 +12,7 @@ use parallax::{
 };
 
 use super::Run;
+use crate::store;
 
 const WIDTH: f32 = 64.;
 
@@ -35,13 +39,13 @@ pub fn band(state: &AppState, window: &Window, cx: &App) -> Stateful<Div> {
         .border_r_1()
         .border_color(cx.theme().colors.border)
         .children(state.accounts.iter().map(|account| {
-            let unread = account
-                .conversations
-                .iter()
-                .filter(|c| !c.muted)
-                .map(|c| c.unread)
-                .sum();
-            let mentions: u32 = account.conversations.iter().map(|c| c.mentions).sum();
+            // Nothing of an org is counted while it asks for a PIN there is none of.
+            let shown = match state.needs_pin(account) {
+                true => &[][..],
+                false => &account.conversations[..],
+            };
+            let unread = shown.iter().filter(|c| !c.muted).map(|c| c.unread).sum();
+            let mentions: u32 = shown.iter().map(|c| c.mentions).sum();
             let badge = match mentions {
                 0 => count_badge(unread, false, cx),
                 _ => count_badge(mentions, true, cx),
@@ -70,6 +74,15 @@ pub fn band(state: &AppState, window: &Window, cx: &App) -> Stateful<Div> {
             .child(Text::body("+")),
         )
         .child(div().flex_1())
+        .children((state.lock == Lock::Open).then(|| {
+            row("lock", false, window, cx)
+                .flex_col()
+                .justify_center()
+                .role(Role::Button)
+                .aria_label("Lock")
+                .on_click(|_, _, cx| store::send(Action::Lock, cx))
+                .child(Text::body("🔒"))
+        }))
         .child(
             button(
                 "app-settings".into(),

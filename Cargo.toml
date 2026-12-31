@@ -39,6 +39,8 @@ bytes = "1"
 chacha20poly1305 = "0.10"
 ed25519-dalek = { version = "2.2", features = ["zeroize"] }
 dirs = "6"
+# logind on Linux, for the dashboard to keep the computer awake. Already in the lock file, through ashpd.
+zbus = "5"
 env_logger = "0.11"
 futures = "0.3"
 getrandom = "0.2"

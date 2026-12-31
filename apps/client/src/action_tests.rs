@@ -1,25 +1,29 @@
 //! Every `Action` the core takes has a control that sends it. Each row acts on a screen as a person would.
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::Arc};
 
 use oniontato_client_core::{
     Action, Id,
     action::OrgAction,
-    state::{AppState, CallPhase, Join, Link, OrgPage, Route},
+    state::{
+        AppState, Body, CallPhase, Connection, CustomRole, Delivery, Join, JoinRequest, Link, Lock,
+        OrgPage, Role, Route, Transfer,
+    },
 };
-use oniontato_policy::{Kind, SETTINGS};
+use oniontato_policy::{Kind, SETTINGS, Value, keys};
 use parallax::gpui::{self, TestAppContext};
 
 use crate::{
     app_tests::{at, home},
     call::tests::{call_window, in_call},
     testing::{
+        Core as _,
         Step::{self, *},
         WIDE, open,
     },
 };
 
-/// The variant's name. A new variant doesn't compile until it has one, and the test fails until it has a row.
+/// The variant's name. A new variant doesn't compile until it has one: add it to an area below, with its row.
 fn name(action: &Action) -> &'static str {
     use Action as A;
     use OrgAction as O;
@@ -34,7 +38,6 @@ fn name(action: &Action) -> &'static str {
         A::ReadLinkCode { .. } => "ReadLinkCode",
         A::ApproveLink => "ApproveLink",
         A::CancelLink => "CancelLink",
-        // No screen draws these yet, so they have no row in `ALL`.
         A::SetPin { .. } => "SetPin",
         A::Lock => "Lock",
         A::Unlock { .. } => "Unlock",
@@ -83,7 +86,6 @@ fn name(action: &Action) -> &'static str {
             // The core sends it itself after `ChangeSettings`: it has no control.
             O::UseCallDevices => "UseCallDevices",
             O::CaptureCall { .. } => "CaptureCall",
-            // No screen draws these yet either.
             O::SetCustomRole { .. } => "SetCustomRole",
             O::ShareLink => "ShareLink",
             O::AnswerJoinRequest { .. } => "AnswerJoinRequest",
@@ -92,10 +94,10 @@ fn name(action: &Action) -> &'static str {
             O::SetOrgPicture { .. } => "SetOrgPicture",
             // The core sends it itself for small files: it has no control.
             O::AutoDownload { .. } => "AutoDownload",
-            // TODO: these three have no control yet; each joins `ALL` with the one that sends it.
             O::CancelUpload { .. } => "CancelUpload",
             O::ExportAccount(_) => "ExportAccount",
             O::DeleteAccount => "DeleteAccount",
+            O::WithdrawRequest => "WithdrawRequest",
             // TODO: threads, forwarding, pins and reports have no control yet either.
             O::SendInThread { .. } => "SendInThread",
             O::Forward { .. } => "Forward",
@@ -110,8 +112,9 @@ fn name(action: &Action) -> &'static str {
     }
 }
 
-/// Every name `name` can give that a control sends.
-const ALL: [&str; 52] = [
+/// What each test's rows must send: together, every name `name` can give that a control sends. One table is split so
+/// that the tests run side by side.
+const JOINING: [&str; 15] = [
     "Go",
     "DismissNotice",
     "ChangeSettings",
@@ -122,9 +125,14 @@ const ALL: [&str; 52] = [
     "ReadLinkCode",
     "ApproveLink",
     "CancelLink",
-    "Open",
+    "RevokeDevice",
     "Reconnect",
     "SignOut",
+    "ExportAccount",
+    "DeleteAccount",
+];
+const CONVERSATIONS: [&str; 10] = [
+    "Open",
     "Search",
     "OpenDirect",
     "CreateConversation",
@@ -134,6 +142,8 @@ const ALL: [&str; 52] = [
     "Leave",
     "DeleteConversation",
     "Mute",
+];
+const MESSAGES: [&str; 11] = [
     "SetDraft",
     "Send",
     "Retry",
@@ -144,6 +154,9 @@ const ALL: [&str; 52] = [
     "LoadOlder",
     "MarkRead",
     "Download",
+    "CancelUpload",
+];
+const ORG: [&str; 17] = [
     "UpdateProfile",
     "SetVerified",
     "SetRole",
@@ -154,7 +167,15 @@ const ALL: [&str; 52] = [
     "ForgetInviteLink",
     "RevokeInvite",
     "ChangePolicy",
-    "RevokeDevice",
+    "SetCustomRole",
+    "ShareLink",
+    "AnswerJoinRequest",
+    "SaveCustomRole",
+    "DeleteCustomRole",
+    "SetOrgPicture",
+    "WithdrawRequest",
+];
+const CALLS: [&str; 9] = [
     "StartCall",
     "AnswerCall",
     "EndCall",
@@ -166,12 +187,77 @@ const ALL: [&str; 52] = [
     "CaptureCall",
 ];
 
-#[gpui::test]
-fn every_action_has_a_control(cx: &mut TestAppContext) {
-    let welcome = || AppState {
+const PIN: [&str; 3] = ["SetPin", "Lock", "Unlock"];
+
+#[test]
+fn no_action_is_left_out_of_every_area() {
+    let areas: [&[&str]; 6] = [&JOINING, &CONVERSATIONS, &MESSAGES, &ORG, &CALLS, &PIN];
+    let names: BTreeSet<_> = areas.into_iter().flatten().collect();
+    assert_eq!(names.len(), 65);
+}
+
+/// Acts out every row, each in a window of its own so that no view keeps what the last row did, and gives what they
+/// sent.
+fn acted(cx: &mut TestAppContext, rows: Vec<(AppState, Vec<Step>)>) -> BTreeSet<&'static str> {
+    let mut sent = BTreeSet::new();
+    for (row, (state, steps)) in rows.into_iter().enumerate() {
+        let long = matches!(
+            &state.route,
+            Route::Org {
+                page: OrgPage::OrgSettings,
+                ..
+            }
+        );
+        let mut screen = open(cx, state, WIDE);
+        if long {
+            screen.tall();
+        }
+        let mut seen: Vec<Action> = screen.taken();
+        steps.iter().for_each(|step| screen.act(step));
+        seen.extend(screen.taken());
+        assert!(!seen.is_empty(), "row {row} sent nothing");
+        sent.extend(seen.iter().map(name));
+        screen.close();
+    }
+    sent
+}
+
+fn all_sent(sent: &BTreeSet<&str>, area: &[&str]) {
+    let missing: Vec<_> = area.iter().filter(|name| !sent.contains(**name)).collect();
+    assert!(missing.is_empty(), "no control sends {missing:?}");
+}
+
+fn welcome() -> AppState {
+    AppState {
         route: Route::Welcome,
         ..AppState::default()
-    };
+    }
+}
+
+fn chat() -> AppState {
+    at(OrgPage::Conversation(Id([10; 16])), |_| {})
+}
+
+/// The chat with the message that carries files still on its way.
+fn uploading() -> AppState {
+    let mut state = chat();
+    let account = Arc::make_mut(&mut state.accounts[0]);
+    let timeline = Arc::make_mut(
+        account
+            .timelines
+            .get_mut(&Id([10; 16]))
+            .expect("the chat's messages"),
+    );
+    let sending = timeline.messages.iter_mut().find(|message| {
+        matches!(&message.body, Body::Text { files, .. }
+            if files.iter().any(|file| matches!(file.transfer, Transfer::Running(_))))
+    });
+    sending.expect("a file on its way").delivery = Delivery::Sending;
+    state
+}
+
+#[gpui::test]
+fn joining_and_devices_have_controls(cx: &mut TestAppContext) {
     let preview = || AppState {
         join: Join::Preview {
             link: "oniontato://join/x".into(),
@@ -184,14 +270,6 @@ fn every_action_has_a_control(cx: &mut TestAppContext) {
         },
         ..welcome()
     };
-    let chat = || at(OrgPage::Conversation(Id([10; 16])), |_| {});
-    let ana = || {
-        at(OrgPage::Profile(Id([2; 16])), |a| {
-            a.members
-                .entry(Id([2; 16]))
-                .and_modify(|m| m.safety_number = Some("1".repeat(60)));
-        })
-    };
     let devices = |link: Link| {
         let mut state = at(OrgPage::Devices, |a| {
             let mut other = a.devices[0].clone();
@@ -201,23 +279,14 @@ fn every_action_has_a_control(cx: &mut TestAppContext) {
         state.link = link;
         state
     };
-    let flag = SETTINGS
-        .iter()
-        .find(|s| s.works && s.kind == Kind::Flag)
-        .expect("a switch that works")
-        .label;
-
-    let ringing = || in_call(CallPhase::RingingIn, |_| {});
-    let rows: Vec<(AppState, Vec<Step>)> = vec![
+    let settings = || AppState {
+        route: Route::AppSettings,
+        ..chat()
+    };
+    let rows = vec![
         (welcome(), vec![Click("Settings")]),
         (chat(), vec![Click("Close"), Press("shift")]),
-        (
-            AppState {
-                route: Route::AppSettings,
-                ..chat()
-            },
-            vec![Click("Send read receipts")],
-        ),
+        (settings(), vec![Click("Send read receipts")]),
         (
             welcome(),
             vec![Click("Invite link"), Type("x"), Click("Open invite")],
@@ -261,22 +330,32 @@ fn every_action_has_a_control(cx: &mut TestAppContext) {
             vec![Click("Approve")],
         ),
         (devices(Link::Idle), vec![Click("Revoke"), Over("Revoke")]),
-        (chat(), vec![Click("People")]),
         (
             at(OrgPage::Home, |a| {
                 a.connection = oniontato_client_core::state::Connection::Offline;
             }),
             vec![Click("Reconnect")],
         ),
+        (settings(), vec![Click("Sign out"), Over("Sign out")]),
         (
-            AppState {
-                route: Route::AppSettings,
-                ..chat()
-            },
-            vec![Click("Sign out"), Over("Sign out")],
+            settings(),
+            vec![Click("Save a copy of my data"), Save("/tmp/copy.pb")],
         ),
+        (
+            settings(),
+            vec![Click("Delete account"), Over("Delete account")],
+        ),
+    ];
+    all_sent(&acted(cx, rows), &JOINING);
+}
+
+#[gpui::test]
+fn conversations_have_controls(cx: &mut TestAppContext) {
+    let ana = at(OrgPage::Profile(Id([2; 16])), |_| {});
+    let rows = vec![
+        (chat(), vec![Click("People")]),
         (chat(), vec![Click("Search"), Type("ha")]),
-        (ana(), vec![Click("Message")]),
+        (ana, vec![Click("Message")]),
         (
             chat(),
             vec![
@@ -303,6 +382,13 @@ fn every_action_has_a_control(cx: &mut TestAppContext) {
             ],
         ),
         (chat(), vec![Click("Mute")]),
+    ];
+    all_sent(&acted(cx, rows), &CONVERSATIONS);
+}
+
+#[gpui::test]
+fn messages_have_controls(cx: &mut TestAppContext) {
+    let rows = vec![
         (chat(), vec![Click("Message"), Type("hi"), Click("Send")]),
         (chat(), vec![Click("Send again")]),
         (chat(), vec![Click("Message"), Press("up enter")]),
@@ -315,6 +401,59 @@ fn every_action_has_a_control(cx: &mut TestAppContext) {
         ),
         (at(OrgPage::Conversation(Id([11; 16])), |_| {}), vec![]),
         (chat(), vec![Click("Download")]),
+        (uploading(), vec![Click("Cancel upload")]),
+    ];
+    all_sent(&acted(cx, rows), &MESSAGES);
+}
+
+/// The demo as its owner sees it in an org with a role of its own, someone waiting, an icon and joining by approval.
+pub fn administered(page: OrgPage) -> AppState {
+    let mut state = at(page, |a| {
+        let me = a.me;
+        a.members.entry(me).and_modify(|m| m.role = Role::Owner);
+        a.custom_roles = vec![CustomRole {
+            id: Id([70; 16]),
+            name: "Digger".into(),
+            base: Role::Member,
+            grants: Vec::new(),
+        }];
+        a.join_requests = vec![JoinRequest {
+            id: Id([71; 16]),
+            member: None,
+            username: "moss".into(),
+            display_name: "Moss".into(),
+            device_name: "Laptop".into(),
+            created_at: 0,
+        }];
+        a.org_icon = Some(vec![0].into());
+        let policy = Arc::make_mut(&mut a.policy);
+        policy
+            .set(keys::CHANNELS_CUSTOM_ROLES, Value::Flag(true))
+            .expect("a flag");
+        policy
+            .set(keys::JOINING_MODE, Value::Text("approval".into()))
+            .expect("a choice");
+    });
+    state.notices.clear();
+    state
+}
+
+#[gpui::test]
+fn people_invites_and_settings_have_controls(cx: &mut TestAppContext) {
+    let ana = || {
+        at(OrgPage::Profile(Id([2; 16])), |a| {
+            a.members
+                .entry(Id([2; 16]))
+                .and_modify(|m| m.safety_number = Some("1".repeat(60)));
+        })
+    };
+    let invites = || at(OrgPage::Invites, |_| {});
+    let flag = SETTINGS
+        .iter()
+        .find(|s| s.works && s.kind == Kind::Flag)
+        .expect("a switch that works")
+        .label;
+    let rows = vec![
         (
             at(OrgPage::Profile(Id([1; 16])), |_| {}),
             vec![Click("Display name"), Type("!"), Click("Save name")],
@@ -324,47 +463,58 @@ fn every_action_has_a_control(cx: &mut TestAppContext) {
         (ana(), vec![Click("Suspend")]),
         (ana(), vec![Click("Remove"), Over("Remove")]),
         (ana(), vec![Click("Ban"), Over("Ban")]),
-        (at(OrgPage::Invites, |_| {}), vec![Click("Create invite")]),
+        (invites(), vec![Click("Create invite")]),
         (
             at(OrgPage::Invites, |a| {
                 a.new_invite_link = Some("oniontato://join/y".into())
             }),
             vec![Click("Done")],
         ),
+        (invites(), vec![Click("Revoke"), Over("Revoke")]),
+        (at(OrgPage::OrgSettings, |_| {}), vec![Click(flag)]),
+        (administered(OrgPage::People), vec![Click("Let in")]),
         (
-            at(OrgPage::Invites, |_| {}),
-            vec![Click("Revoke"), Over("Revoke")],
+            administered(OrgPage::Profile(Id([2; 16]))),
+            vec![Click("Custom role"), Press("end"), Press("enter")],
         ),
         (
-            at(OrgPage::OrgSettings, |_| {}),
-            vec![Wheel("Who may invite", -300.), Click(flag)],
+            administered(OrgPage::Invites),
+            vec![Click("Make a link without an invite")],
         ),
+        (
+            administered(OrgPage::OrgSettings),
+            vec![
+                Click("New role"),
+                Click("Role name"),
+                Type("Gardener"),
+                Click("Save role"),
+            ],
+        ),
+        (
+            administered(OrgPage::OrgSettings),
+            vec![Click("Delete role"), Over("Delete role")],
+        ),
+        (
+            administered(OrgPage::OrgSettings),
+            vec![Click("Remove icon")],
+        ),
+        (
+            at(OrgPage::Home, |a| a.connection = Connection::Waiting),
+            vec![Click("Withdraw request"), Over("Withdraw request")],
+        ),
+    ];
+    all_sent(&acted(cx, rows), &ORG);
+}
+
+#[gpui::test]
+fn calls_have_controls(cx: &mut TestAppContext) {
+    let ringing = || in_call(CallPhase::RingingIn, |_| {});
+    let rows = vec![
         (chat(), vec![Click("Call")]),
         (ringing(), vec![Click("Answer")]),
         (ringing(), vec![Click("Decline")]),
     ];
-
-    let mut sent = BTreeSet::new();
-    for (row, (state, steps)) in rows.into_iter().enumerate() {
-        // A window of its own, so no view keeps what the last row did.
-        let long = matches!(
-            &state.route,
-            Route::Org {
-                page: OrgPage::OrgSettings,
-                ..
-            }
-        );
-        let mut screen = open(cx, state, WIDE);
-        if long {
-            screen.tall();
-        }
-        let mut seen: Vec<Action> = screen.taken();
-        steps.iter().for_each(|step| screen.act(step));
-        seen.extend(screen.taken());
-        assert!(!seen.is_empty(), "row {row} sent nothing");
-        sent.extend(seen.iter().map(name));
-        screen.close();
-    }
+    let mut sent = acted(cx, rows);
     let buttons = [
         "Mute",
         "Stop video",
@@ -381,6 +531,33 @@ fn every_action_has_a_control(cx: &mut TestAppContext) {
         sent.extend(screen.taken().iter().map(name));
         screen.close();
     }
-    let missing: Vec<_> = ALL.iter().filter(|name| !sent.contains(**name)).collect();
-    assert!(missing.is_empty(), "no control sends {missing:?}");
+    all_sent(&sent, &CALLS);
+}
+
+#[gpui::test]
+fn the_lock_has_controls(cx: &mut TestAppContext) {
+    let locked = AppState {
+        lock: Lock::Locked,
+        ..AppState::default()
+    };
+    let settings = |lock| AppState {
+        route: Route::AppSettings,
+        lock,
+        ..chat()
+    };
+    let rows = vec![
+        (
+            settings(Lock::Off),
+            vec![
+                Click("New PIN"),
+                Type("1234"),
+                Click("New PIN again"),
+                Type("1234"),
+                Click("Set PIN"),
+            ],
+        ),
+        (settings(Lock::Open), vec![Click("Lock now")]),
+        (locked, vec![Click("PIN"), Type("1234"), Click("Unlock")]),
+    ];
+    all_sent(&acted(cx, rows), &PIN);
 }

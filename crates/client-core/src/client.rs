@@ -528,7 +528,14 @@ impl Engine {
             Action::Go(Route::Org { account, page }) => self.job(account, OrgAction::Open(page)),
             Action::Go(_) | Action::DismissNotice(_) => {}
             Action::Org(account, OrgAction::SignOut) => self.sign_out(account).await?,
-            Action::Org(account, OrgAction::DeleteAccount) => self.delete_account(account),
+            Action::Org(account, OrgAction::DeleteAccount) => {
+                let body = client_frame::Body::DeleteAccount(protocol::DeleteAccount {});
+                self.sign_out_after(account, body);
+            }
+            Action::Org(account, OrgAction::WithdrawRequest) => {
+                let body = protocol::WithdrawJoinRequest {};
+                self.sign_out_after(account, client_frame::Body::WithdrawJoinRequest(body));
+            }
             Action::Org(account, OrgAction::Reconnect) => {
                 if let Some(running) = self.accounts.get(&account) {
                     running.ctx.conn.reconnect();
@@ -555,15 +562,14 @@ impl Engine {
         }
     }
 
-    /// Has the server erase the account, then wipes this device's copy. A refusal changes nothing. The engine does
-    /// not wait for the server: offline, the answer is long in coming.
-    fn delete_account(&self, account: AccountId) {
+    /// Has the server erase what it holds (an account, or a request to join), then wipes this device's copy. A
+    /// refusal changes nothing. The engine does not wait for the server: offline, the answer is long in coming.
+    fn sign_out_after(&self, account: AccountId, body: client_frame::Body) {
         let Some(running) = self.accounts.get(&account) else {
             return;
         };
         let ctx = running.ctx.clone();
         tokio::spawn(async move {
-            let body = client_frame::Body::DeleteAccount(protocol::DeleteAccount {});
             match ctx.conn.request(body).await {
                 Ok(_) => {
                     let wipe = Action::Org(account, OrgAction::SignOut);

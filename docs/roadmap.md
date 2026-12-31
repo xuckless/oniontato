@@ -17,7 +17,7 @@ Small throwaway programs, before any porting.
 - Port the protocol, crypto core, accounts, devices and linking, with the tests that exist today.
 - Built in from the start, even though used later: org ids, a server identity key, full addresses, protocol versions.
 - Licence files per part. Logo and theme.
-- Remove `app/` (Flutter) and the Zig server once their tests pass in Rust.
+- Remove `app/` (Flutter) and the Zig server. Done: they are in the branch `archive/flutter`.
 
 **Done when** two desktop apps can register, sign in and link against the Rust server, and no Dart or Zig is left.
 
@@ -46,6 +46,11 @@ Small throwaway programs, before any porting.
 - Privacy levels in the client.
 - The Oniontato relay: an HTTPS address for orgs without a domain. It passes encrypted traffic through unread.
 - Server registration, limits and blocking for the relay.
+- HTTP/3, for servers on home Wi-Fi, where a lost packet shouldn't hold up everyone. Built on `quinn` and a ready-made
+  WebTransport library, never our own QUIC. TCP stays as the fallback everywhere, since some networks block UDP and most
+  tunnels carry only TCP. In this order:
+  1. Between the home server and the relay, before the relay is hosted. The server only calls out, so its owner opens no port.
+  2. Between the app and the server, for messages and files. The owner forwards one UDP port, or it stays on TCP.
 
 **Done when** an org on a home PC, with no domain and no router changes, works through the relay.
 
@@ -55,7 +60,18 @@ Small throwaway programs, before any porting.
 
 **Done when** an 8-person call holds up on a home connection, or the limit is lowered to what does.
 
+## Polishing round
+After the core is built and solid, together with the redesign of the screens.
+- GIF search (Giphy or similar), and links to pictures and GIFs shown as pictures. The sender's app fetches them and sends
+  them as encrypted files, so that readers never contact the other site. Off where the org or the person says so.
+- Emoji picker, `@` suggestions, pasting and dropping files, a full-size picture viewer, voice messages.
+- Notification levels, do not disturb, push to talk, who is in a channel's call.
+
 ## 7. Version 1.0
+- One command in a terminal installs the client or the server: `install.sh` for macOS and Linux, `install.ps1` for Windows.
+  No signed binaries needed, so this comes first, with the alpha. The script checks each download against a signed list
+  of checksums, needs no administrator rights, and can also update and uninstall.
+- A download page on GitHub Pages, until there is a domain.
 - Signed installers and updates; reproducible builds, so anyone can check a download against the source.
 - Open specification 1.0, test vectors and a conformance suite for other people's clients.
 - An outside security review if we can get one, and a written threat model.

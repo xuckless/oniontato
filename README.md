@@ -2,58 +2,67 @@
 
 # Oniontato
 
-End-to-end encrypted chat and calls for macOS, Windows, Linux and the web.
-Personal/family project, open source under the [AGPL-3.0](LICENSE).
+Chat, files and calls, hosted by you. Run the server on your own computer, create an org, invite people. Messages, files
+and calls are end-to-end encrypted, so not even the server can read them.
 
-The server is a relay, a mailbox and a directory. In end-to-end encrypted conversations it can't read messages, files
-or calls: clients encrypt with **MLS** (RFC 9420, via OpenMLS, with a hybrid post-quantum X-Wing ciphersuite).
-[What Oniontato answers for, and what it doesn't](docs/architecture-v2.md) is a hard line: server-readable channels, and
-what a server must know to work, are the org's.
+**Not ready for everyday use.** There are no installers yet, and it has only been tested automatically, on Linux. macOS
+and Windows are planned from the start but untested. No outside security review has been done.
 
-| Part | Stack |
-| --- | --- |
-| `app/` | Flutter (strict Redux: `redux` + `redux_epics` + `freezed`), SQLite3MultipleCiphers via drift |
-| `app/rust/` | Rust crypto core (`oniontato_core`: OpenMLS, Ed25519, HPKE), bound with flutter_rust_bridge, native and WASM |
-| `server/` | Zig 0.17 on [Anole](https://github.com/xuckless/anole), SQLite |
-| `protocol/` | Protobuf wire protocol shared by app and server |
+## What it does
 
-## Status
+- **Chat:** direct messages, groups and channels, with replies, reactions, edits, deletion and disappearing messages.
+- **Files:** encrypted before they leave your device, with size and storage limits set by the org.
+- **Calls:** voice, video and screen sharing, for 8 people unless the org changes it. Not yet tried with real cameras and microphones.
+- **Several orgs at once**, each on its own server with its own keys. Link more devices by QR or paste code.
+- **For orgs:** roles, invites, join approval, rules, how long things are kept, moderation and an audit log.
+- **For hosts:** a dashboard for everything, automatic certificates and encrypted backups.
 
-What works today is accounts and devices: invite-only sign-up, sign-in by device-key challenge, linking more devices
-(desktop or web) by QR or paste code, profiles, exact username search, invites, and an MLS KeyPackage pool. There is no
-messaging yet.
+Being built now: threads, pins, reports and forwarding, and hosting through Cloudflare Tunnel, Tailscale and similar.
+What comes after is in the [roadmap](docs/roadmap.md).
 
-**The project is changing direction** to self-hosted orgs: anyone can run a server from their own computer, create an org
-and invite people. The app and the server are being rewritten in Rust. See the [roadmap](docs/roadmap.md), the
-[design](docs/architecture-v2.md) and the [org settings](docs/org-settings.md). The rest of this page describes the
-current code.
+## What the encryption covers
 
-## Requirements
+Conversations use **MLS** (RFC 9420, through OpenMLS) with a hybrid post-quantum key exchange. The server can't read them.
+It does know who is in which conversation, when they write, and how much.
 
-- Zig 0.17.0, Flutter 3.47 (stable), Rust stable + `wasm32-unknown-unknown`
-- Nightly Rust with `rust-src` (web build only): `rustup component add rust-src --toolchain nightly`
-- `protoc` + `dart pub global activate protoc_plugin` (only to regenerate protos)
-- `cargo install flutter_rust_bridge_codegen --version 2.13.0`
-- Linux (Fedora): `sudo dnf install clang cmake ninja-build gtk3-devel libsecret-devel pkg-config`
-  (Ubuntu: `clang cmake ninja-build libgtk-3-dev libsecret-1-dev pkg-config`)
-- Windows: Visual Studio 2022 with "Desktop development with C++"
+An org can also allow **server-readable channels**, which are always labelled. The org can read everything in those.
 
-## Run it locally
+[What Oniontato answers for, and what it doesn't](docs/architecture-v2.md#what-oniontato-answers-for-and-what-it-doesnt)
+is the exact line.
+
+## Try it from source
+
+You need [Rust](https://rustup.rs) (the right version installs itself) and a C and C++ compiler with CMake. So far it
+has only been built on Fedora Linux; other systems may need more packages.
 
 ```sh
-cp server/.env.example server/.env
-make run-server            # http://localhost:3000; first start logs a one-time admin invite
-make run-desktop           # in another terminal; server address: http://localhost:3000
-make run-desktop PROFILE=second   # a second, separate device on the same machine
-make run-web               # builds the web app; the server serves it at http://localhost:3000
+git clone https://github.com/xuckless/oniontato && cd oniontato
+cargo build -p oniontato-server -p oniontato-dashboard -p oniontato
+
+cargo run -p oniontato-dashboard    # start a server, create an org, copy the invite link
+cargo run -p oniontato              # paste the link to join
 ```
 
-Tests: `make test` (server, Rust, Flutter) and `make test-rust-wasm`.
+Without a domain, invites work only on the server's own computer for now.
 
-## Security notes
+To run the server without the dashboard: `cargo run -p oniontato-server -- --help`.
 
-- Private keys stay inside the Rust core. At rest they are encrypted with a key
-  held by the OS keychain (desktop) or a non-extractable WebCrypto key (web).
-- Web clients trust the server that serves their code; the server sends a strict
-  CSP and serves the app from its own origin only.
-- Profiles (display name, avatar) are visible to the server by design.
+## Where things are
+
+| Folder | What |
+| --- | --- |
+| `apps/client`, `apps/dashboard` | The two apps, made with [Parallax](https://github.com/xuckless/parallax) |
+| `crates/server`, `crates/relay` | The server, and the relay for servers without a domain |
+| `crates/client-core`, `crates/crypto`, `crates/media` | The client without its interface, encryption, call media |
+| `crates/protocol`, `crates/admin-api` | What goes over the network (Protobuf) |
+| `crates/policy` | [Org settings](docs/org-settings.md) |
+| `tests/e2e` | Tests with real servers and clients |
+
+The first version, in Flutter and Zig, is kept in the branch `archive/flutter`.
+
+The [design](docs/architecture-v2.md) explains why it is built this way. To help, read [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## Licence
+
+The server and relay are AGPL-3.0, the apps MPL-2.0 and the libraries Apache-2.0: see [LICENSES.md](LICENSES.md). The name
+"Oniontato" and the logo are not licensed.

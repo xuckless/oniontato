@@ -231,6 +231,14 @@ async fn handle(
             *conn = Conn::Greeted(greeting);
             Ok(server_frame::Body::Challenge(challenge))
         }
+        // The device key this socket proved is all that names the request, so nobody can take back another's.
+        (&Conn::Waiting(ref greeting, device, id, _), B::WithdrawJoinRequest(_)) => {
+            let greeting = greeting.clone();
+            let reply = approvals::withdraw_own(app, greeting.org, device).await?;
+            app.lobby.leave(id);
+            *conn = Conn::Greeted(greeting);
+            Ok(reply)
+        }
         (Conn::Greeted(greeting), body @ (B::Authenticate(_) | B::Resume(_) | B::Register(_))) => {
             let joined = matches!(body, B::Register(_));
             let entry = match body {
@@ -357,6 +365,9 @@ async fn handle(
                 | B::Resume(_)
                 | B::Register(_)
                 | B::LinkOpen(_) => Err(Error::internal("handled before signing in")),
+                B::WithdrawJoinRequest(_) => Err(Error::bad_request(
+                    "Only a device that waits has a request to take back.",
+                )),
             }
         }
         _ => Err(Error::unauthenticated("Sign in first.")),

@@ -1,6 +1,6 @@
 # Oniontato v2: self-hosted orgs (2026-12-30)
 
-Not built yet. Decided by the owner: Parallax UI, Rust server, per-channel encryption opt-out, split licences, own domain
+Mostly built; the roadmap says what isn't. Decided by the owner: Parallax UI, Rust server, per-channel encryption opt-out, split licences, own domain
 plus an Oniontato relay. Points marked **OPEN** are not decided. Order of work: [roadmap.md](roadmap.md).
 
 ## Shape
@@ -37,7 +37,7 @@ origin. Joining orgs on several servers needs the desktop app.
 | Way | Chat, files | Calls | Notes |
 |---|---|---|---|
 | Own domain + forwarded port | yes | yes | Automatic Let's Encrypt certificate. Not possible behind carrier NAT |
-| Oniontato relay: `org.<project domain>` | yes | peer to peer, else relayed with a cap (relaying is not built yet: calls work only where devices reach each other) | For orgs without a domain. The project pays for the traffic |
+| Oniontato relay: `org.<project domain>` | yes | peer to peer, never through this relay: calls work only where devices reach each other | For orgs without a domain. The project pays for the traffic |
 
 An org can use both at once.
 
@@ -58,7 +58,7 @@ where they can't reach each other or the level or the org says so. The server is
 - **Relayed media passes only between members of the same call.** It is handed over inside the server: no other port is
   opened and nothing is sent to an address that a client names. Leaving the call closes the way through.
 - **An org reached only through the Oniontato relay has no STUN or TURN.** Its calls connect only where the devices can
-  reach each other directly. **OPEN:** whether the relay should carry them.
+  reach each other directly. The relay never carries calls.
 - **What "tell the person captured" can't promise.** The notice is sent by the app of whoever takes the picture. A
   modified app sends none, and no app notices a screenshot, a screen recorder or a camera pointed at the screen. Turning
   capture off only removes the button from honest apps.

@@ -1,7 +1,8 @@
 //! Invites: make one, see the link once, revoke the old ones.
 
 use oniontato_client_core::{AccountId, Action, action::OrgAction};
-use oniontato_ui_kit::{choice, empty_state, section_label, text::date};
+use oniontato_policy::keys;
+use oniontato_ui_kit::{choice, empty_state, note, section_label, text::date};
 use parallax::{
     gpui::ClipboardItem,
     prelude::*,
@@ -107,6 +108,21 @@ impl Render for InvitesPage {
             .into_any_element(),
             action_button("create-invite", "Create invite", id, create).into_any_element(),
         ];
+        // Where the org takes people without an invite, a link that holds none is worth having.
+        let without = match account.policy.text(keys::JOINING_MODE).as_str() {
+            "approval" => Some("Whoever has it can ask to join; an admin decides."),
+            "open" => Some("Whoever has it can join."),
+            _ => None,
+        };
+        if let Some(who) = without {
+            let share = "Make a link without an invite";
+            body.extend([
+                action_button("share-link", share, id, OrgAction::ShareLink)
+                    .variant(Variant::Secondary)
+                    .into_any_element(),
+                note(who).into_any_element(),
+            ]);
+        }
         if let Some(link) = &account.new_invite_link {
             let copy = link.clone();
             body.extend([

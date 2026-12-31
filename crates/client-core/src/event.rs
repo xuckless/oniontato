@@ -50,6 +50,11 @@ pub(crate) enum Change {
     Conversation(Box<Conversation>),
     ConversationRemoved(Id),
     Open(Id),
+    /// What was typed comes back to the composer.
+    Draft {
+        conversation: Id,
+        text: String,
+    },
     /// The newest page, replacing what was loaded.
     Timeline {
         conversation: Id,

@@ -438,6 +438,18 @@ async fn do_job(ctx: &Arc<Ctx>, job: Job) -> Result<(), Error> {
     match job {
         Job::Connected(challenge, session) => join::connected(ctx, *challenge, *session).await,
         Job::Push(body) => push(ctx, *body).await,
+        Job::Action(
+            action @ (A::Send { conversation, .. }
+            | A::Edit { conversation, .. }
+            | A::React { conversation, .. }),
+        ) if conversations::may_speak(ctx, conversation).is_err() => {
+            // Not lost: the text goes back to the composer.
+            if let A::Send { text, .. } = action {
+                ctx.emit
+                    .change(ctx.account, Change::Draft { conversation, text });
+            }
+            conversations::may_speak(ctx, conversation)
+        }
         Job::Action(action) => match action {
             A::Open(OrgPage::Conversation(conversation)) => messages::open(ctx, conversation),
             A::OpenDirect(_)

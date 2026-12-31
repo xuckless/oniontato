@@ -61,7 +61,12 @@ message Member {
   uint32 avatar_version = 9;  // 0: none; fetch with GetAvatar
   bool suspended = 10;
 }
-message ListMembers { string query = 1; uint32 limit = 2; bytes after_user_id = 3; }  // empty query: everyone visible
+message ListMembers {
+  string query = 1;            // empty: everyone visible
+  uint32 limit = 2;
+  bytes after_user_id = 3;
+  repeated bytes user_ids = 4;  // these instead, at most 500: whoever shares a conversation with the asker is answered
+}
 message Members { repeated Member members = 1; bool more = 2; }
 message GetAvatar { bytes user_id = 1; }
 message Avatar { bytes user_id = 1; uint32 version = 2; bytes image = 3; }
@@ -132,7 +137,14 @@ message LinkPayload {
   string device_name = 7;
 }
 message SealedBox { bytes enc = 1; bytes ciphertext = 2; }
-message LinkBundle { bytes account_secret = 1; bytes user_id = 2; string username = 3; bytes org_id = 4; }
+message LinkBundle {
+  bytes account_secret = 1;
+  bytes user_id = 2;
+  string username = 3;
+  bytes org_id = 4;
+  repeated KnownKey known = 5;  // so the server can't introduce the new device to other keys
+}
+message KnownKey { bytes user_id = 1; bytes account_key = 2; bool verified = 3; }
 message LinkOffer { bytes link_id = 1; DeviceCert device = 2; SealedBox bundle = 3; }  // reply: Device
 message LinkOffered { bytes link_id = 1; SealedBox bundle = 2; }                      // push to the new device
 

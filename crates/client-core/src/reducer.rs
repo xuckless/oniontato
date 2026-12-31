@@ -112,9 +112,9 @@ fn arrange(account: &mut Account) {
 fn upsert_member(account: &mut Account, mut member: Member) {
     if let Some(old) = account.members.get(&member.id) {
         member.avatar.clone_from(&old.avatar);
-        member.safety_number.clone_from(&old.safety_number);
-        if member.trust != Trust::KeyChanged {
-            member.trust = old.trust;
+        // The number on show belongs to the key it was made from.
+        if (member.trust == Trust::KeyChanged) == (old.trust == Trust::KeyChanged) {
+            member.safety_number.clone_from(&old.safety_number);
         }
     }
     account.members.insert(member.id, member);
@@ -232,6 +232,15 @@ fn apply_change(account: &mut Account, change: Change) {
         Change::ConversationRemoved(id) => {
             account.conversations.retain(|c| c.id != id);
             account.timelines.remove(&id);
+        }
+        Change::Draft { conversation, text } => {
+            if let Some(c) = account
+                .conversations
+                .iter_mut()
+                .find(|c| c.id == conversation)
+            {
+                c.draft = text;
+            }
         }
         Change::Timeline {
             conversation,

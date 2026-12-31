@@ -223,6 +223,27 @@ impl Conn {
         )
     }
 
+    /// Signed in to a server that `answer` plays.
+    #[cfg(test)]
+    pub(crate) fn answered_by(
+        mut answer: impl FnMut(client_frame::Body) -> server_frame::Body + Send + 'static,
+    ) -> Self {
+        let (conn, mut wire) = Self::new();
+        wire.live.send_replace(Some(Live {
+            address: String::new(),
+            token: String::new(),
+        }));
+        tokio::spawn(async move {
+            while let Some(request) = wire.requests.recv().await {
+                let reply = answer(request.body);
+                if let Some(to) = request.answer {
+                    let _ = to.send(Ok(reply));
+                }
+            }
+        });
+        conn
+    }
+
     /// Waits for a signed-in socket, then for the reply.
     pub(crate) async fn request(
         &self,

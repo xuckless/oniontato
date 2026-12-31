@@ -515,8 +515,11 @@ async fn incoming(ctx: &Ctx, event: protocol::Event, live: bool) -> Result<(), E
             .read(Table::Seqs, &numbered(conversation, event.seq))?
             .is_some();
     let said = |sender, content| Stored::new(sender, event.seq, event.sent_at, content);
+    let readable = || Chat::load(&ctx.db, conversation).map(|chat| chat.server_readable());
     match body {
         event::Body::MlsMessage(_) | event::Body::Readable(_) if known => {}
+        // In an encrypted conversation it could only come from the server itself.
+        event::Body::Readable(_) if !readable()? => return Err(Error::Protocol),
         event::Body::MlsMessage(bytes) => {
             let (sender, content) = match listed(ctx, conversation, |core| {
                 core.decrypt(conversation.0, &bytes)

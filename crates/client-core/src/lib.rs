@@ -18,6 +18,8 @@ mod join;
 mod messages;
 mod net;
 mod reducer;
+#[cfg(test)]
+mod trust_tests;
 
 pub use action::Action;
 pub use client::{Client, ClientConfig, MediaEvents, MediaFactory};

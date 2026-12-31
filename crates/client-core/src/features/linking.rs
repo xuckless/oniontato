@@ -7,7 +7,7 @@ use oniontato_protocol::{self as protocol, client_frame, server_frame};
 use tokio::time::{interval, timeout};
 
 use crate::{
-    AccountId,
+    AccountId, Id, conversations,
     ctx::{Ctx, Error, now, random, reply},
     event::{Emit, Event},
     join::{self, Facts},
@@ -41,6 +41,9 @@ pub(crate) async fn start(
         let mut unfinished = Unfinished(Some((dir.clone(), account)));
         let (db, mut core) = join::open(&dir, &key, account)?;
         let greeted = net::greet(&to.addresses, &to.org, &to.server_key).await?;
+        let greeted_org = Id::from_slice(&greeted.challenge.org_id)
+            .ok_or(Error::Protocol)?
+            .0;
         let mut socket = greeted.socket;
         let started = core.link_start(
             to.addresses.clone(),
@@ -83,7 +86,8 @@ pub(crate) async fn start(
         .map_err(|_| Error::Invalid("The code has expired."))??;
         say(Link::Working);
 
-        let identity = core.link_finish(&offered)?;
+        let (identity, known) = core.link_finish(&offered, greeted_org)?;
+        conversations::keep_known(&db, known)?;
         db.persist(&mut core)?;
         let org = greeted.challenge.org.unwrap_or_default();
         Facts {
@@ -132,7 +136,8 @@ pub(crate) async fn read_code(ctx: Arc<Ctx>, code: String) -> Result<(), Error> 
 
 pub(crate) async fn approve(ctx: Arc<Ctx>, code: String) -> Result<(), Error> {
     let sent = async {
-        let offer = ctx.crypto(|core| core.link_approve(&code))?;
+        let known = conversations::known_keys(&ctx.db)?;
+        let offer = ctx.crypto(|core| core.link_approve(&code, known))?;
         ctx.conn.request(client_frame::Body::LinkOffer(offer)).await
     };
     let next = match sent.await {

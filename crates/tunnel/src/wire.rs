@@ -108,10 +108,19 @@ impl std::fmt::Display for Refusal {
         f.write_str(match self {
             Self::Version => "the relay speaks another version; update this server",
             Self::BadSignature => "the relay could not verify the server key",
-            Self::BadName => "that name is not allowed; use 2 to 32 letters, digits or hyphens",
-            Self::NameTaken => "that name belongs to another server; choose another",
-            Self::Revoked => "the relay's operator has revoked this name or server",
-            Self::Limit => "the relay's limit is reached; try again later",
+            Self::BadName => {
+                "that name is not allowed there; a relay name is 2 to 32 lowercase letters, digits or hyphens, and not \
+                 one the relay keeps for itself. Make an org with another short name, or use your own domain"
+            }
+            Self::NameTaken => {
+                "that name belongs to another server. Make an org with another short name and delete this one, or use \
+                 another relay or your own domain"
+            }
+            Self::Revoked => {
+                "the relay's operator has revoked this name or server. Ask them why, or use another relay or your own \
+                 domain"
+            }
+            Self::Limit => "the relay's limit is reached; this server asks again later",
         })
     }
 }

@@ -2,6 +2,7 @@
 //! both ends must agree on.
 #![allow(clippy::doc_markdown, clippy::large_enum_variant)]
 
+pub mod address;
 pub use prost;
 include!(concat!(env!("OUT_DIR"), "/oniontato.v2.rs"));
 

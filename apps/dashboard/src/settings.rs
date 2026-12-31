@@ -5,6 +5,7 @@ use oniontato_admin_api::{
     server_config::Certificate,
 };
 use oniontato_policy::{GIB, choices::LOG_LEVELS};
+use oniontato_protocol::address;
 use oniontato_ui_kit::choice;
 use parallax::{
     prelude::*,
@@ -40,6 +41,16 @@ const ACCESS: [(DashboardAccess, &str); 2] = [
     (DashboardAccess::Network, "Other computers too, over HTTPS"),
 ];
 
+/// What to enter above for each way in to a server that is behind a tunnel or a proxy.
+pub const WAYS_IN: [&str; 6] = [
+    "Behind a tunnel or a proxy, enter its address above, as people type it. Plain http:// is only for this computer and a tailnet.",
+    "Cloudflare Tunnel or ngrok: enter the https:// address it gives. Nothing else, when it runs on this computer. Cloudflare Access or a bot check in front of it blocks the app.",
+    "Tailscale on its own: enter http://your-computer.your-tailnet.ts.net:8443, with the port this server listens on.",
+    "Tailscale serve or funnel: enter the https://….ts.net address it prints.",
+    "Caddy or nginx here: enter your https:// name. nginx must be told to set X-Forwarded-For and Host and to take 2 MB uploads, or it looks like this computer and refuses files.",
+    "A proxy in a container or on another computer: also enter its IP address as the proxy.",
+];
+
 /// Said under the access list when it is open to the network.
 pub const NETWORK_RISK: &str = "Anyone who can reach the server and has the admin token controls it. Without a certificate, the server still answers this computer only.";
 
@@ -63,7 +74,7 @@ fn number<T: std::str::FromStr>(text: &str, into: &mut T) -> bool {
 
 const MEGABIT: f64 = 1_000_000.;
 
-const FIELDS: [Field; 13] = [
+const FIELDS: [Field; 15] = [
     Field {
         id: "listen",
         label: "Listen on (ip:port)",
@@ -79,6 +90,29 @@ const FIELDS: [Field; 13] = [
         get: |c| Some(c.domain.clone().unwrap_or_default()),
         set: |c, t| {
             c.domain = optional(t);
+            true
+        },
+    },
+    Field {
+        id: "public-origins",
+        label: "Addresses of your tunnel or proxy (commas between)",
+        get: |c| Some(c.public_origins.join(", ")),
+        set: |c, t| {
+            let parts = t.split([',', ' ']).filter(|part| !part.is_empty());
+            let origins: Vec<String> = parts.map(str::to_owned).collect();
+            let usable = origins.iter().all(|origin| address::span(origin).is_ok());
+            if usable {
+                c.public_origins = origins;
+            }
+            usable
+        },
+    },
+    Field {
+        id: "proxy",
+        label: "Proxy on another computer or container (its IP)",
+        get: |c| Some(c.proxy.clone().unwrap_or_default()),
+        set: |c, t| {
+            c.proxy = optional(t);
             true
         },
     },
@@ -304,6 +338,7 @@ impl Dashboard {
                     .into_any_element(),
             );
         }
+        body.extend(WAYS_IN.map(muted));
         let access = ACCESS
             .iter()
             .position(|access| access.0 as i32 == config.dashboard_access);

@@ -11,7 +11,7 @@ ApiError message=1 field=2
 Status version=1 started_at=2 server_key=3 addresses=4 local_only=5 connecting=6 online=7 problem=8 online_devices=9 active_calls=10 storage_used=11 disk_free=12
 AutomaticCertificate contact_email=1
 CertificateFiles cert=1 key=2
-ServerConfig listen=1 domain=2 automatic=3 files=4 relay=5 call_port=6 max_orgs=7 data_dir=8 keep_disk_free=9 backup_folder=10 backup_every_hours=11 backup_keep=12 backup_encrypted=13 start_at_login=14 log_level=15 bandwidth_bps=16 keep_awake=17 dashboard_access=18 plain_http_for_others=19
+ServerConfig listen=1 domain=2 automatic=3 files=4 relay=5 call_port=6 max_orgs=7 data_dir=8 keep_disk_free=9 backup_folder=10 backup_every_hours=11 backup_keep=12 backup_encrypted=13 start_at_login=14 log_level=15 bandwidth_bps=16 keep_awake=17 dashboard_access=18 plain_http_for_others=19 proxy=20 public_origins=21
 OrgSummary slug=1 name=2 description=3 created_at=4 members=5 online=6 channels=7 storage_used=8
 Orgs orgs=1
 NewOrg slug=1 name=2 description=3

@@ -9,7 +9,7 @@ use std::{
 use futures::{SinkExt, StreamExt};
 use oniontato_crypto::{Core, Record};
 use oniontato_protocol::{
-    self as protocol, ErrorCode, client_frame, prost::Message as _, server_frame,
+    self as protocol, ErrorCode, address, client_frame, prost::Message as _, server_frame,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -18,7 +18,14 @@ use tokio::{
     sync::{Notify, mpsc, oneshot, watch},
     time::{Instant, timeout},
 };
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
+use tokio_tungstenite::{
+    MaybeTlsStream, WebSocketStream,
+    tungstenite::{
+        Message,
+        client::IntoClientRequest as _,
+        http::{HeaderValue, header::USER_AGENT},
+    },
+};
 
 use crate::{
     AccountId,
@@ -76,13 +83,19 @@ pub(crate) async fn greet(
     org: &str,
     server_key: &[u8],
 ) -> Result<Greeted, Error> {
-    let mut last = Error::Offline;
+    // Why the first address failed: it is the newest, and an old one that answers wrongly says less.
+    let mut failed = None;
     for address in addresses {
         let attempt = async {
+            address::span(address).map_err(Error::Invalid)?;
             // "https://" becomes "wss://" and "http://" becomes "ws://".
             let url = format!("{}{}", address.replacen("http", "ws", 1), protocol::WS_PATH);
+            let mut request = url.into_client_request().map_err(offline)?;
+            // Some proxies turn away whoever does not name themselves. No version, no platform.
+            let agent = HeaderValue::from_static(trust::AGENT);
+            request.headers_mut().insert(USER_AGENT, agent);
             let (ws, _) = tokio_tungstenite::connect_async_tls_with_config(
-                url,
+                request,
                 None,
                 false,
                 trust::connector(),
@@ -130,10 +143,12 @@ pub(crate) async fn greet(
             .unwrap_or(Err(Error::Offline))
         {
             Ok(greeted) => return Ok(greeted),
-            Err(error) => last = error,
+            Err(error) => {
+                failed.get_or_insert(error);
+            }
         }
     }
-    Err(last)
+    Err(failed.unwrap_or(Error::Offline))
 }
 
 /// Said only to an org that asks for a minimum: otherwise the app's version is nobody's business.
@@ -565,6 +580,7 @@ impl Link {
             }
         };
         self.facts.token.clone_from(&session.token);
+        self.facts.learn(&session.addresses);
         wire.live.send_replace(Some(Live {
             address: greeted.address.clone(),
         }));
@@ -604,6 +620,10 @@ impl Link {
                     } else if let Some(body) = frame.body.filter(|_| frame.request_id == 0) {
                         if matches!(body, server_frame::Body::DeviceRevoked(_)) {
                             return Err(Error::Invalid("This device was signed out of the org."));
+                        }
+                        // Where to come back to, should this socket drop.
+                        if let server_frame::Body::Addresses(moved) = &body {
+                            self.facts.learn(&moved.addresses);
                         }
                         let _ = self.jobs.send(Job::Push(Box::new(body)));
                     }

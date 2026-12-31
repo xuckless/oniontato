@@ -1,141 +1,193 @@
-//! Stands between one client and the server, as a server would that lies, loses answers or keeps old secrets around.
+//! A stand-in for what people put in front of a server (cloudflared, `tailscale serve`, ngrok, Caddy): it ends TLS,
+//! adds the headers they add, takes only clients that name themselves and cuts sockets that fall silent.
 
-use std::sync::{Arc, Mutex};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
 
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use futures::{SinkExt as _, StreamExt as _};
-use oniontato_protocol::{
-    Event, Events, InviteLink, ServerFrame, WS_PATH, prost::Message as _, server_frame::Body,
-};
-use tokio::{
-    net::{TcpListener, TcpStream},
-    sync::broadcast,
-    task::JoinHandle,
-};
-use tokio_tungstenite::{accept_async, connect_async, tungstenite::Message};
+use oniontato_client_core::trust_test_root;
+use rustls::pki_types::{PrivateKeyDer, ServerName, pem::PemObject as _};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
+use tokio::task::{JoinHandle, JoinSet};
+use tokio_rustls::{TlsAcceptor, TlsConnector};
 
-const LINK: &str = "oniontato://join/";
+use crate::pki::Authority;
 
-pub enum Verdict {
-    Pass,
-    Drop,
-    /// The frame is lost and the connection with it.
-    Cut,
+#[derive(Clone, Copy)]
+pub struct Way {
+    /// The name it is reached by.
+    pub host: &'static str,
+    /// The address this proxy says its visitors have.
+    pub visitor: &'static str,
+    /// Speaks TLS to the server too, not caring which certificate it gets (cloudflared's `noTLSVerify`).
+    pub backend_tls: bool,
+    pub idle: Duration,
 }
 
-type Filter = Box<dyn FnMut(&mut ServerFrame) -> Verdict + Send>;
+impl Default for Way {
+    fn default() -> Self {
+        Self {
+            host: "localhost",
+            visitor: "203.0.113.1",
+            backend_tls: false,
+            idle: Duration::from_secs(300),
+        }
+    }
+}
 
 pub struct Proxy {
-    address: String,
-    filter: Arc<Mutex<Filter>>,
-    extra: broadcast::Sender<ServerFrame>,
+    pub origin: String,
+    /// TLS as a visitor who believes its certificate speaks it.
+    pub trusting: Arc<rustls::ClientConfig>,
+    /// Reads from visitors and from the server, on sockets that were upgraded.
+    pub traffic: watch::Receiver<[u64; 2]>,
     task: JoinHandle<()>,
 }
 
 impl Drop for Proxy {
+    /// Its connections go with it.
     fn drop(&mut self) {
         self.task.abort();
     }
 }
 
+trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
+
+struct Shared {
+    way: Way,
+    to: SocketAddr,
+    tls: TlsAcceptor,
+    backend: TlsConnector,
+    traffic: watch::Sender<[u64; 2]>,
+}
+
+fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+}
+
 impl Proxy {
-    /// Everything passes until [`Proxy::filter`].
-    pub async fn start(server: &super::Server) -> Self {
+    /// In front of the server at `to`. Its certificate is from `authority`, which clients made from now on believe.
+    pub async fn start(authority: &Authority, to: &str, way: Way) -> Self {
+        trust_test_root(authority.der().as_ref());
+        let dir = tempfile::tempdir().unwrap();
+        let files = authority.issue(dir.path(), "proxy", &[way.host]);
+        let key = PrivateKeyDer::from_pem_file(&files.key).unwrap();
+        let server = rustls::ServerConfig::builder_with_provider(provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![files.leaf], key)
+            .unwrap();
+        let client = rustls::ClientConfig::builder_with_provider(provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(authority.roots())
+            .with_no_client_auth();
+        let client = Arc::new(client);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = format!("http://{}", listener.local_addr().unwrap());
-        let server = server.app.cfg.listen.clone();
-        let filter: Arc<Mutex<Filter>> = Arc::new(Mutex::new(Box::new(|_| Verdict::Pass)));
-        let (extra, _) = broadcast::channel(16);
-        let (judge, injected) = (filter.clone(), extra.clone());
+        let port = listener.local_addr().unwrap().port();
+        let origin = format!("https://{}:{port}", way.host);
+        let (traffic, seen) = watch::channel([0, 0]);
+        let shared = Arc::new(Shared {
+            way,
+            to: to.parse().unwrap(),
+            tls: TlsAcceptor::from(Arc::new(server)),
+            backend: TlsConnector::from(client.clone()),
+            traffic,
+        });
         let task = tokio::spawn(async move {
-            loop {
-                let (socket, _) = listener.accept().await.unwrap();
-                let (server, judge, injected) =
-                    (server.clone(), judge.clone(), injected.subscribe());
-                // Either side going away ends both.
-                tokio::spawn(async move {
-                    let _ = between(socket, &server, judge, injected).await;
-                });
+            let mut open = JoinSet::new();
+            while let Ok((visitor, _)) = listener.accept().await {
+                open.spawn(carry(shared.clone(), visitor));
             }
         });
         Self {
-            address,
-            filter,
-            extra,
+            origin,
+            trusting: client,
+            traffic: seen,
             task,
         }
     }
-
-    /// The same invite, leading here.
-    pub fn through(&self, link: &str) -> String {
-        let bytes = URL_SAFE_NO_PAD
-            .decode(link.strip_prefix(LINK).unwrap())
-            .unwrap();
-        let mut invite = InviteLink::decode(bytes.as_slice()).unwrap();
-        invite.addresses = vec![self.address.clone()];
-        format!("{LINK}{}", URL_SAFE_NO_PAD.encode(invite.encode_to_vec()))
-    }
-
-    /// Judges, and may change, every frame from the server from now on.
-    pub fn filter(&self, filter: impl FnMut(&mut ServerFrame) -> Verdict + Send + 'static) {
-        *self.filter.lock().unwrap() = Box::new(filter);
-    }
-
-    /// Pushes an event to the client as if the server had.
-    pub fn inject(&self, event: Event) {
-        let events = Events {
-            events: vec![event],
-        };
-        let frame = ServerFrame {
-            request_id: 0,
-            body: Some(Body::Events(events)),
-        };
-        self.extra.send(frame).unwrap();
-    }
 }
 
-/// The socket's frames are judged; everything else, such as a file's chunks, goes through untouched.
-async fn between(
-    mut socket: TcpStream,
-    server: &str,
-    judge: Arc<Mutex<Filter>>,
-    mut injected: broadcast::Receiver<ServerFrame>,
-) -> Result<(), tokio_tungstenite::tungstenite::Error> {
-    let wanted = format!("GET {WS_PATH} ");
-    let mut start = vec![0; wanted.len()];
-    while socket.peek(&mut start).await? < start.len() {
-        tokio::task::yield_now().await;
-    }
-    if start != wanted.as_bytes() {
-        let mut server = TcpStream::connect(server).await?;
-        tokio::io::copy_bidirectional(&mut socket, &mut server).await?;
-        return Ok(());
-    }
-    let mut client = accept_async(socket).await?;
-    let (mut server, _) = connect_async(format!("ws://{server}{WS_PATH}")).await?;
+/// One request, or one socket once upgraded.
+async fn carry(shared: Arc<Shared>, visitor: TcpStream) -> std::io::Result<()> {
+    let mut visitor = BufReader::new(shared.tls.accept(visitor).await?);
+    let mut lines = Vec::new();
     loop {
-        tokio::select! {
-            Some(up) = client.next() => server.send(up?).await?,
-            Ok(frame) = injected.recv() => client.send(Message::Binary(frame.encode_to_vec().into())).await?,
-            Some(down) = server.next() => {
-                let Message::Binary(bytes) = down? else { continue };
-                let mut frame = ServerFrame::decode(bytes).unwrap();
-                let verdict = (judge.lock().unwrap())(&mut frame);
-                match verdict {
-                    Verdict::Pass => client.send(Message::Binary(frame.encode_to_vec().into())).await?,
-                    Verdict::Drop => {}
-                    Verdict::Cut => return Ok(()),
-                }
-            }
-            else => return Ok(()),
+        let mut line = String::new();
+        if visitor.read_line(&mut line).await? == 0 {
+            return Ok(());
+        }
+        match line.trim_end() {
+            "" => break,
+            line => lines.push(line.to_owned()),
         }
     }
-}
-
-/// The events a frame pushes, if it does.
-pub fn events(frame: &mut ServerFrame) -> &mut [Event] {
-    match &mut frame.body {
-        Some(Body::Events(pushed)) => &mut pushed.events,
-        _ => &mut [],
+    let header = |name: &str| {
+        lines.iter().find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.eq_ignore_ascii_case(name).then(|| value.trim())
+        })
+    };
+    if header("user-agent") != Some("oniontato") {
+        let refusal = "HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+        visitor.write_all(refusal.as_bytes()).await?;
+        return visitor.shutdown().await;
     }
+    let upgrade = header("upgrade").is_some();
+    let host = header("host").unwrap_or_default().to_owned();
+    // Appended to what the visitor sent, as the real ones do.
+    let forwarded = header("x-forwarded-for").map_or_else(
+        || shared.way.visitor.to_owned(),
+        |said| format!("{said}, {}", shared.way.visitor),
+    );
+    lines.retain(|line| {
+        let name = line.split(':').next().unwrap_or_default();
+        !(name.eq_ignore_ascii_case("x-forwarded-for")
+            || !upgrade && name.eq_ignore_ascii_case("connection"))
+    });
+    lines.push(format!("x-forwarded-for: {forwarded}"));
+    lines.push("x-forwarded-proto: https".into());
+    lines.push(format!("x-forwarded-host: {host}"));
+    if !upgrade {
+        lines.push("connection: close".into());
+    }
+    let server = TcpStream::connect(shared.to).await?;
+    let mut server: Box<dyn Stream> = match shared.way.backend_tls {
+        true => {
+            let name = ServerName::try_from("localhost").map_err(std::io::Error::other)?;
+            Box::new(shared.backend.connect(name, server).await?)
+        }
+        false => Box::new(server),
+    };
+    let head = lines.join("\r\n") + "\r\n\r\n";
+    server.write_all(head.as_bytes()).await?;
+    server.write_all(visitor.buffer()).await?;
+    let mut visitor = visitor.into_inner();
+    let (mut up, mut down) = (vec![0; 16 * 1024], vec![0; 16 * 1024]);
+    loop {
+        let (from_visitor, read) = tokio::select! {
+            read = visitor.read(&mut up) => (true, read?),
+            read = server.read(&mut down) => (false, read?),
+            () = tokio::time::sleep(shared.way.idle) => break,
+        };
+        if read == 0 {
+            break;
+        }
+        match from_visitor {
+            true => server.write_all(&up[..read]).await?,
+            false => visitor.write_all(&down[..read]).await?,
+        }
+        if upgrade {
+            shared
+                .traffic
+                .send_modify(|seen| seen[usize::from(!from_visitor)] += 1);
+        }
+    }
+    let _ = visitor.shutdown().await;
+    server.shutdown().await
 }

@@ -9,7 +9,7 @@ use std::sync::{
 
 use common::{
     PATIENCE, Person, Seat, Server,
-    proxy::{Proxy, Verdict, events},
+    meddler::{Proxy, Verdict, events},
     said,
 };
 use oniontato_client_core::{

@@ -115,5 +115,7 @@ message ServerFrame {
     CustomRoles custom_roles = 94;   // reply and push
     AccountData account_data = 101;
     Ticket ticket = 102;
+    // Ways in
+    Addresses addresses = 120;       // push
   }
 }

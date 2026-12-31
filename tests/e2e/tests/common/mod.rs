@@ -2,7 +2,7 @@
 // Each test binary uses its own part of this.
 #![allow(dead_code)]
 
-pub mod proxy;
+pub mod meddler;
 
 use std::{path::Path, sync::Arc, time::Duration};
 

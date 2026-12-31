@@ -72,25 +72,12 @@ fn launch(cx: &mut App) {
 }
 
 fn tray(dashboard: Entity<Dashboard>, cx: &mut App) {
-    // A potato-coloured disc.
-    const SIDE: u32 = 32;
-    let [_, red, green, blue] = theme::POTATO.to_be_bytes();
-    let rgba = (0..SIDE * SIDE)
-        .flat_map(|at| {
-            let (x, y) = ((at % SIDE) as i32 * 2 - 31, (at / SIDE) as i32 * 2 - 31);
-            [
-                red,
-                green,
-                blue,
-                if x * x + y * y <= 31 * 31 { 255 } else { 0 },
-            ]
-        })
-        .collect();
+    let (side, rgba) = theme::tray_disc();
     let config = TrayConfig {
         image: TrayImage {
             rgba,
-            width: SIDE,
-            height: SIDE,
+            width: side,
+            height: side,
             is_template: false,
         },
         tooltip: Some(NAME.into()),

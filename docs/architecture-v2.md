@@ -258,6 +258,9 @@ where they can't reach each other or the level or the org says so. The server is
   picture, tells its sender, sealed like every call signal. **The sender's app therefore learns whether you have its
   picture on screen.** That is new knowledge for the members of the call, not for the server. It is shown nowhere, but a
   changed app could show it. An app that does not know the signal goes on sending.
+- **Pictures travel only as VP8, VP9 or AV1** (VP8 first), which are offered free of patent fees. H.264 and H.265 are
+  struck from every description, sent and received, so an app from before and a current one settle on VP8. The library
+  still contains their code: taking it out of what we ship is a separate step.
 - **Calls do not offer the loudness of each packet** (an RTP header outside every encryption, from which whoever relays
   could tell who speaks), and sound has a constant bitrate. Sizes and timing still show that a call goes on, and when a
   camera or screen is sent.

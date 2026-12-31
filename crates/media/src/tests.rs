@@ -492,6 +492,10 @@ fn a_hidden_device_offers_no_address() {
 
 /// What a call of each size sends arrives at that size, and follows people who come and go.
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "GitHub's Windows computers are too slow for six: they step down, as they should"
+)]
 fn the_picture_follows_how_many_there_are() {
     let starts: [Start; 6] = [&synthetic; 6];
     let config = MediaConfig {
@@ -758,17 +762,21 @@ fn nothing(mesh: &mut Mesh, who: usize, of: u8, when: &str) {
     assert_eq!((camera.2, screen.2), (0, 0), "{when}: {got:?}");
 }
 
-/// What was arriving stops: once what was on its way is there, no more sound or pictures come.
+/// What was arriving stops: once what was on its way is there, no more sound or pictures come. A slow computer plays
+/// what is on its way for longer; that the sender is quiet at once is tested in the engine.
 fn stopped(mesh: &mut Mesh, who: usize, of: u8, when: &str) {
-    mesh.watched(SETTLED);
-    let before = arrived(mesh, who, of);
-    let after = arrived(mesh, who, of);
     let sound_and_pictures = |got: Arrived| (got[0].1, got[1].2, got[2].2);
-    assert_eq!(
-        sound_and_pictures(before),
-        sound_and_pictures(after),
-        "{when}: {before:?} then {after:?}"
-    );
+    let until = Instant::now() + PATIENCE;
+    mesh.watched(SETTLED);
+    let mut before = arrived(mesh, who, of);
+    loop {
+        let after = arrived(mesh, who, of);
+        if sound_and_pictures(before) == sound_and_pictures(after) {
+            return;
+        }
+        assert!(Instant::now() < until, "{when}: {before:?} then {after:?}");
+        before = after;
+    }
 }
 
 /// What is switched on arrives: sound, and both pictures.

@@ -544,6 +544,8 @@ struct Mesh {
     run: capture::Run,
     chosen: Chosen,
     tracks: [MediaStreamTrack; 3],
+    /// What the person last switched on, said before the command for it is taken.
+    wanted: Wanted,
     videos: [NativeVideoSource; 2],
     on: [bool; 3],
     captures: [Option<Capture>; 3],
@@ -923,12 +925,18 @@ impl Mesh {
         let slot = track as usize;
         let microphone = matches!(track, Track::Microphone);
         let open = !microphone || self.access.get(&DeviceKind::Microphone) == Some(&Access::Open);
-        let sends = self.on[slot] && open;
+        let all = self.wanted.clone();
+        let wanted = || all[slot].load(Ordering::SeqCst);
+        let sends = self.on[slot] && open && wanted();
         // Recording stops before the track is muted, and starts after it is unmuted.
         if microphone && !sends {
             self.record(false);
         }
         self.tracks[slot].set_enabled(sends);
+        // Switched off in between: that was before this, and must win.
+        if !wanted() {
+            self.tracks[slot].set_enabled(false);
+        }
         if microphone && sends {
             self.record(true);
         }
@@ -1221,8 +1229,13 @@ const SYNTHETIC: Backing = Backing {
     },
 };
 
+/// Whether each [`Track`] is to be sent.
+type Wanted = Arc<[AtomicBool; 3]>;
+
 struct Engine {
     private: Describes,
+    tracks: [MediaStreamTrack; 3],
+    wanted: Wanted,
     devices: fn(&PeerConnectionFactory) -> Devices,
     factory: PeerConnectionFactory,
     commands: UnboundedSender<Command>,
@@ -1232,7 +1245,7 @@ struct Engine {
 
 /// A call's media. `max_height` and `max_fps` of 0 mean 1080 and 30.
 pub fn engine(config: MediaConfig) -> Result<Box<dyn CallMedia>, Error> {
-    start(config, REAL, Arc::new(access::ask))
+    Ok(Box::new(start(config, REAL, Arc::new(access::ask))?))
 }
 
 /// [`engine`] with a test pattern and a tone in place of this computer's devices, and no sound played.
@@ -1244,7 +1257,7 @@ pub fn synthetic(config: MediaConfig) -> Result<Box<dyn CallMedia>, Error> {
 /// [`synthetic`] whose devices the person is asked about, as `ask` says: for tests of an answer that is slow or no.
 #[cfg(any(test, feature = "synthetic"))]
 pub fn synthetic_with(config: MediaConfig, ask: Ask) -> Result<Box<dyn CallMedia>, Error> {
-    start(config, SYNTHETIC, ask)
+    Ok(Box::new(start(config, SYNTHETIC, ask)?))
 }
 
 /// [`synthetic`] as an app from before codecs were chosen: what libwebrtc offers by itself, with H.264 put first.
@@ -1269,7 +1282,7 @@ pub(crate) fn older(config: MediaConfig) -> Result<Box<dyn CallMedia>, Error> {
         private: h264_first,
         ..SYNTHETIC
     };
-    start(config, older, Arc::new(|_| true))
+    Ok(Box::new(start(config, older, Arc::new(|_| true))?))
 }
 
 /// [`synthetic`] without frame encryption, as an engine that doesn't know it would be.
@@ -1279,10 +1292,10 @@ pub(crate) fn clear(config: MediaConfig) -> Result<Box<dyn CallMedia>, Error> {
         encrypts: false,
         ..SYNTHETIC
     };
-    start(config, clear, Arc::new(|_| true))
+    Ok(Box::new(start(config, clear, Arc::new(|_| true))?))
 }
 
-fn start(config: MediaConfig, backing: Backing, ask: Ask) -> Result<Box<dyn CallMedia>, Error> {
+fn start(config: MediaConfig, backing: Backing, ask: Ask) -> Result<Engine, Error> {
     // libwebrtc has its own threads; these only turn frames into pictures to show.
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
@@ -1344,6 +1357,7 @@ fn start(config: MediaConfig, backing: Backing, ask: Ask) -> Result<Box<dyn Call
         ..Load::default()
     };
     let plan = load.plan(0, caps);
+    let wanted = Wanted::default();
     let mesh = Mesh {
         private: backing.private,
         frames: Frames::new(factory.clone(), backing.encrypts),
@@ -1357,7 +1371,8 @@ fn start(config: MediaConfig, backing: Backing, ask: Ask) -> Result<Box<dyn Call
         judged: Instant::now(),
         run: backing.run,
         chosen: config.chosen,
-        tracks,
+        tracks: tracks.clone(),
+        wanted: wanted.clone(),
         videos,
         on: [false; 3],
         captures: Default::default(),
@@ -1374,14 +1389,16 @@ fn start(config: MediaConfig, backing: Backing, ask: Ask) -> Result<Box<dyn Call
         .name("call-media".into())
         .spawn(move || runtime.block_on(mesh.run(inbox)))
         .map_err(|e| Error::Failed(e.to_string()))?;
-    Ok(Box::new(Engine {
+    Ok(Engine {
         private: backing.private,
+        tracks,
+        wanted,
         devices: backing.devices,
         factory,
         commands,
         shared,
         thread: Some(thread),
-    }))
+    })
 }
 
 impl Engine {
@@ -1389,6 +1406,16 @@ impl Engine {
         self.commands
             .send(command)
             .map_err(|_| Error::Failed("the call has ended".into()))
+    }
+
+    /// Off holds from here on, however much the mesh has to do before it takes the command.
+    fn switch(&self, track: Track, on: bool) -> Result<(), Error> {
+        let slot = track as usize;
+        self.wanted[slot].store(on, Ordering::SeqCst);
+        if !on {
+            self.tracks[slot].set_enabled(false);
+        }
+        self.send(Command::Switch(track, on))
     }
 }
 
@@ -1446,15 +1473,15 @@ impl CallMedia for Engine {
     }
 
     fn set_microphone(&self, on: bool) -> Result<(), Error> {
-        self.send(Command::Switch(Track::Microphone, on))
+        self.switch(Track::Microphone, on)
     }
 
     fn set_camera(&self, on: bool) -> Result<(), Error> {
-        self.send(Command::Switch(Track::Camera, on))
+        self.switch(Track::Camera, on)
     }
 
     fn set_screen(&self, on: bool) -> Result<(), Error> {
-        self.send(Command::Switch(Track::Screen, on))
+        self.switch(Track::Screen, on)
     }
 
     fn devices(&self) -> Devices {
@@ -1555,6 +1582,30 @@ mod tests {
             Path::Up,
             &[(1, State(Pc::Closed), Nothing)],
         );
+    }
+
+    /// Nobody waits for the call's other work to be rid of their microphone.
+    #[test]
+    fn switched_off_holds_before_the_command_is_taken() {
+        let engine = start(MediaConfig::default(), SYNTHETIC, Arc::new(|_| true)).unwrap();
+        engine.events(Box::new(|_| {}));
+        for (slot, track) in engine.tracks.iter().enumerate() {
+            let which = [Track::Microphone, Track::Camera, Track::Screen][slot];
+            for _ in 0..20 {
+                engine.switch(which, true).unwrap();
+                let until = Instant::now() + Duration::from_secs(20);
+                while !track.enabled() {
+                    assert!(Instant::now() < until, "never on");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                engine.switch(which, false).unwrap();
+                assert!(!track.enabled(), "{slot}");
+                // On and off faster than the call takes them.
+                engine.switch(which, true).unwrap();
+                engine.switch(which, false).unwrap();
+                assert!(!track.enabled(), "{slot}");
+            }
+        }
     }
 
     #[test]

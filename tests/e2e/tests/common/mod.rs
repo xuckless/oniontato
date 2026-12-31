@@ -44,8 +44,9 @@ use tempfile::TempDir;
 use tokio::runtime::Runtime;
 use tokio::task::JoinHandle;
 
-/// Only a failure waits this long. A hosted test machine is several times slower than a desk.
-pub const PATIENCE: Duration = Duration::from_secs(30);
+/// Only a failure waits this long. A hosted test machine is several times slower than a desk, one with Windows most of
+/// all. Elsewhere it stays short: a wait that the apps themselves cause shows up here.
+pub const PATIENCE: Duration = Duration::from_secs(if cfg!(windows) { 90 } else { 30 });
 const INVITE: &str = "oniontato://join/";
 
 /// What a release of the server would bring: its schema and the protocol versions it speaks.

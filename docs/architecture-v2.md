@@ -37,7 +37,7 @@ origin. Joining orgs on several servers needs the desktop app.
 | Way | Chat, files | Calls | Notes |
 |---|---|---|---|
 | Own domain + forwarded port | yes | yes | Automatic Let's Encrypt certificate. Not possible behind carrier NAT |
-| Oniontato relay: `org.<project domain>` | yes | peer to peer, else relayed with a cap | For orgs without a domain. The project pays for the traffic |
+| Oniontato relay: `org.<project domain>` | yes | peer to peer, else relayed with a cap (relaying is not built yet: calls work only where devices reach each other) | For orgs without a domain. The project pays for the traffic |
 
 An org can use both at once.
 

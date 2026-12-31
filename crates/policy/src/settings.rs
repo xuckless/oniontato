@@ -340,7 +340,7 @@ settings! {
         Kind::Flag, DefaultValue::Flag(true);
     CALLS_CAPTURE_NOTICE = "calls.capture_notice", Calls, Client, true,
         "Tell the person captured",
-        "Apps tell people when someone captures them.",
+        "The app tells people when someone captures them. A modified app may not.",
         Kind::Flag, DefaultValue::Flag(true);
     SECURITY_READABLE_CHANNELS = "security.readable_channels", Security, Server, true,
         "Server-readable channels",

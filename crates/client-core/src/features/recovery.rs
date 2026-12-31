@@ -5,9 +5,12 @@
 use std::io::Write as _;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
+use futures::future::join_all;
 use oniontato_crypto::{KIT_MOST, KitAccount, KitError, code_group_is, open_kit, seal_kit};
 use oniontato_protocol::{self as protocol, client_frame, prost::Message as _, server_frame};
+use tokio::time::timeout;
 use zeroize::Zeroizing;
 
 use crate::{
@@ -18,6 +21,9 @@ use crate::{
     join::{Begun, Facts, Joined, Recovering},
     state::{KitOrg, KitStatus, RecoveryWarning, Secret},
 };
+
+/// How long making a kit waits for the servers.
+const ASKING: Duration = Duration::from_secs(5);
 
 /// What the engine holds while a kit is made or used. Never written down.
 #[derive(Default)]
@@ -34,30 +40,34 @@ pub(crate) enum Held {
     Opened(Vec<KitAccount>),
 }
 
+/// The member's own keys for a kit, if the server gives them before long.
+async fn kit_directory(ctx: &Ctx) -> Option<protocol::Directory> {
+    let ask = client_frame::Body::GetKitDirectory(protocol::GetKitDirectory {});
+    let told = timeout(ASKING, ctx.conn.request(ask)).await.ok()?;
+    let told = told.and_then(|body| reply!(body, KitDirectory)).ok()?;
+    (!told.key.is_empty()).then_some(told)
+}
+
 /// A kit for every account that can be in one: those kept on this device that their server knows.
 pub(crate) async fn make<'a>(accounts: impl Iterator<Item = &'a Arc<Ctx>>) -> Result<Held, Error> {
     let (mut entries, mut ids) = (Vec::new(), Vec::new());
-    for ctx in accounts {
+    // All at once: the app does nothing else meanwhile.
+    let asked = accounts.map(|ctx| async move { (ctx, kit_directory(ctx).await) });
+    for (ctx, told) in join_all(asked).await {
         let facts = Facts::load(&ctx.db)?;
         if facts.user_id == [0; 16] {
             continue;
         }
         let mut verified = conversations::known_keys(&ctx.db)?;
         verified.retain(|known| known.verified);
-        // The member's own keys for a kit. A server that can't be asked, or gives none: what this device has.
-        let ask = client_frame::Body::GetKitDirectory(protocol::GetKitDirectory {});
-        let told = ctx.conn.request(ask).await;
-        let directory = match told.and_then(|body| reply!(body, KitDirectory)) {
-            Ok(told) if !told.key.is_empty() => told.encode_to_vec(),
-            _ => facts.directory,
-        };
         entries.push(ctx.core().kit_account(
             facts.server_key,
             facts.org,
             facts.org_name,
             facts.addresses,
             verified,
-            directory,
+            // A server that can't be asked, or gives none: what this device has.
+            told.map_or(facts.directory, |told| told.encode_to_vec()),
         )?);
         ids.push(ctx.account);
     }

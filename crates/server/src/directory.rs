@@ -3,7 +3,8 @@
 //! loses the right is simply not posted for any more, and their last entry fades. Posted while the host lets people in.
 //!
 //! An entry is posted at once when it is new or the addresses changed, and then every [`AGAIN`], the entries spread
-//! over that time. At most one post starts every [`PACE`]; after a failed one, nothing is for growing pauses.
+//! over that time. At most one post starts every [`PACE`]; after a failed one, nothing is for growing pauses, until the
+//! addresses change.
 
 use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
@@ -253,6 +254,8 @@ async fn post(
 struct Round {
     addresses: Vec<String>,
     at: HashMap<Holder, Instant>,
+    /// After a failure: until when nothing is posted, and how long that pause is.
+    pause: Option<(Instant, Duration)>,
 }
 
 impl Round {
@@ -260,8 +263,13 @@ impl Round {
     /// longest ago once its turn has come, the turns spread over [`AGAIN`].
     fn next(&mut self, wanted: &[Holder], addresses: &[String], now: Instant) -> Option<Holder> {
         if self.addresses != addresses {
-            self.addresses = addresses.to_vec();
-            self.at.clear();
+            *self = Self {
+                addresses: addresses.to_vec(),
+                ..Self::default()
+            };
+        }
+        if self.pause.is_some_and(|(until, _)| now < until) {
+            return None;
         }
         // Whoever stopped being wanted is new if they come back.
         let kept: HashSet<&Holder> = wanted.iter().collect();
@@ -279,13 +287,23 @@ impl Round {
         self.at.insert(due, now);
         Some(due)
     }
+
+    /// Its entry is due again after a pause. Posts that were under way together fail together: they make one pause.
+    fn failed(&mut self, holder: &Holder, now: Instant) {
+        self.at.remove(holder);
+        self.pause = match self.pause {
+            Some((until, _)) if now < until => return,
+            Some((_, pause)) => Some((pause * 2).min(AGAIN)),
+            None => Some(RETRY),
+        }
+        .map(|pause| (now + pause, pause));
+    }
 }
 
 pub(crate) async fn run(app: Arc<App>) {
     let mut round = Round::default();
     let mut node: Option<(AsyncDht, Instant)> = None;
     let mut posting = JoinSet::new();
-    let (mut resume, mut retry) = (Instant::now(), RETRY);
     let mut tick = interval(PACE);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
@@ -293,12 +311,12 @@ pub(crate) async fn run(app: Arc<App>) {
             _ = tick.tick() => {}
             Some(done) = posting.join_next() => {
                 match done {
-                    Ok((_, Ok(()))) => retry = RETRY,
+                    Ok((_, Ok(()))) => round.pause = None,
                     Ok((holder, Err(error))) => {
                         log::warn!("posting the server's addresses in the directory: {error}");
-                        round.at.remove(&holder);
-                        resume = Instant::now() + retry;
-                        retry = (retry * 2).min(AGAIN);
+                        round.failed(&holder, Instant::now());
+                        // One made while offline knows nobody.
+                        node = None;
                     }
                     Err(error) => log::warn!("posting in the directory: {error}"),
                 }
@@ -321,8 +339,8 @@ pub(crate) async fn run(app: Arc<App>) {
             reach::tell(&app);
         }
         let addresses = reach::shareable(&app);
-        let ready = !addresses.is_empty() && Instant::now() >= resume;
-        let Some(nodes) = app.directory.nodes.get().filter(|_| ready) else {
+        let anywhere = !addresses.is_empty();
+        let Some(nodes) = app.directory.nodes.get().filter(|_| anywhere) else {
             continue;
         };
         let Some(holder) = round.next(&wanted, &addresses, Instant::now()) else {
@@ -568,6 +586,29 @@ mod tests {
             let next = round.next(wanted, &[address.to_owned()], at);
             assert_eq!(next, posted, "{name}");
         }
+    }
+
+    #[test]
+    fn posts_that_fail_together_make_one_pause_and_a_new_address_ends_it() {
+        let [a, b] = [1, 2].map(|n| Holder::Device([n; 32]));
+        let start = Instant::now();
+        let mut round = Round::default();
+        let next = |round: &mut Round, second, address: &str| {
+            let at = start + Duration::from_secs(second);
+            round.next(&[a, b], &[address.to_owned()], at)
+        };
+        assert_eq!(next(&mut round, 0, "x"), Some(a));
+        assert_eq!(next(&mut round, 1, "x"), Some(b));
+        for holder in [a, b] {
+            round.failed(&holder, start + Duration::from_secs(30));
+        }
+        assert_eq!(next(&mut round, 89, "x"), None);
+        assert_eq!(next(&mut round, 90, "x"), Some(a));
+        round.failed(&a, start + Duration::from_secs(100));
+        assert_eq!(next(&mut round, 219, "x"), None, "twice as long");
+        assert_eq!(next(&mut round, 220, "x"), Some(a));
+        round.failed(&a, start + Duration::from_secs(230));
+        assert_eq!(next(&mut round, 231, "y"), Some(a), "moved");
     }
 
     #[test]

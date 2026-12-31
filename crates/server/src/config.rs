@@ -94,6 +94,15 @@ const RULES: &[Rule] = &[
         "A server holds at least one org.",
     ),
     (
+        "backup_folder",
+        |c| {
+            c.backup_folder
+                .as_deref()
+                .is_none_or(|folder| Path::new(folder).is_absolute())
+        },
+        "Write the whole path of the folder.",
+    ),
+    (
         "log_level",
         |c| ["off", "error", "warn", "info", "debug"].contains(&c.log_level.as_str()),
         "The log level is off, error, warn, info or debug.",

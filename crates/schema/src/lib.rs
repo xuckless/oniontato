@@ -100,6 +100,14 @@ impl Trial {
     }
 }
 
+/// Whether a program has the database at `path` open.
+pub fn in_use(path: &Path) -> bool {
+    File::options()
+        .write(true)
+        .open(suffixed(path, ".lock"))
+        .is_ok_and(|lock| lock.try_lock().is_err())
+}
+
 /// Where the copies of `db` wait.
 pub fn folder(db: &Path) -> PathBuf {
     suffixed(db, ".before")

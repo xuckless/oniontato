@@ -662,6 +662,11 @@ async fn start(ctx: &Arc<Ctx>, conversation: Id, video: bool) -> Result<Option<L
             "Calls are always end-to-end encrypted, so a channel the server can read has none.",
         ));
     }
+    if chat.membership == Membership::Gone {
+        return Err(Error::Invalid(
+            "The server no longer has this conversation.",
+        ));
+    }
     if chat.membership == Membership::WaitingForKeys {
         return Err(Error::Invalid(
             "This device is still waiting for this conversation's keys.",

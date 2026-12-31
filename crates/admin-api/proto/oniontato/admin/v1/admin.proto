@@ -51,6 +51,29 @@ message Status {
   TunnelStatus tunnel = 13;
   // `online` rests on an address of the owner's or a tunnel's having led back here, asked from this computer.
   repeated string led_here = 14;
+  BackupHealth backups = 18;  // 15 to 17 are the live numbers and health
+}
+
+// Where the backups are kept, in terms of the disk the data is on.
+enum BackupPlace {
+  BACKUP_PLACE_SAME_DISK = 0;
+  BACKUP_PLACE_OTHER_DISK = 1;
+  BACKUP_PLACE_MISSING = 2;  // the folder chosen is not there, say because its disk is unplugged
+}
+message BackupHealth {
+  BackupPlace place = 1;
+  string folder = 2;
+  bool kit_saved = 3;        // or encryption is off, and there is no key to save
+  int64 last_at = 4;         // 0: there is no backup
+}
+// What opens the backups and how to use it, as text for a file. A secret.
+message BackupKit { string text = 1; }
+// What a backup says about itself, as `oniontato-server inspect` prints it.
+message BackupInfo {
+  int64 at = 1;
+  uint32 schema = 2;
+  string version = 3;
+  repeated string orgs = 4;
 }
 
 // A way in that the server itself runs a program for.

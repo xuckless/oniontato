@@ -34,7 +34,12 @@ message Conversation {
   repeated uint64 pinned_seqs = 15;  // newest pin first
 }
 message ListConversations {}
-message Conversations { repeated Conversation conversations = 1; }  // joined ones and public channels
+message Conversations {
+  repeated Conversation conversations = 1;  // joined ones and public channels
+  // Those this member was taken out of, or left, or that were deleted: only these say a copy may go. One that is in
+  // neither list is one the server does not know, and the app keeps what it has.
+  repeated bytes removed_ids = 2;
+}
 message CreateConversation {
   ConversationKind kind = 1;
   Protection protection = 2;

@@ -69,6 +69,9 @@ message Session {
   repeated Setting policy = 5;
   ServerKeeps keeps = 6;
   repeated string addresses = 7;  // origins this server is reached at from outside, best first; never this computer only
+  // 0 until the server's data came back from a backup. Then every event and message since has a number above this, and
+  // a group made while it was another is dead: nothing is sent under it.
+  uint64 restore_floor = 8;
 }
 message Addresses { repeated string addresses = 1; }  // push: where the server is reached has changed
 // How long the server keeps what no org setting governs, so that members can see it. Hours.
@@ -182,7 +185,10 @@ message LinkOffer { bytes link_id = 1; DeviceCert device = 2; SealedBox bundle =
 message LinkOffered { bytes link_id = 1; SealedBox bundle = 2; }                      // push to the new device
 
 // MLS KeyPackages (RFC 9420), each claimed once.
-message UploadKeyPackages { repeated bytes key_packages = 1; }  // at most 100, 16 KiB each. Reply: KeyPackageCount
+message UploadKeyPackages {
+  repeated bytes key_packages = 1;
+  bool replace = 2;  // drop the ones held for this device: some may be used up, after a restore
+}  // at most 100, 16 KiB each. Reply: KeyPackageCount
 message KeyPackageCount { uint32 count = 1; }
 message ClaimKeyPackages { bytes conversation_id = 1; repeated bytes device_ids = 2; }
 message ClaimedKeyPackages {

@@ -3,18 +3,26 @@
 //!
 //! A backup is `MAGIC, sealed (0 or 1), 16 random bytes`, then blocks of `last (0 or 1), length, body`. A sealed body is
 //! a nonce and XChaCha20-Poly1305 bound to the header, the block's number and `last`, so that no block can be changed,
-//! moved, dropped or taken from another backup. The blocks' contents are entries of `path length, path, size, bytes`.
+//! moved, dropped or taken from another backup. The blocks' contents are entries of `path length, path, size, bytes`;
+//! the first says what the backup is of.
+//!
+//! A folder the owner chose holds [`MARKER`]: without it the folder is taken to be missing, so that nothing is written
+//! into the empty place an unplugged disk leaves behind.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::PoisonError;
 
 use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{KeyInit, XChaCha20Poly1305, XNonce};
-use oniontato_admin_api::BackupRow;
+use oniontato_admin_api::prost::Message as _;
+use oniontato_admin_api::{BackupHealth, BackupInfo, BackupPlace, BackupRow};
+use rusqlite::{OptionalExtension, params};
+use sha2::{Digest, Sha256};
 
-use crate::app::{App, hex, random, secret_file, unhex};
-use crate::{Error, db};
+use crate::app::{App, hex, random, secret_file, system_ms, unhex};
+use crate::{Db, Error, db, disk, reach};
 
 const PREFIX: &str = "oniontato-";
 const SUFFIX: &str = ".backup";
@@ -27,6 +35,13 @@ const SEALING: usize = NONCE + 16;
 const DATABASE: &str = "oniontato.db";
 const SETTINGS: &str = "server.json";
 const KEY_FILE: &str = "backup.key";
+const MANIFEST: &str = "manifest";
+const MARKER: &str = "oniontato-backups-here";
+/// The line of the emergency kit that holds the key.
+const KIT_KEY: &str = "Backup key:";
+/// How old a key package a restore keeps may be, and how many of a device's.
+const PACKAGE_MS: i64 = 60 * oniontato_policy::DAY_MS;
+const PACKAGES_KEPT: i64 = 5;
 /// Jumped over on a restore: clients remember numbers that the server gave out after the backup was made.
 const RESTORE_GAP: i64 = 1 << 32;
 
@@ -35,16 +50,133 @@ pub fn key(data_dir: &Path) -> Result<[u8; 32], Error> {
     read_key(&secret_file(&data_dir.join(KEY_FILE))?)
 }
 
-/// A key as `backup-key` prints it.
+/// A key as `backup-key` prints it, or the emergency kit that holds one.
 pub fn read_key(text: &str) -> Result<[u8; 32], Error> {
-    unhex(text.trim()).ok_or_else(|| Error::bad_request("That is not a backup key."))
+    let key = text
+        .lines()
+        .find_map(|line| line.trim().strip_prefix(KIT_KEY))
+        .unwrap_or(text);
+    unhex(key.trim())
+        .ok_or_else(|| Error::bad_request("That is not a backup key or emergency kit."))
+}
+
+fn chosen(app: &App) -> Option<PathBuf> {
+    let chosen = app
+        .backup_folder
+        .read()
+        .unwrap_or_else(PoisonError::into_inner);
+    chosen.as_ref().map(PathBuf::from)
 }
 
 fn folder(app: &App) -> PathBuf {
-    match &app.cfg.backup_folder {
-        Some(folder) => PathBuf::from(folder),
-        None => Path::new(&app.cfg.data_dir).join("backups"),
+    chosen(app).unwrap_or_else(|| Path::new(&app.cfg.data_dir).join("backups"))
+}
+
+/// Marks `folder` as the one chosen, making it if need be. Only when the owner chooses it.
+fn claim(folder: &Path) -> Result<(), Error> {
+    let made = std::fs::create_dir_all(folder).and_then(|()| File::create(folder.join(MARKER)));
+    made.map(drop)
+        .map_err(|e| Error::bad_request(format!("Backups can't be written to that folder: {e}")))
+}
+
+/// Keeps backups in `chosen` from now on.
+pub(crate) fn choose(app: &App, chosen: Option<String>) -> Result<(), Error> {
+    if let Some(folder) = &chosen {
+        claim(Path::new(folder))?;
     }
+    *app.backup_folder
+        .write()
+        .unwrap_or_else(PoisonError::into_inner) = chosen;
+    Ok(())
+}
+
+fn missing(folder: &Path) -> Error {
+    Error::bad_request(format!(
+        "The backup folder {} is missing. Plug its disk in, or choose another folder. (If this is the right folder, \
+         make an empty file in it named {MARKER}.)",
+        folder.display()
+    ))
+}
+
+fn place(app: &App) -> BackupPlace {
+    match chosen(app) {
+        Some(folder) if !folder.join(MARKER).is_file() => BackupPlace::Missing,
+        Some(folder) if !disk::shared(&folder, Path::new(&app.cfg.data_dir)) => {
+            BackupPlace::OtherDisk
+        }
+        _ => BackupPlace::SameDisk,
+    }
+}
+
+/// What the overview and the Backups page show.
+pub(crate) async fn health(app: &App) -> Result<BackupHealth, Error> {
+    let kept = app
+        .db
+        .read(|c| {
+            let saved: Option<Vec<u8>> = c
+                .query_row("SELECT value FROM meta WHERE key = 'kit_saved'", [], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            Ok(saved)
+        })
+        .await?;
+    let kit_saved = !app.cfg.backup_encrypted
+        || kept.is_some_and(|kept| {
+            key(Path::new(&app.cfg.data_dir))
+                .is_ok_and(|key| kept == Sha256::digest(key).as_slice())
+        });
+    Ok(BackupHealth {
+        place: place(app) as i32,
+        folder: folder(app).to_string_lossy().into_owned(),
+        kit_saved,
+        last_at: list(app).await?.first().map_or(0, |last| last.at),
+    })
+}
+
+/// The emergency kit: a secret, never logged.
+pub(crate) fn kit(app: &App) -> Result<String, Error> {
+    let key = hex(&key(Path::new(&app.cfg.data_dir))?);
+    let addresses = match reach::addresses(app).join(", ") {
+        none if none.is_empty() => "none yet".to_owned(),
+        some => some,
+    };
+    Ok(format!(
+        "Oniontato emergency kit
+
+This file is a secret. Whoever has it can read your server's backups. Keep it away from the
+server's computer: on a USB stick, in a password manager, or printed.
+
+{KIT_KEY} {key}
+
+Server address: {addresses}
+Backups are kept in: {}
+
+To restore on any computer:
+1. Get a backup file (its name ends in {SUFFIX}).
+2. Install the Oniontato dashboard. On its first screen choose \"Restore from a backup\",
+   then the backup file, then this file.
+Without the dashboard:
+   oniontato-server restore BACKUP --key THIS_FILE --data-dir AN_EMPTY_FOLDER
+
+A backup brings back the server as it was when it was made. What changed since is not in it.
+",
+        folder(app).display()
+    ))
+}
+
+/// Remembers that the kit of the key in use was saved.
+pub(crate) async fn kit_saved(app: &App) -> Result<(), Error> {
+    let print = Sha256::digest(key(Path::new(&app.cfg.data_dir))?).to_vec();
+    app.db
+        .write(move |c| {
+            c.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('kit_saved', ?1)",
+                [print],
+            )?;
+            Ok(())
+        })
+        .await
 }
 
 /// The bytes in a file or folder. What can't be read counts as nothing.
@@ -140,13 +272,17 @@ impl<W: Write> Sealer<W> {
     }
 
     /// One file of the server, by its path in the data folder.
-    fn entry(&mut self, name: &str, path: &Path) -> Result<(), Error> {
+    fn file(&mut self, name: &str, path: &Path) -> Result<(), Error> {
         let file = File::open(path)?;
         let size = file.metadata()?.len();
+        self.entry(name, size, file)
+    }
+
+    fn entry(&mut self, name: &str, size: u64, from: impl Read) -> Result<(), Error> {
         self.write_all(&(name.len() as u16).to_be_bytes())?;
         self.write_all(name.as_bytes())?;
         self.write_all(&size.to_be_bytes())?;
-        if io::copy(&mut file.take(size), self)? != size {
+        if io::copy(&mut from.take(size), self)? != size {
             return Err(Error::internal("a file changed while it was backed up"));
         }
         Ok(())
@@ -255,68 +391,227 @@ fn expected(name: &str) -> bool {
     }
 }
 
-/// Writes every entry of a backup under `into`, then readies the database for clients that have seen later times.
-fn unpack(mut from: impl Read, into: &Path) -> Result<(), Error> {
-    std::fs::create_dir_all(into.join("blobs"))?;
+/// Reads every entry of a backup, giving each to `take`, which reads all of it.
+fn entries(
+    mut from: impl Read,
+    mut take: impl FnMut(&str, &mut dyn Read) -> Result<u64, Error>,
+) -> Result<(), Error> {
     loop {
         let mut len = [0; 2];
         if from.read(&mut len[..1])? == 0 {
-            break;
+            return Ok(());
         }
         from.read_exact(&mut len[1..])?;
         let mut name = vec![0; usize::from(u16::from_be_bytes(len))];
         from.read_exact(&mut name)?;
         let name = String::from_utf8(name)
             .ok()
-            .filter(|name| expected(name))
+            .filter(|name| name == MANIFEST || expected(name))
             .ok_or_else(|| damaged("the backup holds something unexpected"))?;
         let mut size = [0; 8];
         from.read_exact(&mut size)?;
         let size = u64::from_be_bytes(size);
-        let path = into.join(name);
-        std::fs::create_dir_all(path.parent().unwrap_or(into))?;
-        if io::copy(&mut (&mut from).take(size), &mut private(&path)?)? != size {
+        if take(&name, &mut (&mut from).take(size))? != size {
             return Err(damaged("the backup is cut short").into());
         }
     }
-    let db = rusqlite::Connection::open(into.join(DATABASE))?;
+}
+
+fn open(backup: &Path, key: Option<[u8; 32]>) -> Result<Opener<io::BufReader<File>>, Error> {
+    Opener::new(io::BufReader::new(File::open(backup)?), key)
+}
+
+/// What a backup is of, after reading and checking all of it. Nothing is written.
+pub fn inspect(backup: &Path, key: Option<[u8; 32]>) -> Result<BackupInfo, Error> {
+    let mut info = BackupInfo::default();
+    entries(open(backup, key)?, |name, from| {
+        if name != MANIFEST {
+            return Ok(io::copy(from, &mut io::sink())?);
+        }
+        let mut bytes = Vec::new();
+        from.read_to_end(&mut bytes)?;
+        info =
+            BackupInfo::decode(bytes.as_slice()).map_err(|_| damaged("the backup is damaged"))?;
+        Ok(bytes.len() as u64)
+    })?;
+    if i64::from(info.schema) > db::STEPS[db::STEPS.len() - 1].0 {
+        return Err(Error::bad_request(
+            "This backup was made by a newer server. Update this one first; nothing was changed.",
+        ));
+    }
+    Ok(info)
+}
+
+/// What a data folder is restored over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Occupied {
+    /// Only an empty folder will do.
+    Refuse,
+    /// What is there is kept, under a dated name beside it.
+    PutAside,
+}
+
+/// Writes every entry of a backup under `into`, then readies the database for clients that have seen later times.
+fn unpack(from: impl Read, into: &Path) -> Result<(), Error> {
+    std::fs::create_dir_all(into.join("blobs"))?;
+    entries(from, |name, from| {
+        if name == MANIFEST {
+            return Ok(io::copy(from, &mut io::sink())?);
+        }
+        let path = into.join(name);
+        std::fs::create_dir_all(path.parent().unwrap_or(into))?;
+        Ok(io::copy(from, &mut private(&path)?)?)
+    })?;
+    roll_back(&into.join(DATABASE))
+}
+
+/// What a server that goes back in time has to do for clients that did not.
+fn roll_back(database: &Path) -> Result<(), Error> {
+    let mut db = rusqlite::Connection::open(database)?;
+    db.execute_batch("PRAGMA foreign_keys = OFF")?;
+    oniontato_schema::migrate(&mut db, &db::STEPS)?;
     db.execute(
         "INSERT INTO sqlite_sequence (name, seq) SELECT 'mailbox', 0
          WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'mailbox')",
         [],
     )?;
-    for jump in [
-        "UPDATE sqlite_sequence SET seq = seq + ?1 WHERE name = 'mailbox'",
-        "UPDATE conversations SET last_seq = last_seq + ?1",
+    // Past everything given out since the backup, also after restoring it a second time: the clock only moves on.
+    let now = system_ms();
+    let floor: i64 = db.query_row(
+        "UPDATE sqlite_sequence SET seq = max(seq + ?1, ?2) WHERE name = 'mailbox' RETURNING seq",
+        [RESTORE_GAP, now << 20],
+        |row| row.get(0),
+    )?;
+    db.execute(
+        "UPDATE conversations SET last_seq = max(last_seq + ?1, ?2), epoch = 0",
+        [RESTORE_GAP, now << 20],
+    )?;
+    db.execute(
+        "INSERT OR REPLACE INTO meta (key, value) VALUES ('restore_floor', ?1)",
+        [floor],
+    )?;
+    db.execute(
+        "UPDATE invites SET revoked_at = ?1 WHERE revoked_at IS NULL",
+        params![now],
+    )?;
+    // Of the key packages, the ones handed out since the backup are used up, and one past its life would spoil the
+    // whole commit it is in. The newest few are the likeliest to be good: they let a member who isn't back yet into
+    // the new groups. Each app swaps its own for fresh ones when it signs in.
+    db.execute(
+        "DELETE FROM key_packages WHERE id NOT IN (SELECT id FROM
+         (SELECT id, row_number() OVER (PARTITION BY device_id ORDER BY id DESC) AS place FROM key_packages
+          WHERE claimed_conversation IS NULL AND created_at >= ?1) WHERE place <= ?2)",
+        [now - PACKAGE_MS, PACKAGES_KEPT],
+    )?;
+    for forget in [
+        // Signed out since, or not: every device proves itself again.
+        "DELETE FROM sessions",
+        // The groups start over (`epoch = 0` above); no commit of an old one is answered for.
+        "DELETE FROM commits",
+        "DELETE FROM lost_devices",
+        // Said before the backup, they could be untrue again by now. What is not listed is kept, not deleted.
+        "DELETE FROM removals",
     ] {
-        db.execute(jump, [RESTORE_GAP])?;
+        db.execute(forget, [])?;
     }
     Ok(())
 }
 
-/// Puts a backup into the empty folder `data_dir`. The server must not be running on that folder.
-pub fn restore(backup: &Path, key: Option<[u8; 32]>, data_dir: &Path) -> Result<(), Error> {
-    std::fs::create_dir_all(data_dir)?;
-    if std::fs::read_dir(data_dir)?.next().is_some() {
-        return Err(Error::bad_request("Restore into an empty folder."));
+/// See `Session.restore_floor`.
+pub(crate) async fn restore_floor(db: &Db) -> Result<u64, Error> {
+    db.read(|c| {
+        let floor: Option<i64> = c
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'restore_floor'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(floor.unwrap_or(0).cast_unsigned())
+    })
+    .await
+}
+
+/// `path` with `suffix` on its last name.
+fn beside(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.components().as_path().as_os_str().to_owned();
+    name.push(suffix);
+    name.into()
+}
+
+/// Puts a backup into the folder `data_dir`; returns where what was there went. The server must not run on it.
+/// Nothing is touched until all of the backup has been read and checked.
+pub fn restore(
+    backup: &Path,
+    key: Option<[u8; 32]>,
+    data_dir: &Path,
+    occupied: Occupied,
+) -> Result<Option<PathBuf>, Error> {
+    let taken = match std::fs::read_dir(data_dir) {
+        Ok(mut entries) => entries.next().is_some(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e.into()),
+    };
+    if taken && occupied == Occupied::Refuse {
+        return Err(Error::bad_request(
+            "Restore into an empty folder, or put what is there aside with --put-aside.",
+        ));
     }
-    let from = Opener::new(io::BufReader::new(File::open(backup)?), key)?;
-    // Built beside its place and moved in once all of it has been read and checked.
-    let staging = data_dir.join("restoring");
-    if let Err(error) = unpack(from, &staging) {
+    if oniontato_schema::in_use(&data_dir.join(DATABASE)) {
+        return Err(Error::bad_request(
+            "A server is running on that folder. Stop it first.",
+        ));
+    }
+    inspect(backup, key)?;
+    // Built beside its place, or inside it when it is empty, where it may be a disk of its own.
+    let staging = match taken {
+        true => beside(data_dir, ".restoring"),
+        false => data_dir.join("restoring"),
+    };
+    // Only a restore that was cut off leaves one.
+    match std::fs::remove_dir_all(&staging) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
+    }
+    // From here on the file stays open: it may be inside the folder that is about to move.
+    let built = open(backup, key)
+        .and_then(|from| unpack(from, &staging))
+        .and_then(|()| {
+            // Backups made from here on open with the same key.
+            if let Some(key) = key {
+                private(&staging.join(KEY_FILE))?.write_all(hex(&key).as_bytes())?;
+            }
+            Ok(())
+        });
+    if let Err(error) = built {
         std::fs::remove_dir_all(&staging)?;
         return Err(error);
     }
-    for entry in std::fs::read_dir(&staging)? {
-        let entry = entry?;
-        std::fs::rename(entry.path(), data_dir.join(entry.file_name()))?;
+    if !taken {
+        // The database last: until it is there, this is no server.
+        let mut names: Vec<_> = std::fs::read_dir(&staging)?
+            .map(|entry| Ok(entry?.file_name()))
+            .collect::<io::Result<_>>()?;
+        names.sort_by_key(|name| name == DATABASE);
+        for name in names {
+            std::fs::rename(staging.join(&name), data_dir.join(&name))?;
+        }
+        std::fs::remove_dir(staging)?;
+        return Ok(None);
     }
-    std::fs::remove_dir(staging)?;
-    // Backups made from here on open with the same key.
-    if let Some(key) = key {
-        private(&data_dir.join(KEY_FILE))?.write_all(hex(&key).as_bytes())?;
+    let date = jiff::Timestamp::from_millisecond(system_ms())
+        .map_err(Error::internal)?
+        .to_zoned_datetime(jiff::tz::TimeZone::system())
+        .strftime("-before-restore-%Y-%m-%d-%H%M%S")
+        .to_string();
+    let aside = beside(data_dir, &date);
+    std::fs::rename(data_dir, &aside)?;
+    if let Err(error) = std::fs::rename(&staging, data_dir) {
+        std::fs::rename(&aside, data_dir)?;
+        std::fs::remove_dir_all(&staging)?;
+        return Err(error.into());
     }
-    Ok(())
+    Ok(Some(aside))
 }
 
 /// Finished backups, newest first.
@@ -358,14 +653,17 @@ fn pack(
     data_dir: &Path,
     blobs: &Path,
     database: &Path,
+    info: &BackupInfo,
     key: Option<[u8; 32]>,
     into: &Path,
 ) -> Result<(), Error> {
     let mut out = Sealer::new(io::BufWriter::new(private(into)?), key)?;
-    out.entry(DATABASE, database)?;
+    let info = info.encode_to_vec();
+    out.entry(MANIFEST, info.len() as u64, info.as_slice())?;
+    out.file(DATABASE, database)?;
     let settings = data_dir.join(SETTINGS);
     if settings.exists() {
-        out.entry(SETTINGS, &settings)?;
+        out.file(SETTINGS, &settings)?;
     }
     for folder in std::fs::read_dir(blobs)? {
         let folder = folder?;
@@ -382,7 +680,7 @@ fn pack(
             );
             // Parts still being written have other names.
             if expected(&name) && chunk.path().exists() {
-                out.entry(&name, &chunk.path())?;
+                out.file(&name, &chunk.path())?;
             }
         }
     }
@@ -397,7 +695,11 @@ pub async fn run(app: &App) -> Result<BackupRow, Error> {
     let data_dir = PathBuf::from(&app.cfg.data_dir);
     let at = app.now();
     let file = format!("{PREFIX}{at}{SUFFIX}");
-    std::fs::create_dir_all(&folder)?;
+    // One the owner chose is never made again: its disk may be unplugged.
+    match place(app) {
+        BackupPlace::Missing => return Err(missing(&folder)),
+        BackupPlace::SameDisk | BackupPlace::OtherDisk => std::fs::create_dir_all(&folder)?,
+    }
     let key = app
         .cfg
         .backup_encrypted
@@ -406,18 +708,29 @@ pub async fn run(app: &App) -> Result<BackupRow, Error> {
     // The plain copy of the database stays in the data folder, never where backups go.
     let database = data_dir.join(format!("backup-{}.db", hex(&random::<8>()?)));
     let copy = database.to_string_lossy().into_owned();
-    app.db
+    let orgs = app
+        .db
         .read(move |c| {
             c.execute("VACUUM INTO ?1", [copy])?;
-            Ok(())
+            let orgs = c
+                .prepare("SELECT name FROM orgs ORDER BY name")?
+                .query_map([], |row| row.get(0))?
+                .collect::<Result<Vec<String>, _>>()?;
+            Ok(orgs)
         })
         .await?;
+    let info = BackupInfo {
+        at,
+        schema: db::STEPS[db::STEPS.len() - 1].0 as u32,
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+        orgs,
+    };
     let blobs = app.blobs.clone();
     let keep = app.cfg.backup_keep.max(1) as usize;
     tokio::task::spawn_blocking(move || {
         let partial = folder.join(format!("{file}.partial"));
         let done = folder.join(&file);
-        let packed = pack(&data_dir, &blobs, &database, key, &partial);
+        let packed = pack(&data_dir, &blobs, &database, &info, key, &partial);
         std::fs::remove_file(&database)?;
         if let Err(error) = packed {
             // It may not have been made.

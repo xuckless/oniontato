@@ -821,7 +821,7 @@ async fn push(ctx: &Arc<Ctx>, body: server_frame::Body) -> Result<(), Error> {
             // It may show or hide who is online.
             conversations::fetch_members(ctx).await
         }
-        B::KeyPackageCount(left) => join::key_packages(ctx, left.count).await,
+        B::KeyPackageCount(left) => join::key_packages(ctx, left.count, false).await,
         B::Addresses(moved) => join::moved(ctx, &moved.addresses),
         B::Typing(typing) => {
             let ids = Id::from_slice(&typing.conversation_id).zip(Id::from_slice(&typing.user_id));

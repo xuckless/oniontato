@@ -67,6 +67,7 @@ fn seen() -> Seen {
             active_calls: 0,
             storage_used: 0,
             disk_free: 0,
+            backups: None,
             tunnel: None,
             led_here: Vec::new(),
         },

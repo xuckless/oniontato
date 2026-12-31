@@ -27,6 +27,7 @@ env_logger.workspace = true
 fs2.workspace = true
 futures.workspace = true
 getrandom.workspace = true
+jiff.workspace = true
 log.workspace = true
 prost.workspace = true
 reqwest.workspace = true

@@ -11,7 +11,7 @@ use crate::{
     Id,
     action::OrgAction,
     client,
-    conversations::{self, Chat},
+    conversations::{self, Chat, Standing},
     ctx::{Ctx, Due, Error, now, random, reply},
     db::{Row, Table},
     event::Change,
@@ -747,10 +747,8 @@ async fn deliver(
         }
         // Waits in the outbox until someone adds this device, and while a commit of ours has no answer.
         let settled = ctx.db.read(Table::Commits, &conversation.0)?.is_none();
-        let Some(epoch) = ctx
-            .core()
-            .epoch(conversation.0)
-            .filter(|e| settled && *e > 0)
+        let Some(epoch) =
+            conversations::group_epoch(ctx, conversation).filter(|e| settled && *e > 0)
         else {
             return Ok(None);
         };
@@ -963,6 +961,7 @@ async fn incoming(ctx: &Ctx, event: protocol::Event, source: Source) -> Result<(
         }
         event::Body::MlsWelcome(bytes) => {
             listed(ctx, conversation, |core| core.join(&bytes, conversation.0)).await?;
+            conversations::made_group(ctx, conversation, Some(event.event_id))?;
             // No longer waiting for keys.
             if let Ok(chat) = Chat::load(&ctx.db, conversation) {
                 chat.save(ctx, conversation)?;
@@ -1060,8 +1059,10 @@ async fn older(
     let before = oldest.map_or(i64::MAX, |(sent_at, _)| sent_at.saturating_add(1));
     let (mut messages, mut more) = page(ctx, conversation, before)?;
     let mut failed = None;
+    let chat = Chat::load(&ctx.db, conversation)?;
     if messages.len() < PAGE
-        && Chat::load(&ctx.db, conversation)?.server_readable()
+        && chat.server_readable()
+        && chat.standing == Standing::Listed
         && ctx.conn.online()
     {
         match history(

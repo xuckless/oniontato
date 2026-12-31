@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use oniontato_admin_api::EXIT_WONT_START;
+use oniontato_server::backup::Occupied;
 use oniontato_server::config::Config;
 use oniontato_server::{App, Error, admin, backup, calls, jobs, reach, turn};
 
@@ -24,6 +25,22 @@ struct Cli {
     command: Option<Command>,
 }
 
+#[derive(Clone, clap::Args)]
+struct From {
+    /// The backup file.
+    backup: PathBuf,
+    /// The backup key or emergency kit, as a file, if the backup is encrypted.
+    #[arg(long)]
+    key: Option<PathBuf>,
+}
+
+impl From {
+    fn key(&self) -> Result<Option<[u8; 32]>, Error> {
+        let text = self.key.as_ref().map(std::fs::read_to_string).transpose()?;
+        text.map(|text| backup::read_key(&text)).transpose()
+    }
+}
+
 #[derive(Clone, Subcommand)]
 enum Command {
     /// Run the server (the default).
@@ -39,13 +56,18 @@ enum Command {
     Backup,
     /// Print the key that opens encrypted backups. Keep a copy away from this computer.
     BackupKey,
-    /// Put a backup into an empty data folder (--data-dir).
+    /// Put a backup into a data folder (--data-dir).
     Restore {
-        /// The backup file.
-        backup: PathBuf,
-        /// A file holding the backup key, if the backup is encrypted.
+        #[command(flatten)]
+        from: From,
+        /// Keep what is in the data folder under a dated name beside it, and restore in its place.
         #[arg(long)]
-        key: Option<PathBuf>,
+        put_aside: bool,
+    },
+    /// Check a backup and say what it holds, without writing anything.
+    Inspect {
+        #[command(flatten)]
+        from: From,
     },
 }
 
@@ -121,17 +143,28 @@ async fn main() -> ExitCode {
 
 async fn run() -> Result<(), Error> {
     let cli = Cli::parse();
-    std::fs::create_dir_all(&cli.data_dir)?;
-    // Before anything is written into the folder: it has to be empty.
-    if let Some(Command::Restore { backup, key }) = &cli.command {
-        let key = key
-            .as_ref()
-            .map(|file| backup::read_key(&std::fs::read_to_string(file)?))
-            .transpose()?;
-        backup::restore(backup, key, &cli.data_dir)?;
-        println!("Restored. Start the server with the same --data-dir.");
-        return Ok(());
+    // Before anything is written into the data folder.
+    match &cli.command {
+        Some(Command::Restore { from, put_aside }) => {
+            let occupied = match put_aside {
+                true => Occupied::PutAside,
+                false => Occupied::Refuse,
+            };
+            let aside = backup::restore(&from.backup, from.key()?, &cli.data_dir, occupied)?;
+            if let Some(aside) = aside {
+                println!("What was there is kept in {}.", aside.display());
+            }
+            println!("Restored. Start the server with the same --data-dir.");
+            return Ok(());
+        }
+        Some(Command::Inspect { from }) => {
+            let info = backup::inspect(&from.backup, from.key()?)?;
+            println!("{}", serde_json::to_string(&info).map_err(Error::internal)?);
+            return Ok(());
+        }
+        _ => {}
     }
+    std::fs::create_dir_all(&cli.data_dir)?;
     let config = Config::load(&cli.data_dir)?;
     env_logger::Builder::new()
         .filter_level(
@@ -152,7 +185,7 @@ async fn run() -> Result<(), Error> {
             println!("{}", oniontato_server::app::hex(&key));
         }
         // Done above.
-        Command::Restore { .. } => {}
+        Command::Restore { .. } | Command::Inspect { .. } => {}
         Command::Backup => {
             let app = App::open(config, &cli.data_dir).await?;
             println!("{}", backup::run(&app).await?.file);

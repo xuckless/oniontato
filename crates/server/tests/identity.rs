@@ -1312,6 +1312,7 @@ async fn a_removed_device_is_out_at_once() {
         session.token
     };
     let upload = protocol::UploadKeyPackages {
+        replace: false,
         key_packages: vec![b"package".to_vec().into()],
     };
     done(sock.call(Ask::UploadKeyPackages(upload)).await);
@@ -1361,6 +1362,7 @@ async fn key_packages_are_pooled_within_limits_and_claimed_once() {
     let upload = |packages: Vec<Vec<u8>>| {
         Ask::UploadKeyPackages(protocol::UploadKeyPackages {
             key_packages: packages.into_iter().map(Into::into).collect(),
+            replace: false,
         })
     };
     for (name, packages, expected) in [

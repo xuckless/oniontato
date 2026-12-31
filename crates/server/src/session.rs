@@ -205,6 +205,7 @@ impl Issued {
             policy: self.policy.to_wire(),
             keeps: Some(jobs::keeps(&app.cfg)),
             addresses: crate::reach::shareable(app),
+            restore_floor: app.restore_floor,
         };
         Entry::SignedIn(Box::new(self.signed), Box::new(reply))
     }

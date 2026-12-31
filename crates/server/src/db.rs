@@ -14,13 +14,16 @@ use crate::Error;
 use crate::app::system_ms;
 
 /// The schema, one step for each version of it. Released steps never change: add one.
-pub const STEPS: [(i64, &str); 1] = [(
-    1,
-    concat!(
-        include_str!("schema/base.sql"),
-        include_str!("schema/messaging.sql")
+pub const STEPS: [(i64, &str); 2] = [
+    (
+        1,
+        concat!(
+            include_str!("schema/base.sql"),
+            include_str!("schema/messaging.sql")
+        ),
     ),
-)];
+    (2, include_str!("schema/removals.sql")),
+];
 /// Copies made before updates that stay, and for how long at most.
 pub(crate) const COPIES: usize = 2;
 pub(crate) const COPIES_FOR_MS: i64 = 7 * DAY_MS;

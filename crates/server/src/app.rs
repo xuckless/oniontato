@@ -21,7 +21,7 @@ use crate::limits::{Limits, Rate};
 use crate::linking::Links;
 use crate::reach::Reachability;
 use crate::tickets::Tickets;
-use crate::{Db, Error, orgs};
+use crate::{Db, Error, backup, orgs};
 
 pub struct App {
     pub cfg: Config,
@@ -33,6 +33,10 @@ pub struct App {
     /// The folder of file chunks.
     pub blobs: PathBuf,
     pub started_at: i64,
+    /// See `Session.restore_floor`.
+    pub(crate) restore_floor: u64,
+    /// Where backups are kept, as last chosen; None: in the data folder.
+    pub(crate) backup_folder: RwLock<Option<String>>,
     /// The protocol versions spoken; tests of updates change it before anyone is served.
     pub versions: protocol::Versions,
     pub calls: Calls,
@@ -97,7 +101,11 @@ impl App {
         std::fs::create_dir_all(&blobs)?;
         let key = server_key(&db).await?;
         let tunnels = Tunnels::new(cfg.tunnel());
+        let restore_floor = backup::restore_floor(&db).await?;
+        let backup_folder = RwLock::new(cfg.backup_folder.clone());
         Ok(Arc::new(Self {
+            restore_floor,
+            backup_folder,
             cfg,
             db,
             key,

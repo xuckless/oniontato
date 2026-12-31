@@ -594,6 +594,7 @@ mod tests {
             active_calls: 0,
             storage_used: 0,
             disk_free: 0,
+            backups: None,
             tunnel: Some(TunnelStatus {
                 chosen: 0,
                 state: tunnel,

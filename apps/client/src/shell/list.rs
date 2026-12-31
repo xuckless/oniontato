@@ -63,6 +63,7 @@ fn summary(account: &Account, conversation: &Conversation) -> String {
     match conversation.membership {
         Membership::NotJoined => "Choose to join".into(),
         Membership::WaitingForKeys => "Waiting for keys".into(),
+        Membership::Gone => "No longer on the server".into(),
         Membership::Joined if !conversation.typing.is_empty() => "typing…".into(),
         Membership::Joined if !conversation.draft.is_empty() => {
             format!("Draft: {}", conversation.draft)

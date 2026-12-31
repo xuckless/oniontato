@@ -18,10 +18,10 @@ use axum::routing::{delete, get, post, put};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use oniontato_admin_api::{
-    ApiError, AuditLog, BackupKey, BackupRow, Backups, CONTENT_TYPE, ChannelRow, Channels,
-    CreatedInvite, CreatedOrg, DashboardAccess, InviteRow, Invites, MemberChange, MemberRow,
-    Members, NewChannel, NewInvite, NewOrg, OrgPatch, OrgSummary, Orgs, PATH, PolicyValues,
-    ServerConfig, Status, TunnelStatus, WayChoice,
+    ApiError, AuditLog, BackupKey, BackupKit, BackupRow, Backups, CONTENT_TYPE, ChannelRow,
+    Channels, CreatedInvite, CreatedOrg, DashboardAccess, InviteRow, Invites, MemberChange,
+    MemberRow, Members, NewChannel, NewInvite, NewOrg, OrgPatch, OrgSummary, Orgs, PATH,
+    PolicyValues, ServerConfig, Status, TunnelStatus, WayChoice,
 };
 use oniontato_policy::Policy;
 use oniontato_protocol::address::{self, Span};
@@ -203,6 +203,7 @@ pub fn routes(app: &Arc<App>) -> Router<Arc<App>> {
         .route("/orgs/{slug}/audit", get(list_audit))
         .route("/backups", get(list_backups).post(create_backup))
         .route("/backup-key", get(backup_key))
+        .route("/backup-kit", get(backup_kit).post(backup_kit_saved))
         .route_layer(middleware::from_fn_with_state(app.clone(), guard));
     Router::new().nest(PATH, api)
 }
@@ -255,6 +256,7 @@ async fn status(_: Owner, State(app): State<Arc<App>>) -> Answer<Status> {
         disk_free,
         tunnel: Some(reach::tunnel_status(&app)),
         led_here: reach::led_here(&app),
+        backups: Some(backup::health(&app).await?),
     }))
 }
 
@@ -278,7 +280,12 @@ async fn put_config(
     // The folder is where this file lives; it is not moved from here.
     config.data_dir.clone_from(&app.cfg.data_dir);
     // What runs a tunnel is a click of its own, and saving settings read before it must not undo it.
-    config.tunnel = Config::load(Path::new(&app.cfg.data_dir))?.0.tunnel;
+    let kept = Config::load(Path::new(&app.cfg.data_dir))?.0;
+    config.tunnel = kept.tunnel;
+    // A new backup folder is marked as the chosen one, and used at once.
+    if config.backup_folder != kept.backup_folder {
+        backup::choose(&app, config.backup_folder.clone())?;
+    }
     let config = Config(config);
     config.save()?;
     Ok(Proto(config.0))
@@ -467,6 +474,17 @@ async fn list_backups(_: Owner, State(app): State<Arc<App>>) -> Answer<Backups> 
 async fn backup_key(_: Owner, State(app): State<Arc<App>>) -> Answer<BackupKey> {
     let key = backup::key(Path::new(&app.cfg.data_dir))?;
     Ok(Proto(BackupKey { key: hex(&key) }))
+}
+
+async fn backup_kit(_: Owner, State(app): State<Arc<App>>) -> Answer<BackupKit> {
+    Ok(Proto(BackupKit {
+        text: backup::kit(&app)?,
+    }))
+}
+
+async fn backup_kit_saved(_: Owner, State(app): State<Arc<App>>) -> Answer<Ack> {
+    backup::kit_saved(&app).await?;
+    Ok(Proto(Ack {}))
 }
 
 async fn create_backup(_: Owner, State(app): State<Arc<App>>) -> Answer<BackupRow> {

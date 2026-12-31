@@ -57,7 +57,8 @@ To run the server without the dashboard: `cargo run -p oniontato-server -- --hel
 | `crates/protocol`, `crates/admin-api` | What goes over the network (Protobuf) |
 | `crates/policy` | [Org settings](docs/org-settings.md) |
 | `tests/e2e` | Tests with real servers and clients |
-| `app/`, `server/`, `protocol/` | The earlier Flutter and Zig version, until it is removed |
+
+The first version, in Flutter and Zig, is kept in the branch `archive/flutter`.
 
 The [design](docs/architecture-v2.md) explains why it is built this way. To help, read [CONTRIBUTING.md](CONTRIBUTING.md).
 

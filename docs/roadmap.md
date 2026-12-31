@@ -17,7 +17,7 @@ Small throwaway programs, before any porting.
 - Port the protocol, crypto core, accounts, devices and linking, with the tests that exist today.
 - Built in from the start, even though used later: org ids, a server identity key, full addresses, protocol versions.
 - Licence files per part. Logo and theme.
-- Remove `app/` (Flutter) and the Zig server once their tests pass in Rust.
+- Remove `app/` (Flutter) and the Zig server. Done: they are in the branch `archive/flutter`.
 
 **Done when** two desktop apps can register, sign in and link against the Rust server, and no Dart or Zig is left.
 

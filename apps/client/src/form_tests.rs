@@ -1,12 +1,12 @@
-//! The org settings form keeps what is being typed, commits it on Enter or when the field is left, and follows the
-//! server where nothing is typed.
+//! Forms. The org settings keep what is being typed, commit it on Enter or when the field is left and follow the
+//! server where nothing is typed; selects work by key.
 
 use std::sync::Arc;
 
 use oniontato_client_core::{
-    Action,
+    Action, Id,
     action::OrgAction,
-    state::{AppState, OrgPage},
+    state::{AppState, OrgPage, Role},
 };
 use oniontato_policy::{Policy, Value, keys};
 use parallax::gpui::{self, TestAppContext};
@@ -130,4 +130,72 @@ fn new_values_from_the_org_take_neither_focus_nor_draft(cx: &mut TestAppContext)
     assert!(screen.says("77"), "{:#?}", screen.words());
     screen.click(TTL);
     assert_eq!(screen.taken(), []);
+}
+
+/// Every page scrolls, and a scroll view takes the arrow keys for itself unless a select claims them back. A
+/// select's list is painted, so a test chooses by key.
+#[gpui::test]
+fn a_select_on_a_page_is_worked_with_the_keys(cx: &mut TestAppContext) {
+    let policy = |key: &str, value: &str| {
+        let changes = vec![(key.to_owned(), Value::Text(value.into()))];
+        Action::Org(home(), OrgAction::ChangePolicy(changes))
+    };
+    let ana = Id([2; 16]);
+    let role = |role| Action::Org(home(), OrgAction::SetRole { member: ana, role });
+    let rows = [
+        (
+            OrgPage::OrgSettings,
+            "Who may invite",
+            "up",
+            policy(keys::JOINING_WHO_MAY_INVITE, "owner"),
+        ),
+        (
+            OrgPage::OrgSettings,
+            "Who may invite",
+            "end",
+            policy(keys::JOINING_WHO_MAY_INVITE, "everyone"),
+        ),
+        (OrgPage::Profile(ana), "Role", "up", role(Role::Moderator)),
+        (OrgPage::Profile(ana), "Role", "home", role(Role::Guest)),
+    ];
+    for (page, select, key, sent) in rows {
+        let mut screen = open(cx, at(page, |_| {}), WIDE);
+        screen.click(select);
+        screen.press(key);
+        screen.press("enter");
+        assert_eq!(screen.taken(), [sent], "{select} {key}");
+        screen.close();
+    }
+}
+
+/// The timers offered follow the org's limits, also while the panel is open.
+#[gpui::test]
+fn a_timer_is_the_one_its_label_says_after_the_limits_change(cx: &mut TestAppContext) {
+    let general = Id([10; 16]);
+    let chat = |shortest| {
+        at(OrgPage::Conversation(general), |a| {
+            let mut policy = Policy::default();
+            let value = Value::Number(shortest);
+            let set = policy.set(keys::MESSAGES_DISAPPEAR_MIN_MS, value);
+            assert_eq!(set, Ok(()));
+            a.policy = Arc::new(policy);
+        })
+    };
+    let mut screen = open(cx, chat(60_000), WIDE);
+    screen.click("Details");
+    screen.show(chat(3_600_000));
+    screen.draw();
+    screen.click("Messages vanish after");
+    // The last of what is offered now. A list left over from before has one row more, and its last means nothing.
+    for key in ["end", "enter"] {
+        screen.press(key);
+    }
+    let sent = OrgAction::UpdateConversation {
+        conversation: general,
+        name: None,
+        topic: None,
+        announcement: None,
+        disappear_after_ms: Some(90 * 86_400_000),
+    };
+    assert_eq!(screen.taken(), [Action::Org(home(), sent)]);
 }

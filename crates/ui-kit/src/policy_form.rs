@@ -12,7 +12,7 @@ use parallax::{
     },
 };
 
-use crate::section_label;
+use crate::{choice, section_label};
 
 /// What a number counts, said after its label.
 const UNITS: &[(Unit, &str)] = &[
@@ -190,18 +190,20 @@ impl PolicyForm {
                 .into_any_element(),
             Kind::Choice(choices) => {
                 let current = self.values.text(key);
-                Select::new(
-                    key,
-                    choices.iter().position(|(value, _)| *value == current),
-                    choices.iter().map(|c| c.1),
-                )
-                .label(setting.label)
-                .on_change(
-                    cx.listener(move |this, chosen: &Option<usize>, window, cx| {
-                        if let Some((value, _)) = chosen.and_then(|at| choices.get(at)) {
-                            this.change(key, Value::Text((*value).to_owned()), window, cx);
-                        }
-                    }),
+                choice(
+                    Select::new(
+                        key,
+                        choices.iter().position(|(value, _)| *value == current),
+                        choices.iter().map(|c| c.1),
+                    )
+                    .label(setting.label)
+                    .on_change(cx.listener(
+                        move |this, chosen: &Option<usize>, window, cx| {
+                            if let Some((value, _)) = chosen.and_then(|at| choices.get(at)) {
+                                this.change(key, Value::Text((*value).to_owned()), window, cx);
+                            }
+                        },
+                    )),
                 )
                 .into_any_element()
             }

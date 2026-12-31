@@ -5,6 +5,7 @@ use oniontato_client_core::{
     state::{Account, Conversation, ConversationKind},
 };
 use oniontato_policy::keys;
+use oniontato_ui_kit::choice;
 use oniontato_ui_kit::section_label;
 use parallax::{
     prelude::*,
@@ -132,21 +133,26 @@ impl ConversationPane {
                 .iter()
                 .position(|(_, ms)| *ms == conversation.disappear_after_ms);
             let choices = timers.clone();
-            Select::new("disappear", chosen, timers.iter().map(|timer| timer.0))
-                .label("Messages vanish after")
-                .on_change(move |picked, _, cx| {
-                    let mut action = action.clone();
-                    if let (
-                        OrgAction::UpdateConversation {
-                            disappear_after_ms, ..
-                        },
-                        Some((_, ms)),
-                    ) = (&mut action, picked.and_then(|at| choices.get(at)))
-                    {
-                        *disappear_after_ms = Some(*ms);
-                        send(id, action, cx);
-                    }
-                })
+            // The list reads its options when first shown, so other options must be another list.
+            let offered: Vec<_> = timers.iter().map(|timer| timer.1.to_string()).collect();
+            let list = SharedString::from(format!("disappear-{}", offered.join("-")));
+            choice(
+                Select::new(list, chosen, timers.iter().map(|timer| timer.0))
+                    .label("Messages vanish after")
+                    .on_change(move |picked, _, cx| {
+                        let mut action = action.clone();
+                        if let (
+                            OrgAction::UpdateConversation {
+                                disappear_after_ms, ..
+                            },
+                            Some((_, ms)),
+                        ) = (&mut action, picked.and_then(|at| choices.get(at)))
+                        {
+                            *disappear_after_ms = Some(*ms);
+                            send(id, action, cx);
+                        }
+                    }),
+            )
         });
         Some(
             div()

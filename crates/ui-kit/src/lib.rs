@@ -6,7 +6,7 @@ pub mod theme;
 mod widgets;
 
 pub use widgets::{
-    avatar, count_badge, empty_state, image_format, image_source, note, page_header, row,
+    avatar, choice, count_badge, empty_state, image_format, image_source, note, page_header, row,
     section_label,
 };
 

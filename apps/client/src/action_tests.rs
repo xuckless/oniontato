@@ -77,9 +77,8 @@ fn name(action: &Action) -> &'static str {
     }
 }
 
-/// Every name `name` can give, but the call window's (no test yet) and `SetRole`: the profile's "Role" select sends
-/// it, and the test kit could not open that select.
-const ALL: [&str; 44] = [
+/// Every name `name` can give, but the call window's (no test yet).
+const ALL: [&str; 45] = [
     "Go",
     "DismissNotice",
     "ChangeSettings",
@@ -114,6 +113,7 @@ const ALL: [&str; 44] = [
     "Download",
     "UpdateProfile",
     "SetVerified",
+    "SetRole",
     "Suspend",
     "Kick",
     "Ban",
@@ -275,6 +275,7 @@ fn every_action_has_a_control(cx: &mut TestAppContext) {
             vec![Click("Display name"), Type("!"), Click("Save name")],
         ),
         (ana(), vec![Click("Mark as verified")]),
+        (ana(), vec![Click("Role"), Press("home"), Press("enter")]),
         (ana(), vec![Click("Suspend")]),
         (ana(), vec![Click("Remove"), Over("Remove")]),
         (ana(), vec![Click("Ban"), Over("Ban")]),

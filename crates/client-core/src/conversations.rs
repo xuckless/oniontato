@@ -188,20 +188,25 @@ pub(crate) fn members_changed(ctx: &Ctx, members: &[protocol::Member]) -> Result
 }
 
 /// Members by id: people one shares a conversation with are answered whatever the directory shows.
-async fn fetch_these(ctx: &Ctx, user_ids: Vec<Bytes>) -> Result<Vec<protocol::Member>, Error> {
-    let list = protocol::ListMembers {
-        user_ids,
-        ..Default::default()
-    };
-    let members = reply!(
-        ctx.conn
-            .request(client_frame::Body::ListMembers(list))
-            .await?,
-        Members
-    )?
-    .members;
-    members_changed(ctx, &members)?;
-    Ok(members)
+async fn fetch_these(ctx: &Ctx, user_ids: &[Bytes]) -> Result<Vec<protocol::Member>, Error> {
+    let mut found = Vec::new();
+    // The server refuses more than 500 at once.
+    for ids in user_ids.chunks(MEMBERS_PAGE as usize) {
+        let list = protocol::ListMembers {
+            user_ids: ids.to_vec(),
+            ..Default::default()
+        };
+        let members = reply!(
+            ctx.conn
+                .request(client_frame::Body::ListMembers(list))
+                .await?,
+            Members
+        )?
+        .members;
+        members_changed(ctx, &members)?;
+        found.extend(members);
+    }
+    Ok(found)
 }
 
 /// Every member, page by page.
@@ -234,14 +239,12 @@ pub(crate) async fn fetch_members(ctx: &Ctx) -> Result<(), Error> {
         .map(|m| Bytes::from(m.id.0.to_vec()))
         .filter(|id| !here.contains(id))
         .collect();
-    for ids in known.chunks(MEMBERS_PAGE as usize) {
-        let found = fetch_these(ctx, ids.to_vec()).await?;
-        for id in ids
-            .iter()
-            .filter(|id| !found.iter().any(|m| m.user_id == **id))
-        {
-            member_removed(ctx, id)?;
-        }
+    let found = fetch_these(ctx, &known).await?;
+    for id in known
+        .iter()
+        .filter(|id| !found.iter().any(|m| m.user_id == **id))
+    {
+        member_removed(ctx, id)?;
     }
     Ok(())
 }
@@ -467,7 +470,7 @@ pub(crate) async fn devices(ctx: &Ctx, id: Id) -> Result<protocol::ConversationD
     }
     if !unknown.is_empty() {
         unknown.dedup();
-        fetch_these(ctx, unknown).await?;
+        fetch_these(ctx, &unknown).await?;
     }
     let mut listed = std::collections::BTreeSet::new();
     for device in &list.devices {

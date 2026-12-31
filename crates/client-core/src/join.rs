@@ -119,6 +119,51 @@ pub(crate) struct Newcomer {
     pub device_name: String,
 }
 
+/// An account that isn't finished leaves nothing on disk, also when the attempt is cancelled.
+pub(crate) struct Unfinished(Option<(PathBuf, AccountId)>);
+
+impl Unfinished {
+    pub(crate) fn new(dir: &Path, account: AccountId) -> Self {
+        Self(Some((dir.to_owned(), account)))
+    }
+
+    /// It is all there.
+    pub(crate) fn keep(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        if let Some((dir, account)) = self.0.take() {
+            remove(&dir, account);
+        }
+    }
+}
+
+/// Removes what a join or link that was stopped mid-way, by a crash, left behind: the databases that are in no list
+/// and never got as far as saying whose they are.
+pub(crate) fn sweep(dir: &Path, key: &[u8; 32], listed: &[AccountId]) -> Result<(), Error> {
+    for entry in std::fs::read_dir(dir)? {
+        let name = entry?.file_name();
+        let account = name
+            .to_str()
+            .and_then(|name| name.strip_suffix(".db"))
+            .filter(|hex| hex.len() == 32)
+            .and_then(|hex| u128::from_str_radix(hex, 16).ok())
+            .map(|id| AccountId(id.to_be_bytes()))
+            .filter(|account| !listed.contains(account));
+        if let Some(account) = account
+            && Db::open(&database(dir, account), key)?
+                .read(Table::Meta, b"account")?
+                .is_none()
+        {
+            remove(dir, account);
+        }
+    }
+    Ok(())
+}
+
 /// Registers and writes the new account to disk. On failure nothing stays behind.
 pub(crate) async fn register(
     dir: &Path,
@@ -126,63 +171,56 @@ pub(crate) async fn register(
     who: Newcomer,
 ) -> Result<AccountId, Error> {
     let account = AccountId(random()?);
-    let result = async {
-        let to = invite(&who.link)?;
-        let (db, mut core) = open(dir, key, account)?;
-        let mut greeted = net::greet(&to.addresses, &to.org, &to.server_key).await?;
-        let org_id = Id::from_slice(&greeted.challenge.org_id)
-            .ok_or(Error::Protocol)?
-            .0;
-        let new = core.create_account(org_id)?;
-        let device_id = new.device.device_id.to_vec();
-        let signature = core.sign_challenge(&greeted.challenge, &greeted.client_nonce)?;
-        let register = protocol::Register {
-            invite_code: to.code,
-            username: who.username.trim().to_lowercase(),
-            display_name: who.display_name.trim().to_owned(),
-            account_key: new.account_key.into(),
-            device: Some(new.device),
-            signature: signature.into(),
-            device_name: who.device_name,
-            platform: protocol::Platform::Desktop as i32,
-            ..Default::default()
-        };
-        let session = reply!(
-            greeted
-                .socket
-                .call(client_frame::Body::Register(register))
-                .await?,
-            Session
-        )?;
-        let me = session.me.ok_or(Error::Protocol)?;
-        let user_id = Id::from_slice(&me.user_id).ok_or(Error::Protocol)?.0;
-        core.set_account_info(&me.user_id, &me.username)?;
-        db.persist(&mut core)?;
-        conversations::keep_member(&db, &me)?;
-        let mut facts = Facts {
-            addresses: to.addresses,
-            org: to.org,
-            server_key: to.server_key.to_vec(),
-            user_id,
-            device_id,
-            token: session.token,
-            policy: protocol::Policy {
-                settings: session.policy,
-            }
-            .encode_to_vec(),
-            ..Facts::default()
-        };
-        facts.set_org(greeted.challenge.org.as_ref());
-        facts.save(&db)
-    }
-    .await;
-    match result {
-        Ok(()) => Ok(account),
-        Err(error) => {
-            remove(dir, account);
-            Err(error)
+    let to = invite(&who.link)?;
+    let mut unfinished = Unfinished::new(dir, account);
+    let (db, mut core) = open(dir, key, account)?;
+    let mut greeted = net::greet(&to.addresses, &to.org, &to.server_key).await?;
+    let org_id = Id::from_slice(&greeted.challenge.org_id)
+        .ok_or(Error::Protocol)?
+        .0;
+    let new = core.create_account(org_id)?;
+    let device_id = new.device.device_id.to_vec();
+    let signature = core.sign_challenge(&greeted.challenge, &greeted.client_nonce)?;
+    let register = protocol::Register {
+        invite_code: to.code,
+        username: who.username.trim().to_lowercase(),
+        display_name: who.display_name.trim().to_owned(),
+        account_key: new.account_key.into(),
+        device: Some(new.device),
+        signature: signature.into(),
+        device_name: who.device_name,
+        platform: protocol::Platform::Desktop as i32,
+        ..Default::default()
+    };
+    let session = reply!(
+        greeted
+            .socket
+            .call(client_frame::Body::Register(register))
+            .await?,
+        Session
+    )?;
+    let me = session.me.ok_or(Error::Protocol)?;
+    let user_id = Id::from_slice(&me.user_id).ok_or(Error::Protocol)?.0;
+    core.set_account_info(&me.user_id, &me.username)?;
+    db.persist(&mut core)?;
+    conversations::keep_member(&db, &me)?;
+    let mut facts = Facts {
+        addresses: to.addresses,
+        org: to.org,
+        server_key: to.server_key.to_vec(),
+        user_id,
+        device_id,
+        token: session.token,
+        policy: protocol::Policy {
+            settings: session.policy,
         }
-    }
+        .encode_to_vec(),
+        ..Facts::default()
+    };
+    facts.set_org(greeted.challenge.org.as_ref());
+    facts.save(&db)?;
+    unfinished.keep();
+    Ok(account)
 }
 
 /// Deletes an account's database and its journal.
@@ -273,4 +311,39 @@ pub(crate) async fn connected(
     conversations::fetch_members(ctx).await?;
     conversations::sync(ctx).await?;
     messages::flush(ctx).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_a_crash_left_of_a_join_goes_and_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = [7; 32];
+        let rows = [
+            ("an account in the list", true, true, true),
+            ("one finished but not listed", false, true, true),
+            ("one that never got there", false, false, false),
+        ];
+        let mut listed = Vec::new();
+        for (n, (_, in_list, finished, _)) in (1u8..).zip(rows) {
+            let account = AccountId([n; 16]);
+            let (db, _) = open(dir.path(), &key, account).unwrap();
+            if finished {
+                Facts::default().save(&db).unwrap();
+            }
+            if in_list {
+                listed.push(account);
+            }
+        }
+        let own = dir.path().join("client.db");
+        std::fs::write(&own, b"").unwrap();
+        sweep(dir.path(), &key, &listed).unwrap();
+        for (n, (name, _, _, stays)) in (1u8..).zip(rows) {
+            let database = database(dir.path(), AccountId([n; 16]));
+            assert_eq!(database.exists(), stays, "{name}");
+        }
+        assert!(own.exists());
+    }
 }

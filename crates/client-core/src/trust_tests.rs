@@ -11,6 +11,7 @@ use tokio::sync::{mpsc, watch};
 use crate::{
     AccountId, Id,
     action::OrgAction,
+    client::{self, Job},
     conversations,
     ctx::{Ctx, Error},
     db::{Db, Table},
@@ -18,7 +19,7 @@ use crate::{
     features, messages,
     net::Conn,
     reducer,
-    state::{Account, AppState, OrgPage, Trust},
+    state::{Account, AppState, Call, CallPhase, OrgPage, Trust},
 };
 
 const ORG: [u8; 16] = [9; 16];
@@ -74,6 +75,8 @@ struct Server {
     packages: Vec<(Vec<u8>, Vec<u8>)>,
     welcomed: Vec<Vec<u8>>,
     epoch: u64,
+    /// How many members each lookup asked for.
+    asked: Vec<usize>,
 }
 
 impl Server {
@@ -86,10 +89,13 @@ impl Server {
                 devices: self.devices.clone(),
                 epoch: self.epoch,
             }),
-            C::ListMembers(_) => S::Members(protocol::Members {
-                members: self.members.clone(),
-                more: false,
-            }),
+            C::ListMembers(list) => {
+                self.asked.push(list.user_ids.len());
+                S::Members(protocol::Members {
+                    members: self.members.clone(),
+                    more: false,
+                })
+            }
             C::ClaimKeyPackages(claim) => S::ClaimedKeyPackages(protocol::ClaimedKeyPackages {
                 packages: self
                     .packages
@@ -342,7 +348,7 @@ async fn a_new_key_counts_only_after_its_own_number_was_compared() {
 }
 
 #[tokio::test]
-async fn block_stops_writing_to_a_member_whose_key_is_in_doubt() {
+async fn block_stops_saying_anything_to_a_member_whose_key_is_in_doubt() {
     for (key_change, silenced) in [("warn", false), ("block", true)] {
         let scene = Scene::new(key_change);
         let (result, _) = scene
@@ -358,7 +364,91 @@ async fn block_stops_writing_to_a_member_whose_key_is_in_doubt() {
             silenced,
             "{key_change}"
         );
+        if !silenced {
+            continue;
+        }
+        // A call that rings from there.
+        scene.states.send_modify(|state| {
+            Arc::make_mut(state).call = Some(Call {
+                account: AccountId::default(),
+                conversation: ROOM,
+                id: Id([4; 16]),
+                phase: CallPhase::RingingIn,
+                video: false,
+                microphone: false,
+                camera: false,
+                screen: false,
+                peers: Vec::new(),
+            });
+        });
+        let (conversation, message) = (ROOM, Id([5; 16]));
+        let said = "kept".to_owned();
+        for (name, action) in [
+            (
+                "a message with a file",
+                OrgAction::Send {
+                    conversation,
+                    text: said.clone(),
+                    reply_to: None,
+                    files: vec!["photo.jpg".into()],
+                },
+            ),
+            (
+                "an edit",
+                OrgAction::Edit {
+                    conversation,
+                    message,
+                    text: said.clone(),
+                },
+            ),
+            (
+                "a reaction",
+                OrgAction::React {
+                    conversation,
+                    message,
+                    emoji: "+".into(),
+                },
+            ),
+            (
+                "a call",
+                OrgAction::StartCall {
+                    conversation,
+                    video: false,
+                },
+            ),
+            ("answering one", OrgAction::AnswerCall { video: false }),
+        ] {
+            let refused = client::do_job(&scene.ctx, Job::Action(action)).await;
+            let why = refused.map_err(|e| e.to_string());
+            assert!(
+                why.as_ref()
+                    .is_err_and(|e| e.contains("key here has changed")),
+                "{name}: {why:?}"
+            );
+        }
+        let draft = &scene.shown().accounts[0].conversations[0].draft;
+        assert_eq!(*draft, said);
     }
+}
+
+#[tokio::test]
+async fn members_are_looked_up_a_page_at_a_time() {
+    let scene = Scene::new("warn");
+    let (result, _) = scene
+        .lets_in(vec![scene.me.clone(), scene.ben.clone()])
+        .await;
+    result.unwrap();
+    // More strangers than the server answers for at once, each under a name of their own.
+    let strangers = (0..501u32).map(|n| {
+        let mut device = scene.ben.clone();
+        device.user_id = [&n.to_be_bytes()[..], &[0; 12]].concat().into();
+        device
+    });
+    scene.server.lock().unwrap().devices = strangers.collect();
+    scene.server.lock().unwrap().asked.clear();
+    // Refused: nobody showed them in the conversation.
+    assert!(conversations::devices(&scene.ctx, ROOM).await.is_err());
+    assert_eq!(scene.server.lock().unwrap().asked, [200, 200, 101]);
 }
 
 #[tokio::test]

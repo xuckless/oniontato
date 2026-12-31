@@ -236,6 +236,7 @@ impl Engine {
             .iter()
             .map(|id| AccountId(*id))
             .collect();
+        join::sweep(&self.config.data_dir, &self.config.storage_key, &self.order)?;
         for account in self.order.clone() {
             if let Err(error) = self.start(account) {
                 self.emit.problem(error);
@@ -433,16 +434,31 @@ async fn work(ctx: Arc<Ctx>, mut jobs: mpsc::UnboundedReceiver<Job>) {
     }
 }
 
-async fn do_job(ctx: &Arc<Ctx>, job: Job) -> Result<(), Error> {
+/// Where this would say something, a call included.
+fn speaks_in(ctx: &Ctx, action: &OrgAction) -> Option<Id> {
+    use OrgAction as A;
+    match action {
+        A::Send { conversation, .. }
+        | A::Edit { conversation, .. }
+        | A::React { conversation, .. }
+        | A::StartCall { conversation, .. } => Some(*conversation),
+        A::AnswerCall { .. } => ctx.state().call.as_ref().map(|call| call.conversation),
+        _ => None,
+    }
+}
+
+pub(crate) async fn do_job(ctx: &Arc<Ctx>, job: Job) -> Result<(), Error> {
     use OrgAction as A;
     match job {
         Job::Connected(challenge, session) => join::connected(ctx, *challenge, *session).await,
         Job::Push(body) => push(ctx, *body).await,
-        Job::Action(
-            action @ (A::Send { conversation, .. }
-            | A::Edit { conversation, .. }
-            | A::React { conversation, .. }),
-        ) if conversations::may_speak(ctx, conversation).is_err() => {
+        Job::Action(action)
+            if speaks_in(ctx, &action)
+                .is_some_and(|c| conversations::may_speak(ctx, c).is_err()) =>
+        {
+            let Some(conversation) = speaks_in(ctx, &action) else {
+                return Ok(());
+            };
             // Not lost: the text goes back to the composer.
             if let A::Send { text, .. } = action {
                 ctx.emit

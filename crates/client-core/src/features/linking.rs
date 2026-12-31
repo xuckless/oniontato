@@ -10,21 +10,10 @@ use crate::{
     AccountId, Id, conversations,
     ctx::{Ctx, Error, now, random, reply},
     event::{Emit, Event},
-    join::{self, Facts},
+    join::{self, Facts, Unfinished},
     net,
     state::Link,
 };
-
-/// An account that isn't finished leaves nothing on disk, also when the attempt is cancelled.
-struct Unfinished(Option<(PathBuf, AccountId)>);
-
-impl Drop for Unfinished {
-    fn drop(&mut self) {
-        if let Some((dir, account)) = self.0.take() {
-            join::remove(&dir, account);
-        }
-    }
-}
 
 /// New device: shows the code, waits for another device's offer and writes the account to disk.
 pub(crate) async fn start(
@@ -38,7 +27,7 @@ pub(crate) async fn start(
     let say = |link| emit.send(Event::Link(link));
     let result = async {
         let to = join::invite(&invite)?;
-        let mut unfinished = Unfinished(Some((dir.clone(), account)));
+        let mut unfinished = Unfinished::new(&dir, account);
         let (db, mut core) = join::open(&dir, &key, account)?;
         let greeted = net::greet(&to.addresses, &to.org, &to.server_key).await?;
         let greeted_org = Id::from_slice(&greeted.challenge.org_id)
@@ -101,7 +90,7 @@ pub(crate) async fn start(
             ..Facts::default()
         }
         .save(&db)?;
-        unfinished.0 = None;
+        unfinished.keep();
         Ok(account)
     }
     .await;

@@ -497,19 +497,17 @@ fn a_failed_update_leaves_what_was_there() {
 #[cfg(target_os = "linux")]
 #[test]
 fn nothing_is_changed_under_a_running_program() {
-    use std::os::unix::process::CommandExt as _;
-
     let world = World::new();
     let key = &world.old;
     world.publish("1.0.0", key, key);
     assert!(world.web(key, &["server"]).0);
     world.publish("1.1.0", key, key);
     let server = world.dest("server").join("oniontato-server");
-    fs::copy("/bin/sleep", &server).expect("a program");
-    // Where one program is all of coreutils, it goes by the name it is called.
+    // A shell runs under any name; a tool that is one program with all of coreutils doesn't.
+    fs::copy("/bin/sh", &server).expect("a program");
     let mut running = Command::new(&server)
-        .arg0("sleep")
-        .arg("600")
+        .args(["-c", "read line"])
+        .stdin(Stdio::piped())
         .spawn()
         .expect("started");
     for args in [&["--update"][..], &["--uninstall", "--delete-data"]] {

@@ -138,7 +138,9 @@ impl Server {
     fn partials(&self) -> usize {
         let folders = std::fs::read_dir(self.dir.path().join("blobs")).unwrap();
         folders
-            .flat_map(|folder| std::fs::read_dir(folder.unwrap().path()).unwrap())
+            .map(|folder| folder.unwrap().path())
+            .filter(|folder| folder.is_dir())
+            .flat_map(|folder| std::fs::read_dir(folder).unwrap())
             .filter(|part| part.as_ref().unwrap().path().extension().is_some())
             .count()
     }
@@ -281,6 +283,8 @@ async fn a_stop_amid_messages_and_an_upload_loses_and_repeats_nothing() {
     assert_eq!(close.code, CloseCode::Restart);
     assert_eq!(close.reason.as_str(), "restarting");
 
+    // The Finder leaves one in every folder it shows.
+    std::fs::write(server.dir.path().join("blobs/.DS_Store"), "").unwrap();
     server.run().await;
     assert_eq!(server.partials(), 0);
     pair.ann

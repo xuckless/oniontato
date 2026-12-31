@@ -115,7 +115,12 @@ pub async fn once(app: &Arc<App>) -> Result<(), Error> {
 pub fn clean_up(app: &App) -> Result<(), Error> {
     backup::clean_up(app)?;
     for folder in std::fs::read_dir(&app.blobs)? {
-        for part in std::fs::read_dir(folder?.path())? {
+        let folder = folder?;
+        // What a file manager leaves there, like `.DS_Store`, isn't ours and stops nothing.
+        if !folder.file_type()?.is_dir() {
+            continue;
+        }
+        for part in std::fs::read_dir(folder.path())? {
             let part = part?.path();
             // A part is written as `number.random` and renamed to its number once it is all there.
             if part.extension().is_some() {

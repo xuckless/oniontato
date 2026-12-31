@@ -11,7 +11,8 @@ use oniontato_client_core::{
     AccountId, Action, AppState, Client, ClientConfig, Id,
     action::OrgAction,
     state::{
-        Account, Body, Connection, Conversation, ConversationKind, Delivery, Membership, Message,
+        Account, Body, Connection, Conversation, ConversationKind, Delivery, Link, Membership,
+        Message,
     },
 };
 use oniontato_policy::Value as Setting;
@@ -344,6 +345,25 @@ impl Person {
         })
         .await
     }
+}
+
+/// Links `new`'s device to the account `from` holds, and returns the account there.
+pub async fn link(new: &Person, from: &Person, account: AccountId, invite: String) -> AccountId {
+    new.client.send(Action::StartLink { invite });
+    let code = new
+        .until("the link code", |s| match &s.link {
+            Link::Showing { code, .. } => Some(code.clone()),
+            _ => None,
+        })
+        .await;
+    from.client.send(Action::ReadLinkCode { account, code });
+    from.until("the question", |s| {
+        matches!(s.link, Link::Confirm { .. }).then_some(())
+    })
+    .await;
+    from.client.send(Action::ApproveLink);
+    new.until("the second device", |s| s.accounts.first().map(|a| a.id))
+        .await
 }
 
 /// Someone in one org, with what tests do most.

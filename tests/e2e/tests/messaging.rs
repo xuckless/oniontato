@@ -8,19 +8,19 @@ use std::sync::{
 };
 
 use common::{
-    PATIENCE, Seat, Server,
+    PATIENCE, Person, Seat, Server,
     proxy::{Proxy, Verdict, events},
     said,
 };
 use oniontato_client_core::{
     Id,
     action::OrgAction,
-    state::{AsideKind, Body, Connection, Delivery, Role},
+    state::{Account, AsideKind, Body, Connection, Delivery, Role},
 };
 use oniontato_policy::{DAY_MS, HOUR_MS, MINUTE_MS, Value, keys};
 use oniontato_protocol::{ErrorCode, Event, event, server_frame};
 use oniontato_server::{
-    jobs,
+    Session, jobs,
     limits::{Rates, per_hour, per_minute},
 };
 
@@ -38,6 +38,26 @@ fn number(key: &'static str, number: i64) -> (&'static str, Value) {
 
 fn choice(key: &'static str, value: &str) -> (&'static str, Value) {
     (key, Value::Text(value.into()))
+}
+
+/// A signed-in member as the server knows them, to ask what their app would not.
+async fn session_of(server: &Server, user: Id, role: oniontato_protocol::Role) -> Session {
+    let of = move |c: &rusqlite::Connection| {
+        let row = c.query_row(
+            "SELECT d.id, u.org_id, u.username FROM devices d JOIN users u ON u.id = d.user_id WHERE u.id = ?1",
+            [user.0],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        Ok(row)
+    };
+    let (device, org, username) = server.app.db.read(of).await.unwrap();
+    Session {
+        org,
+        user: user.0,
+        device,
+        role,
+        username,
+    }
 }
 
 /// One number from the server's database.
@@ -626,6 +646,22 @@ async fn settings_refuse_in_plain_words() {
     ben.told("This message has a word that this org blocks.")
         .await;
     assert_eq!(ben.says(group, "a turnip").await.delivery, Delivery::Sent);
+
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("recipe.txt");
+    std::fs::write(&file, "boil, then mash").unwrap();
+    let limit = [number(keys::MODERATION_NEW_MEMBER_LIMITS_HOURS, 1)];
+    ann.set(&limit).await;
+    ben.has(&limit).await;
+    for chat in [group, open] {
+        ben.act(OrgAction::Send {
+            conversation: chat,
+            text: "a file".into(),
+            reply_to: None,
+            files: vec![file.clone()],
+        });
+        ben.told("New members can't post files yet.").await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -640,25 +676,12 @@ async fn the_server_does_not_trust_the_app() {
 
     // A signed-in socket of Ben's own making.
     let app = &server.app;
-    let ben_row = ben.id("ben").await.0;
-    let session = app
-        .db
-        .read(move |c| {
-            let device = c.query_row(
-                "SELECT id FROM devices WHERE user_id = ?1",
-                [ben_row],
-                |row| row.get(0),
-            )?;
-            Ok(oniontato_server::Session {
-                org: c.query_row("SELECT id FROM orgs", [], |row| row.get(0))?,
-                user: ben_row,
-                device,
-                role: oniontato_protocol::Role::Member,
-                username: "ben".into(),
-            })
-        })
-        .await
-        .unwrap();
+    let session = session_of(
+        &server,
+        ben.id("ben").await,
+        oniontato_protocol::Role::Member,
+    )
+    .await;
     use oniontato_protocol::{
         Content, Delete, Edit, SendMessage, Text, content, prost::Message as _,
     };
@@ -777,6 +800,23 @@ async fn the_server_does_not_trust_the_app() {
         1
     );
     assert_eq!(stored(&server, "SELECT count(*) FROM history").await, 1);
+
+    ann.set(&[number(keys::MODERATION_NEW_MEMBER_LIMITS_HOURS, 1)])
+        .await;
+    for channel in [open, secret] {
+        let file = oniontato_protocol::CreateFile {
+            conversation_id: channel.0.to_vec().into(),
+            size: 10,
+            chunks: 1,
+        };
+        let refused = oniontato_server::files::create_file(app, &session, file)
+            .await
+            .unwrap_err();
+        assert_eq!(refused.to_string(), "New members can't post files yet.");
+    }
+    assert_eq!(stored(&server, "SELECT count(*) FROM files").await, 0);
+    ann.set(&[number(keys::MODERATION_NEW_MEMBER_LIMITS_HOURS, 0)])
+        .await;
 
     // Slow mode holds for everything a member sends where the server can't tell, and for what they say where it can.
     ann.set(&[number(keys::MESSAGES_SLOW_MODE_MS, HOUR_MS)])
@@ -1115,6 +1155,20 @@ async fn reports_reach_those_the_org_chose() {
         .await;
     ben.act(OrgAction::LoadReports);
     ben.told("Your role does not allow this.").await;
+    cat.act(report("for the owner", false));
+    ann.sees("the owner's report", |a| {
+        a.reports
+            .iter()
+            .any(|r| r.reason == "for the owner")
+            .then_some(())
+    })
+    .await;
+    // Whatever was pushed to Ben came before this.
+    ann.says(group, "since").await;
+    ben.enters(group).await;
+    ben.reads(group, "since").await;
+    let told = |a: &Account| Some(a.reports.iter().any(|r| r.reason == "for the owner"));
+    assert!(!ben.sees("the reports", told).await);
     ann.set(&[number(keys::RETENTION_AUDIT_LOG_DAYS, 1)]).await;
     server.app.advance_clock(2 * DAY_MS);
     jobs::once(&server.app).await.unwrap();
@@ -1659,7 +1713,27 @@ async fn a_session_that_ran_out_is_renewed_and_nothing_is_lost() {
 #[tokio::test(flavor = "multi_thread")]
 async fn someone_behind_follows_past_those_who_came_and_went() {
     let server = Server::start().await;
-    let [ann, mut ben, cat] = Seat::org(&server, ["ann", "ben", "cat"]).await;
+    let owner = server.org("home").await;
+    let proxy = Proxy::start(&server).await;
+    let ann = Seat::new("ann", owner).await;
+    let mut ben = Seat::new("ben", proxy.through(&server.invite("home").await)).await;
+    let cat = Seat::new("cat", server.invite("home").await).await;
+    ben.id("cat").await;
+    // The server also says that the device that left was Ann's, with a cert that is not hers.
+    let author = ben.id("ann").await;
+    proxy.filter(move |frame| {
+        if let Some(server_frame::Body::ConversationDevices(list)) = &mut frame.body
+            && let Some(gone) = list.former.first().cloned()
+            && let Some(hers) = list.devices.iter().find(|d| d.user_id[..] == author.0)
+        {
+            let forged = oniontato_protocol::conversation_devices::One {
+                device: gone.device,
+                ..hers.clone()
+            };
+            list.former.push(forged);
+        }
+        Verdict::Pass
+    });
     let group = ann.makes("pair", None, &["ben"]).await;
     ben.enters(group).await;
     ann.says(group, "before").await;
@@ -1794,4 +1868,320 @@ async fn a_long_absence_ends_well() {
     // What the org keeps is fetched; what was encrypted is gone, as the org chose.
     ben.reads(open, "meanwhile").await;
     assert!(!ben.timeline(secret).contains(&Some("meanwhile".into())));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn who_may_mention_everyone_is_who_the_org_says() {
+    let server = Server::start().await;
+    let [ann, ben, cat, dan] = Seat::org(&server, ["ann", "ben", "cat", "dan"]).await;
+    ann.act(OrgAction::SetRole {
+        member: ann.id("ben").await,
+        role: Role::Admin,
+    });
+    ben.sees("the new role", |a| {
+        (a.members.get(&a.me)?.role == Role::Admin).then_some(())
+    })
+    .await;
+    let group = ann.makes("all", None, &["ben", "cat", "dan"]).await;
+    for who in [&ben, &cat, &dan] {
+        who.enters(group).await;
+    }
+    // Whose "@everyone" reaches Dan: the owner's, an admin's, a member's.
+    let rows = [
+        ("owner", [true, false, false]),
+        ("admins", [true, true, false]),
+        ("everyone", [true, true, true]),
+    ];
+    for (choice_of, reaches) in rows {
+        let setting = [choice(keys::CHANNELS_WHO_MAY_MENTION_EVERYONE, choice_of)];
+        ann.set(&setting).await;
+        for who in [&ben, &cat, &dan] {
+            who.has(&setting).await;
+        }
+        for (who, expected) in [&ann, &ben, &cat].into_iter().zip(reaches) {
+            let text = format!("@everyone {choice_of} {}", who.person.name);
+            who.says(group, &text).await;
+            assert_eq!(
+                dan.reads(group, &text).await.mentions_me,
+                expected,
+                "{text}"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_device_of_the_same_person() {
+    let server = Server::start().await;
+    let [ann, ben] = Seat::org(&server, ["ann", "ben"]).await;
+    ann.set(&[on(keys::SECURITY_READABLE_CHANNELS)]).await;
+    let direct = ann.direct("ben").await;
+    let group = ann.makes("pair", None, &["ben"]).await;
+    let open = ann.makes("open", Some(true), &["ben"]).await;
+    let chats = [direct, group, open];
+    for chat in chats {
+        ben.enters(chat).await;
+        ben.says(chat, "from the phone").await;
+    }
+
+    let person = Person::new("ben");
+    let invite = server.invite("home").await;
+    let account = common::link(&person, &ben.person, ben.account, invite).await;
+    let laptop = Seat { person, account };
+    // Nobody reconnects: the new device is given its keys by those who are here.
+    for chat in chats {
+        laptop.enters(chat).await;
+        ann.says(chat, "to both").await;
+        ben.reads(chat, "to both").await;
+        laptop.reads(chat, "to both").await;
+        let mine = ben.says(chat, "said on the phone").await;
+        let there = laptop.reads(chat, "said on the phone").await;
+        assert_eq!(there.sender, mine.sender);
+        // The same person's other device may change it.
+        laptop.act(OrgAction::Edit {
+            conversation: chat,
+            message: there.key,
+            text: "changed on the laptop".into(),
+        });
+        for who in [&ann, &ben, &laptop] {
+            who.reads(chat, "changed on the laptop").await;
+        }
+        laptop.says(chat, "said on the laptop").await;
+        ann.reads(chat, "said on the laptop").await;
+        ben.reads(chat, "said on the laptop").await;
+    }
+}
+
+/// The server refuses a commit made for a list that is not the current one, so a member it leaves out is not removed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_for_an_old_list_is_refused_and_made_again() {
+    let server = Server::start().await;
+    let owner = server.org("home").await;
+    let proxy = Proxy::start(&server).await;
+    let ann = Seat::new("ann", proxy.through(&owner)).await;
+    let mut ben = Seat::new("ben", server.invite("home").await).await;
+    let cat = Seat::new("cat", server.invite("home").await).await;
+    let group = ann.makes("trio", None, &["ben"]).await;
+    ben.enters(group).await;
+    ben.person.stop();
+
+    let without = ann.id("ben").await;
+    let refused = Arc::new(AtomicUsize::new(0));
+    let count = refused.clone();
+    let mut left_out = false;
+    proxy.filter(move |frame| {
+        match &mut frame.body {
+            Some(server_frame::Body::ConversationDevices(list))
+                if list.devices.len() == 3 && !std::mem::replace(&mut left_out, true) =>
+            {
+                list.devices.retain(|d| d.user_id[..] != without.0);
+            }
+            Some(server_frame::Body::Error(error)) if error.code() == ErrorCode::Conflict => {
+                count.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+        Verdict::Pass
+    });
+    ann.act(OrgAction::ChangeMembers {
+        conversation: group,
+        add: vec![ann.id("cat").await],
+        remove: vec![],
+    });
+    cat.enters(group).await;
+    assert_eq!(refused.load(Ordering::Relaxed), 1);
+    ann.says(group, "all three").await;
+    cat.reads(group, "all three").await;
+    ben.person.start();
+    ben.enters(group).await;
+    ben.reads(group, "all three").await;
+}
+
+/// Someone whose device has no key packages can't be added yet: a direct message to them waits, and the commits of a
+/// group they are in, which reach them all the same, do no harm.
+#[tokio::test(flavor = "multi_thread")]
+async fn someone_without_keys_yet() {
+    let server = Server::start().await;
+    let [ann, ben, mut cat] = Seat::org(&server, ["ann", "ben", "cat"]).await;
+    let cat_id = ann.id("cat").await;
+    cat.person.stop();
+    let take = move |c: &rusqlite::Connection| {
+        c.execute(
+            "DELETE FROM key_packages WHERE device_id IN (SELECT id FROM devices WHERE user_id = ?1)",
+            [cat_id.0],
+        )?;
+        Ok(())
+    };
+    server.app.db.write(take).await.unwrap();
+
+    let group = ann.makes("trio", None, &["ben", "cat"]).await;
+    ben.enters(group).await;
+    let direct = ann.direct("cat").await;
+    ann.person.say(ann.account, direct, "for you");
+    // A commit that Cat has no group for.
+    ann.act(OrgAction::ChangeMembers {
+        conversation: group,
+        add: vec![],
+        remove: vec![ann.id("ben").await],
+    });
+    ben.sees("to be out", |a| {
+        a.conversations.iter().all(|c| c.id != group).then_some(())
+    })
+    .await;
+    // Sent after the direct one, which the outbox passed over.
+    assert_eq!(ann.says(group, "meanwhile").await.delivery, Delivery::Sent);
+    let waiting = ann.finds(direct, "the direct message", |m| said(m) == Some("for you"));
+    assert_eq!(waiting.await.delivery, Delivery::Sending);
+
+    cat.person.start();
+    cat.enters(direct).await;
+    cat.reads(direct, "for you").await;
+    cat.enters(group).await;
+    ann.says(group, "welcome").await;
+    cat.reads(group, "welcome").await;
+    assert!(cat.person.client.state().notices.is_empty());
+}
+
+/// A device that loses a commit for good asks to be added again, after waiting half a minute for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_left_behind_asks_to_be_added_again() {
+    let server = Server::start().await;
+    let owner = server.org("home").await;
+    let proxy = Proxy::start(&server).await;
+    let ann = Seat::new("ann", owner).await;
+    let ben = Seat::new("ben", proxy.through(&server.invite("home").await)).await;
+    let cat = Seat::new("cat", server.invite("home").await).await;
+    let group = ann.makes("pair", None, &["ben"]).await;
+    ben.enters(group).await;
+    proxy.filter(|frame| {
+        for event in events(frame) {
+            if matches!(event.body, Some(event::Body::MlsCommit(_))) {
+                event.body = None;
+            }
+        }
+        Verdict::Pass
+    });
+    ann.act(OrgAction::ChangeMembers {
+        conversation: group,
+        add: vec![ann.id("cat").await],
+        remove: vec![],
+    });
+    cat.enters(group).await;
+    // Ben out, then in again.
+    let epoch = || stored(&server, "SELECT epoch FROM conversations WHERE kind = 2");
+    tokio::time::timeout(PATIENCE * 6, async {
+        while epoch().await < 4 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("ben asks to be added again");
+    ann.says(group, "back in step").await;
+    ben.reads(group, "back in step").await;
+}
+
+/// The frames of this lane take ids, and ids of another org open nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn another_orgs_ids_open_nothing() {
+    let server = Server::start().await;
+    let [ann, ben] = Seat::org(&server, ["ann", "ben"]).await;
+    let eve = Seat::new("eve", server.org("other").await).await;
+    ann.set(&[on(keys::SECURITY_READABLE_CHANNELS)]).await;
+    let open = ann.makes("open", Some(true), &["ben"]).await;
+    ben.enters(open).await;
+    let message = ann.says(open, "ours").await;
+    let seen = ben.reads(open, "ours").await;
+    ben.act(OrgAction::Report {
+        conversation: open,
+        message: seen.key,
+        reason: "ours too".into(),
+        include_text: true,
+    });
+    let report = ann
+        .sees("the report", |a| a.reports.first().map(|r| r.id))
+        .await;
+
+    let app = &server.app;
+    let eve = session_of(
+        &server,
+        eve.id("eve").await,
+        oniontato_protocol::Role::Owner,
+    )
+    .await;
+    let conversation = || open.0.to_vec().into();
+    use oniontato_protocol as wire;
+    use oniontato_server::{conversations, history, reports};
+    let refused = [
+        conversations::pin_message(
+            app,
+            &eve,
+            wire::PinMessage {
+                conversation_id: conversation(),
+                seq: message.seq,
+                pinned: true,
+            },
+        )
+        .await,
+        conversations::rejoin_group(
+            app,
+            &eve,
+            wire::RejoinGroup {
+                conversation_id: conversation(),
+            },
+        )
+        .await,
+        conversations::get_conversation_devices(
+            app,
+            &eve,
+            wire::GetConversationDevices {
+                conversation_id: conversation(),
+            },
+        )
+        .await,
+        reports::report_message(
+            app,
+            &eve,
+            wire::ReportMessage {
+                conversation_id: conversation(),
+                seq: message.seq,
+                author_id: eve.user.to_vec().into(),
+                reason: "not mine".into(),
+                text: String::new(),
+            },
+        )
+        .await,
+        history::get_history(
+            app,
+            &eve,
+            wire::GetHistory {
+                conversation_id: conversation(),
+                before_seq: 0,
+                limit: 10,
+            },
+        )
+        .await,
+        history::search_history(
+            app,
+            &eve,
+            wire::SearchHistory {
+                conversation_id: conversation(),
+                text: "ours".into(),
+                limit: 10,
+            },
+        )
+        .await,
+    ];
+    for (at, reply) in refused.into_iter().enumerate() {
+        assert!(reply.is_err(), "request {at}: {reply:?}");
+    }
+    // An owner's requests about their own org's reports don't touch another's.
+    let listed = reports::list_reports(app, &eve, wire::ListReports {}).await;
+    let empty = server_frame::Body::Reports(wire::Reports { reports: vec![] });
+    assert_eq!(listed.unwrap(), empty);
+    let close = wire::CloseReport {
+        report_id: report.0.to_vec().into(),
+    };
+    reports::close_report(app, &eve, close).await.unwrap();
+    assert_eq!(stored(&server, "SELECT count(*) FROM reports").await, 1);
+    assert_eq!(stored(&server, "SELECT count(*) FROM pins").await, 0);
 }

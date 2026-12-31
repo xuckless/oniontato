@@ -404,17 +404,21 @@ pub(crate) async fn devices(ctx: &Ctx, id: Id) -> Result<protocol::ConversationD
             ));
         }
     }
-    // Those gone from the list are admitted only under the same keys.
+    // Those gone from the list are admitted only with a cert that verifies, which the core checks as it takes it, and
+    // under the same keys. The current list replaces what it takes here.
     let mut former = Vec::with_capacity(list.former.len());
     for device in std::mem::take(&mut list.former) {
-        if owner_known(ctx, &identity.account_key, me, &device)? != Some(false) {
+        let one = std::slice::from_ref(&device);
+        let certified = ctx.core().set_devices(id.0, one).is_ok();
+        if certified && owner_known(ctx, &identity.account_key, me, &device)? != Some(false) {
             former.push(device);
         }
     }
     list.former = former;
     // Only now: the certs are checked against these account keys.
     ctx.crypto(|core| core.set_devices(id.0, &list.devices))?;
-    for device in list.devices.iter().chain(&list.former) {
+    // The current owner of a device is written last, and wins.
+    for device in list.former.iter().chain(&list.devices) {
         let cert = device.device.as_ref().ok_or(Error::Protocol)?;
         ctx.db
             .write(Table::Devices, &cert.device_id, 0, &device.user_id)?;

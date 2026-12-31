@@ -1529,3 +1529,77 @@ pub(crate) fn expire(ctx: &Ctx) -> Result<(), Error> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use tokio::sync::{mpsc, watch};
+
+    use super::*;
+    use crate::{AccountId, db::Db, event::Emit, net::Conn};
+
+    /// A member who changed their app can sign an edit of anyone's message, and the server can't see it: the reader's
+    /// app is what refuses.
+    #[test]
+    fn only_the_author_changes_a_message() {
+        let key = [7; 32];
+        let (queue, _taken) = mpsc::unbounded_channel();
+        let ctx = Ctx {
+            account: AccountId([0; 16]),
+            conn: Conn::new().0,
+            db: Db::in_memory(&key).unwrap(),
+            core: Arc::new(std::sync::Mutex::new(Core::open(&key, Vec::new()).unwrap())),
+            emit: Emit(queue),
+            http: crate::trust::http(),
+            dir: PathBuf::new(),
+            media: Arc::default(),
+            states: watch::channel(Arc::default()).1,
+            sending: Default::default(),
+            due: Default::default(),
+            call: Default::default(),
+            call_keys: Default::default(),
+            call_numbers: Default::default(),
+            new_call_key: Default::default(),
+        };
+        let [ann, cat, conversation] = [Id([1; 16]), Id([2; 16]), Id([3; 16])];
+        let content = |body| protocol::Content {
+            body: Some(body),
+            ..Default::default()
+        };
+        let edit = || {
+            content::Body::Edit(protocol::Edit {
+                seq: 1,
+                text: "onion".into(),
+            })
+        };
+        let delete = || content::Body::Delete(protocol::Delete { seq: 1 });
+        let reaction = content::Body::Reaction(protocol::Reaction {
+            seq: 1,
+            emoji: "+".into(),
+            remove: false,
+        });
+        let rows = [
+            ("the author edits", ann, edit(), Some("onion"), 0),
+            ("another edits", cat, edit(), Some("onoin"), 0),
+            ("the author deletes", ann, delete(), None, 0),
+            ("another deletes", cat, delete(), Some("onoin"), 0),
+            ("another reacts", cat, reaction, Some("onoin"), 1),
+        ];
+        for (name, by, change, left, reactions) in rows {
+            let message = Id(random().unwrap());
+            let said = content(content::Body::Text(protocol::Text {
+                text: "onoin".into(),
+                ..Default::default()
+            }));
+            let original = Stored::new(ann, 1, 10, said.encode_to_vec());
+            original.put(&ctx, conversation, message).unwrap();
+            let by = Stored::new(by, 2, 20, Vec::new());
+            amend(&ctx, conversation, &by, 1, content(change)).unwrap();
+            let seen = view(&ctx, conversation, message).unwrap();
+            let text = match &seen.body {
+                Body::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            };
+            assert_eq!((text, seen.reactions.len()), (left, reactions), "{name}");
+        }
+    }
+}

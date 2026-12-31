@@ -24,12 +24,15 @@ impl RenderOnce for CallBanner {
         };
         let account = state.accounts.iter().find(|a| a.id == call.account);
         let from = account.and_then(|a| a.conversations.iter().find(|c| c.id == call.conversation));
-        let words = format!(
+        let mut words = format!(
             "Incoming {} call · {} · {}",
             if call.video { "video" } else { "voice" },
             from.map_or("Unknown", |c| c.title.as_str()),
             account.map_or("", |a| a.org_name.as_str()),
         );
+        if let Some(until) = super::deadline(call) {
+            words = format!("{words} · {until}");
+        }
         let id = call.account;
         let answers = [
             (

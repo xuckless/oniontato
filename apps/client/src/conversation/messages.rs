@@ -29,7 +29,7 @@ use parallax_rich_text::text::TextView;
 use super::{Composing, ConversationPane, name_of, send, timeline::HEAD};
 use crate::store;
 
-const REACTIONS: [&str; 6] = ["👍", "❤️", "😂", "🎉", "😮", "😢"];
+pub const REACTIONS: [&str; 6] = ["👍", "❤️", "😂", "🎉", "😮", "😢"];
 /// Messages of one person this close together share a name line.
 const SAME_RUN_MS: i64 = 5 * 60_000;
 

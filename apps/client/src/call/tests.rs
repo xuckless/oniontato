@@ -6,13 +6,16 @@ use futures::FutureExt as _;
 use oniontato_client_core::{
     Action, AppState, Id,
     action::OrgAction,
-    state::{Call, CallPeer, CallPhase, OrgPage},
+    state::{Call, CallPeer, CallPhase, CallReaction, Notice, OrgPage},
 };
-use oniontato_media::{CallMedia, Error, MediaEvent, Signal, Source, VideoFrame, Watch};
-use oniontato_ui_kit::text::now_ms;
+use oniontato_media::{
+    CallMedia, DeviceKind, Devices, Error, MediaEvent, Signal, Source, VideoFrame, Watch,
+};
+use oniontato_policy::{Policy, Value, keys};
+use oniontato_ui_kit::text::{SCREEN_SILENT, clock, now_ms};
 use parallax::gpui::{self, TestAppContext, VisualTestContext};
 
-use super::{Cue, Engine, window};
+use super::{Cue, Engine, captures, window};
 use crate::{
     app_tests::{at, home},
     testing::{Screen, WIDE, open, open_view},
@@ -38,6 +41,12 @@ impl CallMedia for Media {
         Ok(())
     }
     fn set_screen(&self, _: bool) -> Result<(), Error> {
+        Ok(())
+    }
+    fn devices(&self) -> Devices {
+        Devices::default()
+    }
+    fn choose(&self, _: DeviceKind, _: Option<String>) -> Result<(), Error> {
         Ok(())
     }
     fn watch(&self, source: Source, show: Box<dyn Fn(VideoFrame) + Send + Sync>) -> Watch {
@@ -72,6 +81,9 @@ pub fn in_call(phase: CallPhase, change: impl FnOnce(&mut Call)) -> AppState {
         camera: false,
         screen: false,
         peers: Vec::new(),
+        expires_at: 0,
+        reactions: Vec::new(),
+        devices: Devices::default(),
     };
     change(&mut call);
     state.call = Some(call);
@@ -312,4 +324,204 @@ fn each_phase_sounds_its_own_cue() {
     for (last, phase, next) in rows {
         assert_eq!(last.after(phase), next, "{last:?} then {phase:?}");
     }
+}
+
+#[gpui::test]
+fn reactions_are_sent_and_shown_with_who_sent_them(cx: &mut TestAppContext) {
+    let reaction = |n: u8, from: u8, emoji: &str| CallReaction {
+        id: Id([n; 16]),
+        from: Id([from; 16]),
+        emoji: emoji.into(),
+    };
+    let (mut screen, _media) = call_window(cx, in_call(CallPhase::Connecting, |_| {}));
+    screen.click("🎉");
+    assert_eq!(screen.taken(), [mine(OrgAction::ReactInCall("🎉".into()))]);
+    screen.show(in_call(CallPhase::Connecting, |call| {
+        call.reactions = vec![reaction(1, 1, "🎉"), reaction(2, 2, "👍")];
+    }));
+    screen.draw();
+    assert!(screen.says("You 🎉   Ana 👍"), "{:#?}", screen.words());
+}
+
+#[gpui::test]
+fn every_picture_can_be_captured_where_the_org_allows(cx: &mut TestAppContext) {
+    let folder = captures().expect("a folder for pictures");
+    let capture = |source| {
+        let folder = folder.clone();
+        mine(OrgAction::CaptureCall { source, folder })
+    };
+    let shared = |call: &mut Call| {
+        call.peers = vec![peer(2, |p| p.screen = true), peer(3, |_| {})];
+    };
+    // The one picture there is: Ana's screen. Nobody's camera is on.
+    let (mut screen, _media) = call_window(cx, in_call(CallPhase::Connecting, shared));
+    screen.click("Capture");
+    assert_eq!(screen.taken(), [capture(Source::PeerScreen(vec![2]))]);
+    // And the last of two is one's own camera's, or the last peer's.
+    screen.show(in_call(CallPhase::Connecting, |call| {
+        call.camera = true;
+        call.peers = vec![peer(2, |p| p.camera = true)];
+    }));
+    screen.draw();
+    screen.click("Capture");
+    assert_eq!(screen.taken(), [capture(Source::OwnCamera)]);
+    screen.click_over("Capture");
+    assert_eq!(screen.taken(), [capture(Source::PeerCamera(vec![2]))]);
+
+    let mut forbidden = in_call(CallPhase::Connecting, shared);
+    let mut policy = Policy::default();
+    let set = policy.set(keys::CALLS_CAPTURE, Value::Flag(false));
+    assert_eq!(set, Ok(()));
+    std::sync::Arc::make_mut(&mut forbidden.accounts[0]).policy = Arc::new(policy);
+    screen.show(forbidden);
+    screen.draw();
+    assert!(!screen.says("Capture"), "{:#?}", screen.words());
+}
+
+#[gpui::test]
+fn devices_are_listed_on_request_and_chosen_in_the_settings(cx: &mut TestAppContext) {
+    let listed = |cameras: &[&str]| {
+        in_call(CallPhase::Connecting, |call| {
+            call.devices = Devices {
+                cameras: cameras.iter().map(|name| name.to_string()).collect(),
+                microphones: vec!["Desk".into()],
+                speakers: vec!["Speakers".into()],
+                // A system that asks which screen itself.
+                screens: Vec::new(),
+            };
+        })
+    };
+    let (mut screen, _media) = call_window(cx, in_call(CallPhase::Connecting, |_| {}));
+    screen.click("Devices");
+    assert_eq!(screen.taken(), [mine(OrgAction::RefreshCallDevices)]);
+    screen.show(listed(&["Front", "Back"]));
+    screen.draw();
+    for (list, offered) in [
+        ("Camera", true),
+        ("Microphone", true),
+        ("Speaker", true),
+        ("Screen", false),
+    ] {
+        let shown = screen.words().iter().any(|word| word == list);
+        assert_eq!(shown, offered, "{list}");
+    }
+    // The key pressed in the camera list, and the camera then kept.
+    let chosen = |screen: &mut Screen, key: &str| {
+        screen.click("Camera");
+        screen.press(key);
+        screen.press("enter");
+        match screen.taken().as_slice() {
+            [Action::ChangeSettings(settings)] => settings.call_devices.camera.clone(),
+            other => panic!("{key}: {other:?}"),
+        }
+    };
+    assert_eq!(chosen(&mut screen, "end"), Some("Back".into()));
+    // Other cameras make another list.
+    screen.show(listed(&["Front", "Back", "Document"]));
+    screen.draw();
+    assert_eq!(chosen(&mut screen, "end"), Some("Document".into()));
+    let mut kept = listed(&["Front", "Back"]);
+    kept.settings.call_devices.camera = Some("Back".into());
+    screen.show(kept);
+    screen.draw();
+    assert_eq!(chosen(&mut screen, "home"), None, "the system's default");
+
+    screen.click("Hide devices");
+    assert!(!screen.says("Microphone"), "{:#?}", screen.words());
+}
+
+#[gpui::test]
+fn when_a_call_ends_by_itself_is_said(cx: &mut TestAppContext) {
+    let expires_at = 1_798_700_000_000;
+    let active = CallPhase::Active { since: now_ms() };
+    let rows = [
+        (CallPhase::RingingIn, expires_at, Some("Stops ringing at")),
+        (CallPhase::RingingOut, expires_at, Some("Stops ringing at")),
+        (CallPhase::Connecting, expires_at, Some("Ends at")),
+        (active.clone(), expires_at, Some("Ends at")),
+        (active, 0, None),
+        (CallPhase::Failed("No.".into()), expires_at, None),
+    ];
+    for (phase, expires_at, says) in rows {
+        let state = in_call(phase.clone(), |call| call.expires_at = expires_at);
+        let (mut screen, _media) = call_window(cx, state.clone());
+        match says {
+            Some(what) => {
+                let words = format!("{what} {}", clock(expires_at));
+                assert!(screen.says(&words), "{phase:?}: {:#?}", screen.words());
+            }
+            None => assert!(
+                !screen.says("Ends at") && !screen.says("ringing at"),
+                "{phase:?}"
+            ),
+        }
+        screen.close();
+        if phase == CallPhase::RingingIn {
+            let mut app = open(cx, state, WIDE);
+            assert!(app.says(&format!("Stops ringing at {}", clock(expires_at))));
+            app.close();
+        }
+    }
+}
+
+#[gpui::test]
+fn what_a_call_cannot_do_and_who_is_not_reached_is_said(cx: &mut TestAppContext) {
+    let state = in_call(CallPhase::Connecting, |call| {
+        call.peers = vec![peer(2, |p| p.connected = false), peer(3, |_| {})];
+    });
+    let (mut screen, _media) = call_window(cx, state);
+    let words = screen.words();
+    for tile in ["Ana · connecting", "Ben"] {
+        assert!(words.iter().any(|word| word == tile), "{tile}: {words:#?}");
+    }
+    assert!(screen.says(SCREEN_SILENT));
+    screen.show(in_call(CallPhase::Failed("No.".into()), |_| {}));
+    screen.draw();
+    assert!(!screen.says(SCREEN_SILENT), "nothing is shared any more");
+}
+
+#[gpui::test]
+fn the_conversation_is_the_chat_beside_the_call(cx: &mut TestAppContext) {
+    let (mut screen, _media) = call_window(cx, in_call(CallPhase::Connecting, |_| {}));
+    assert!(!screen.says("Send again"));
+    screen.click("Chat");
+    assert!(
+        screen.says("Send again"),
+        "the messages: {:#?}",
+        screen.words()
+    );
+    screen.taken();
+    screen.type_text("hi");
+    screen.press("enter");
+    let sent = screen.taken();
+    let send = |action: &Action| matches!(action, Action::Org(_, OrgAction::Send { text, .. }) if text == "hi");
+    assert!(sent.iter().any(send), "{sent:?}");
+    // Escape closes the panel; it must not send the main window anywhere.
+    screen.press("escape");
+    assert!(!screen.says("Send again"), "{:#?}", screen.words());
+    assert_eq!(screen.taken(), []);
+    screen.click("Chat");
+    screen.click("Hide chat");
+    assert!(!screen.says("Send again"));
+}
+
+/// Where a capture went, or why a switch was refused, is told in the window the person is looking at.
+#[gpui::test]
+fn what_happens_during_the_call_is_told_in_its_window(cx: &mut TestAppContext) {
+    let (mut screen, _media) = call_window(cx, in_call(CallPhase::Connecting, |_| {}));
+    assert!(
+        !screen.says("Book Club"),
+        "not what was said before the call"
+    );
+    let mut state = in_call(CallPhase::Connecting, |_| {});
+    state.notices.push(Notice {
+        id: 2,
+        text: "Saved a picture and a clip: /tmp/call.png".into(),
+        problem: false,
+    });
+    screen.show(state);
+    screen.draw();
+    assert!(screen.says("/tmp/call.png"), "{:#?}", screen.words());
+    screen.click("Dismiss");
+    assert_eq!(screen.taken(), [Action::DismissNotice(2)]);
 }

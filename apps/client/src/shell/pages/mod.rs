@@ -91,7 +91,7 @@ fn page(
 }
 
 /// A button that asks the org to do something.
-fn action_button(
+pub fn action_button(
     id: impl Into<ElementId>,
     label: &'static str,
     account: AccountId,

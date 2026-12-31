@@ -17,12 +17,13 @@ use oniontato_client_core::{
 };
 use oniontato_ui_kit::{empty_state, text::now_ms};
 use parallax::{
-    gpui::Subscription,
+    gpui::{DismissEvent, Subscription},
     prelude::*,
     widgets::text_field::{Chord, Command, TextField, TextFieldEvent, Unit},
 };
 
 pub use create::open_create_dialog;
+pub use messages::REACTIONS;
 
 use crate::{app::ONE_PANE, store};
 
@@ -70,7 +71,16 @@ impl Rights {
     }
 }
 
+/// Where a pane stands, which says what leaving it means.
+enum Host {
+    /// The main window: it goes back to the org.
+    Page,
+    /// Beside a call: the call window closes it, on [`DismissEvent`].
+    Call,
+}
+
 pub struct ConversationPane {
+    host: Host,
     account: AccountId,
     conversation: Id,
     field: Entity<TextField>,
@@ -145,6 +155,7 @@ impl ConversationPane {
             });
         });
         let mut pane = Self {
+            host: Host::Page,
             account,
             conversation,
             field,
@@ -158,6 +169,12 @@ impl ConversationPane {
         };
         pane.changed(window, cx);
         pane
+    }
+
+    /// The pane as the chat beside a call.
+    pub fn in_call(mut self) -> Self {
+        self.host = Host::Call;
+        self
     }
 
     fn typed(
@@ -289,10 +306,15 @@ impl ConversationPane {
             self.members_open = false;
             cx.notify();
         } else {
-            send(self.account, OrgAction::Open(OrgPage::Home), cx);
+            match self.host {
+                Host::Page => send(self.account, OrgAction::Open(OrgPage::Home), cx),
+                Host::Call => cx.emit(DismissEvent),
+            }
         }
     }
 }
+
+impl EventEmitter<DismissEvent> for ConversationPane {}
 
 impl Render for ConversationPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {

@@ -80,6 +80,9 @@ pub fn encryption_words(server_readable: bool) -> &'static str {
 const SEALED: &str =
     "The server, the relay and the network can't read messages, files, reactions or calls here.";
 
+/// Said where a screen can be shared.
+pub const SCREEN_SILENT: &str = "A shared screen has no sound.";
+
 /// Said before the first message of a server-readable channel, and when one is made.
 pub const READABLE_WARNING: &str = "The org that runs this server can read everything in a server-readable channel, files included.";
 

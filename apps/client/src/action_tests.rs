@@ -74,12 +74,17 @@ fn name(action: &Action) -> &'static str {
             O::SetMicrophone(_) => "SetMicrophone",
             O::SetCamera(_) => "SetCamera",
             O::SetScreen(_) => "SetScreen",
+            O::ReactInCall(_) => "ReactInCall",
+            O::RefreshCallDevices => "RefreshCallDevices",
+            // The core sends it itself after `ChangeSettings`: it has no control.
+            O::UseCallDevices => "UseCallDevices",
+            O::CaptureCall { .. } => "CaptureCall",
         },
     }
 }
 
-/// Every name `name` can give.
-const ALL: [&str; 49] = [
+/// Every name `name` can give but `UseCallDevices`.
+const ALL: [&str; 52] = [
     "Go",
     "DismissNotice",
     "ChangeSettings",
@@ -129,6 +134,9 @@ const ALL: [&str; 49] = [
     "SetMicrophone",
     "SetCamera",
     "SetScreen",
+    "ReactInCall",
+    "RefreshCallDevices",
+    "CaptureCall",
 ];
 
 #[gpui::test]
@@ -313,8 +321,18 @@ fn every_action_has_a_control(cx: &mut TestAppContext) {
         sent.extend(seen.iter().map(name));
         screen.close();
     }
-    for button in ["Mute", "Start video", "Share screen", "Leave"] {
-        let (mut screen, _media) = call_window(cx, in_call(CallPhase::Connecting, |_| {}));
+    let buttons = [
+        "Mute",
+        "Stop video",
+        "Share screen",
+        "Leave",
+        "🎉",
+        "Devices",
+        "Capture",
+    ];
+    for button in buttons {
+        let state = in_call(CallPhase::Connecting, |call| call.camera = true);
+        let (mut screen, _media) = call_window(cx, state);
         screen.click(button);
         sent.extend(screen.taken().iter().map(name));
         screen.close();

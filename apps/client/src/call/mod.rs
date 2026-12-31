@@ -17,6 +17,7 @@ use oniontato_client_core::{
     state::{Call, CallPhase},
 };
 use oniontato_media::CallMedia;
+use oniontato_ui_kit::text::clock;
 use parallax::{
     gpui::{Task, WindowHandle},
     prelude::*,
@@ -26,6 +27,23 @@ use crate::store;
 
 pub use banner::CallBanner;
 use sound::Cue;
+
+/// When the call stops ringing or reaches the org's longest call, in words.
+fn deadline(call: &Call) -> Option<String> {
+    let what = match call.phase {
+        CallPhase::RingingIn | CallPhase::RingingOut => "Stops ringing at",
+        CallPhase::Connecting | CallPhase::Active { .. } => "Ends at",
+        CallPhase::Failed(_) => return None,
+    };
+    (call.expires_at != 0).then(|| format!("{what} {}", clock(call.expires_at)))
+}
+
+/// Where captures of calls are saved: the person's own pictures.
+fn captures() -> Option<std::path::PathBuf> {
+    dirs::picture_dir()
+        .or_else(dirs::home_dir)
+        .map(|pictures| pictures.join("Oniontato"))
+}
 
 /// The core's engine for the call in progress, to watch its video. The core owns it.
 type Engine = Arc<Mutex<Option<Weak<dyn CallMedia>>>>;

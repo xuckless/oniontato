@@ -13,6 +13,7 @@ workspace = true
 
 [dependencies]
 parallax.workspace = true
+dirs.workspace = true
 oniontato-client-core.workspace = true
 oniontato-ui-kit.workspace = true
 oniontato-policy.workspace = true

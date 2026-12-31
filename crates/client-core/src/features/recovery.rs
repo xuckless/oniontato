@@ -50,6 +50,7 @@ pub(crate) fn make<'a>(accounts: impl Iterator<Item = &'a Arc<Ctx>>) -> Result<H
             facts.org_name,
             facts.addresses,
             verified,
+            facts.directory,
         )?);
         ids.push(ctx.account);
     }
@@ -152,6 +153,7 @@ pub(crate) fn restore(
         org_name: entry.org_name.clone(),
         server_key: entry.server_id.clone(),
         device_id: identity.device_id,
+        directory: entry.directory.clone(),
         recovery: Some(Recovering {
             replace_devices,
             device_name,

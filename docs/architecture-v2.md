@@ -48,7 +48,80 @@ the server's own keys and clients check it. The relay does see IP addresses, tim
 
 An invite link can list several addresses for one server (domain, the owner's own, relay). The client tries them in
 order. A signed-in app is told where the server is reached now, keeps the new addresses ahead of the old ones and falls
-back on those. An app that was away while every address it knows stopped working can't find the server again by itself.
+back on those. If every address it knows has stopped working, it looks in the public directory, below.
+
+### Without a domain
+
+A server with no certificate of its own makes one and keeps it in its data folder. No authority vouches for it, so the
+app accepts it only at an IP address, and only so: it notes the certificate, says `Hello` and nothing else, and goes on
+only if the server's signed answer, under the key pinned by the invite, names that very certificate. File transfers then
+accept that certificate and no other. The handshake's signature is checked as always, and no setting or link loosens
+this. A name with an unknown certificate is refused. The admin API is never opened to another computer by this
+certificate.
+
+**Who gets an answer under it.** Only this computer (and a proxy the owner named), until the owner chooses a way that
+needs others: *Only my home network*, or people anywhere through the router's port (`direct` in the server's settings,
+off by default, set by the click *People anywhere*). Until then a connection from another computer is closed before TLS, also on a machine with a public
+address. A server with a domain, certificate files or a proxy of its own doesn't go by this.
+
+### The public directory
+
+While the host lets people in by a way the server keeps open (a tunnel, or the router's port), the server posts where it
+is reached in the BitTorrent DHT: a public network anyone can join, with nobody of ours in it. An owner's domain or proxy
+alone posts nothing. The entry (BEP44, one fixed size) holds the addresses and a time, sealed with a key made for this
+alone and signed with another. Both public halves of what is needed to find and read it go in invite links and to signed-in
+apps. An app asks only when every address it knows has failed, at once and then ever more rarely, only asks and never
+serves, and forgets the network afterwards. The server posts again every hour and when its addresses change. When the
+host stops letting people in, nothing more is posted and the entry fades within hours.
+
+**The host decides.** *Keep invites working when the address changes* is on by default, shown with its cost before the
+click (`keep_address_private` in the server's settings). It matters most with a tunnel: a host may pick Cloudflare's
+tunnel so that nobody learns the home address, and posting would undo that, since the directory's computers see the
+poster's address and anyone with an invite knows the directory key and can look for it there. Off, nothing is posted and
+no invite or session says where to look.
+
+**The app's privacy level.** At *Private* the app looks nothing up by itself, as it fetches no previews and downloads
+nothing by itself; the person can start a look, and is told what it shows.
+
+**The entry is only a hint.** Its signature (Ed25519) is not post-quantum. Nothing is believed because of it: an address
+from it is held to the same rules as one from a link, and the server's answer under the key pinned by the invite decides.
+
+**What others learn.**
+
+- Nodes of the network see the server's directory key, the size of its entry, and the internet address of whoever posts
+  it or asks for it. So the server's home address is known to them as the poster, and an app's as an asker.
+- Everyone who ever had an invite, or was signed in, can read the entry, **also people who were removed**. They learn
+  where the server is now. Changing the reading key after removing someone is not built yet.
+
+### The router's port
+
+*People anywhere* is one click with two ways, tried in order: the router's port, and while the router gives none the free
+Cloudflare quick tunnel, started by itself. The host is told both, and what each shows to whom, before clicking. The
+tunnel goes again if the router opens later; *Ask the router again* tries.
+
+With `direct = "router"` the server asks the home router to open two ports: its HTTPS port (TCP) and the call port (UDP).
+It asks over PCP, NAT-PMP or UPnP, and only the router that the computer's traffic leaves by. It only ever asks for a
+mapping with a lease of one hour, renews it, and gives it back when the server stops. It never reads or changes another
+setting, needs no password for the router's settings page, and replaces nobody's mapping. It asks a few times within
+seconds and then stops until the computer is on another network or the host asks again.
+
+The outcome is one of: opened; no answer; refused; the home shares its address (the router's own address is private, in
+100.64/10, or another than the public directory sees). Both ports open or neither does. IPv6 is left out: the server
+listens on IPv4 only.
+
+While the ports are open the server renews both and reads the address again every two minutes, so a home whose address
+changes is followed within that time, and a router that restarted is told again. One failed check is repeated before
+anything is taken back.
+
+Limits: IPv4 only. A router that answers UPnP searches only when they are sent to the whole network reads as "no
+answer", since the server asks the router alone.
+
+While it is open, the outside address is one of the server's addresses, and calls are offered the relay at both its home
+and its outside address. An invite lists the outside address first, then the one on the home network, then the tunnel's.
+
+The port counts as **online** only once a request to the outside address went out and came back. Many routers don't let a
+home reach its own outside address, so a check that fails says nothing: the dashboard says "The router opened the port.
+Not checked from outside." and offers the tunnel.
 
 ### Behind your own tunnel or proxy
 

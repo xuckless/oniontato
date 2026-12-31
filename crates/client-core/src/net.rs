@@ -3,7 +3,7 @@
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, PoisonError},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use futures::{SinkExt, StreamExt};
@@ -12,14 +12,13 @@ use oniontato_protocol::{
     self as protocol, ErrorCode, address, client_frame, prost::Message as _, server_frame,
 };
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use tokio::{
     net::TcpStream,
     sync::{Notify, mpsc, oneshot, watch},
     time::{Instant, timeout},
 };
 use tokio_tungstenite::{
-    MaybeTlsStream, WebSocketStream,
+    Connector, MaybeTlsStream, WebSocketStream,
     tungstenite::{
         Message,
         client::IntoClientRequest as _,
@@ -32,9 +31,10 @@ use crate::{
     client::Job,
     ctx::{Ctx, Error, random, reply},
     db::{Db, Table},
+    directory::{self, Looks},
     event::{Change, Emit},
     join::Facts,
-    state::Connection,
+    state::{AppState, Connection, Privacy},
     trust,
 };
 
@@ -74,6 +74,8 @@ pub(crate) struct Greeted {
     pub address: String,
     pub challenge: protocol::Challenge,
     pub client_nonce: [u8; 32],
+    /// Its certificate is good only because it signed it: what else goes to `address` must show the same.
+    pub pin: Option<trust::Pin>,
 }
 
 fn offline<E>(_: E) -> Error {
@@ -97,23 +99,20 @@ pub(crate) async fn greet(
             // Some proxies turn away whoever does not name themselves. No version, no platform.
             let agent = HeaderValue::from_static(trust::AGENT);
             request.headers_mut().insert(USER_AGENT, agent);
+            let (config, unproven) = trust::socket()?;
             let (ws, _) = tokio_tungstenite::connect_async_tls_with_config(
                 request,
                 None,
                 false,
-                trust::connector(),
+                Some(Connector::Rustls(Arc::new(config))),
             )
             .await
             .map_err(offline)?;
-            let certificate: Option<[u8; 32]> = match ws.get_ref() {
-                MaybeTlsStream::Rustls(tls) => tls
-                    .get_ref()
-                    .1
-                    .peer_certificates()
-                    .and_then(|c| c.first())
-                    .map(|c| Sha256::digest(c).into()),
+            let certificate = match ws.get_ref() {
+                MaybeTlsStream::Rustls(tls) => tls.get_ref().1.peer_certificates(),
                 _ => None,
             };
+            let shown = trust::shown(certificate.and_then(|c| c.first()), &unproven);
             let mut socket = Socket { ws, last_id: 0 };
             let client_nonce = random::<32>()?;
             let speaks = trust::speaks();
@@ -135,19 +134,14 @@ pub(crate) async fn greet(
                 address,
                 speaks,
             )?;
-            if let Some(served) = certificate
-                && !challenge.tls_cert_sha256.is_empty()
-                && served[..] != challenge.tls_cert_sha256[..]
-            {
-                return Err(Error::Invalid(
-                    "The server's certificate is not the one it signed.",
-                ));
-            }
+            // Until here nothing but `Hello` was said.
+            let pin = shown.proven_by(&challenge.tls_cert_sha256)?;
             Ok(Greeted {
                 socket,
                 address: address.clone(),
                 challenge,
                 client_nonce,
+                pin,
             })
         };
         match timeout(CONNECT, attempt)
@@ -161,6 +155,32 @@ pub(crate) async fn greet(
         }
     }
     Err(failed.unwrap_or(Error::Offline))
+}
+
+/// The server at an address it was known by, else where the directory says it is now.
+pub(crate) async fn find(
+    addresses: &[String],
+    org: &str,
+    server_key: &[u8],
+    directory: Option<&protocol::Directory>,
+    looks: &mut Looks,
+) -> Result<Greeted, Error> {
+    let failed = match greet(addresses, org, server_key).await {
+        Ok(greeted) => return Ok(greeted),
+        Err(failed) => failed,
+    };
+    // With no network nothing was learned: when it is back, the next look is at once.
+    if !directory::online() {
+        *looks = Looks::default();
+        return Err(failed);
+    }
+    let Some(directory) = directory.filter(|_| looks.due(SystemTime::now())) else {
+        return Err(failed);
+    };
+    let mut found = directory::look(directory).await;
+    // What failed a moment ago is not asked again.
+    found.retain(|address| !addresses.contains(address));
+    greet(&found, org, server_key).await.map_err(|_| failed)
 }
 
 /// Said only to an org that asks for a minimum: otherwise the app's version is nobody's business.
@@ -250,6 +270,14 @@ fn answer(body: Option<server_frame::Body>) -> Result<server_frame::Body, Error>
     }
 }
 
+/// What the person asked of the connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Ask {
+    Reconnect,
+    /// Also look in the public directory, whatever the privacy level.
+    Look,
+}
+
 type Answer = oneshot::Sender<Result<server_frame::Body, Error>>;
 
 pub(crate) struct Request {
@@ -262,6 +290,8 @@ pub(crate) struct Request {
 #[derive(Clone)]
 pub(crate) struct Live {
     address: String,
+    /// For file transfers to `address`: it accepts the certificate the socket to it accepted.
+    http: reqwest::Client,
 }
 
 /// The effects' side of the connection. Clones share it.
@@ -271,6 +301,7 @@ pub(crate) struct Conn {
     live: watch::Receiver<Option<Live>>,
     retry: Arc<Notify>,
     moved: watch::Sender<Vec<String>>,
+    asked: watch::Sender<Ask>,
 }
 
 /// The socket task's side.
@@ -280,6 +311,7 @@ pub(crate) struct Wire {
     retry: Arc<Notify>,
     /// Addresses to go by, told from outside the connection.
     moved: watch::Receiver<Vec<String>>,
+    asked: watch::Receiver<Ask>,
 }
 
 impl Conn {
@@ -288,18 +320,21 @@ impl Conn {
         let (sender, live) = watch::channel(None);
         let retry = Arc::new(Notify::new());
         let (moved, told) = watch::channel(Vec::new());
+        let (asked, asking) = watch::channel(Ask::Reconnect);
         (
             Self {
                 requests,
                 live,
                 retry: retry.clone(),
                 moved,
+                asked,
             },
             Wire {
                 requests: receiver,
                 live: sender,
                 retry,
                 moved: told,
+                asked: asking,
             },
         )
     }
@@ -312,6 +347,7 @@ impl Conn {
         let (conn, mut wire) = Self::new();
         wire.live.send_replace(Some(Live {
             address: String::new(),
+            http: trust::http(),
         }));
         tokio::spawn(async move {
             while let Some(request) = wire.requests.recv().await {
@@ -368,9 +404,22 @@ impl Conn {
             .unwrap_or_default()
     }
 
+    /// Where files go, and the client that takes them there.
+    pub(crate) fn files(&self) -> Result<(String, reqwest::Client), Error> {
+        let live = self.live.borrow();
+        let live = live.as_ref().ok_or(Error::Offline)?;
+        Ok((live.address.clone(), live.http.clone()))
+    }
+
     /// The server is to be looked for at these addresses, now.
     pub(crate) fn move_to(&self, addresses: Vec<String>) {
         self.moved.send_replace(addresses);
+        self.reconnect();
+    }
+
+    /// As [`Conn::reconnect`], because the person said so: pauses start over.
+    pub(crate) fn ask(&self, ask: Ask) {
+        self.asked.send_replace(ask);
         self.reconnect();
     }
 
@@ -386,6 +435,10 @@ pub(crate) struct Link {
     pub core: Arc<Mutex<Core>>,
     pub emit: Emit,
     pub jobs: mpsc::UnboundedSender<Job>,
+    /// For file transfers where the web's authorities vouch for the server.
+    pub http: reqwest::Client,
+    /// Read for the privacy level in force.
+    pub states: watch::Receiver<Arc<AppState>>,
 }
 
 /// Resumes with the saved token, else signs the challenge. None: an admin has yet to let this device in.
@@ -515,7 +568,7 @@ impl Farewell {
     }
 
     /// Tries until the server heard it or no longer knows the device, then forgets the identity too.
-    pub(crate) async fn say(self, local: Db, row: Vec<u8>, storage_key: [u8; 32]) {
+    pub(crate) async fn say(self, local: Db, row: Vec<u8>, storage_key: [u8; 32], may_look: bool) {
         let records = self
             .records
             .into_iter()
@@ -529,10 +582,18 @@ impl Farewell {
             }
         };
         let mut backoff = 1;
+        let mut looks = Looks::default();
         loop {
             let facts = &self.facts;
             let told = async {
-                let mut greeted = greet(&facts.addresses, &facts.org, &facts.server_key).await?;
+                let mut greeted = find(
+                    &facts.addresses,
+                    &facts.org,
+                    &facts.server_key,
+                    facts.directory().filter(|_| may_look).as_ref(),
+                    &mut looks,
+                )
+                .await?;
                 // Still waiting for an admin: the request is what there is to take back.
                 let goodbye = match sign_in(facts, &core, &mut greeted).await? {
                     Some(_) => client_frame::Body::SignOut(protocol::SignOut {}),
@@ -562,11 +623,13 @@ impl Link {
     /// Connecting -> Waiting -> Online | Refused.
     pub(crate) async fn run(mut self, mut wire: Wire) {
         let mut backoff = 1;
+        let mut looks = Looks::default();
         loop {
             self.report(Connection::Connecting);
-            let Err(error) = self.session(&mut wire).await;
+            let Err(error) = self.session(&mut wire, &mut looks).await;
             if wire.live.send_replace(None).is_some() {
                 backoff = 1;
+                looks = Looks::default();
             }
             let refused = matches!(error, Error::Crypto(_) | Error::Invalid(_))
                 || error.code().is_some_and(|code| FINAL.contains(&code));
@@ -626,16 +689,36 @@ impl Link {
         }
     }
 
-    async fn session(&mut self, wire: &mut Wire) -> Result<std::convert::Infallible, Error> {
+    async fn session(
+        &mut self,
+        wire: &mut Wire,
+        looks: &mut Looks,
+    ) -> Result<std::convert::Infallible, Error> {
         if wire.moved.has_changed().unwrap_or(false) {
             self.facts
                 .addresses
                 .clone_from(&wire.moved.borrow_and_update());
         }
-        let mut greeted = greet(
+        let asked = wire.asked.has_changed().unwrap_or(false);
+        let asked = asked.then(|| *wire.asked.borrow_and_update());
+        if asked.is_some() {
+            *looks = Looks::default();
+        }
+        let private = {
+            let state = self.states.borrow();
+            let account = state.accounts.iter().find(|a| a.id == self.account);
+            account.is_some_and(|account| state.privacy(account) == Privacy::Private)
+        };
+        let directory = self
+            .facts
+            .directory()
+            .filter(|_| !private || asked == Some(Ask::Look));
+        let mut greeted = find(
             &self.facts.addresses,
             &self.facts.org,
             &self.facts.server_key,
+            directory.as_ref(),
+            looks,
         )
         .await?;
         let session = loop {
@@ -651,8 +734,14 @@ impl Link {
         self.facts.token.clone_from(&session.token);
         self.facts.recovery = None;
         self.facts.learn(&session.addresses);
+        self.facts.keep_directory(session.directory.as_ref());
+        let http = match greeted.pin.take() {
+            Some(pin) => trust::pinned_http(pin)?,
+            None => self.http.clone(),
+        };
         wire.live.send_replace(Some(Live {
             address: greeted.address.clone(),
+            http,
         }));
         self.report(Connection::Online);
         let _ = self.jobs.send(Job::Connected(
@@ -698,6 +787,7 @@ impl Link {
                         // Where to come back to, should this socket drop.
                         if let server_frame::Body::Addresses(moved) = &body {
                             self.facts.learn(&moved.addresses);
+                            self.facts.keep_directory(moved.directory.as_ref());
                         }
                         let _ = self.jobs.send(Job::Push(Box::new(body)));
                     }
@@ -722,6 +812,7 @@ mod tests {
     async fn an_unanswered_request_starts_a_new_connection() {
         let live = Live {
             address: String::new(),
+            http: trust::http(),
         };
         for (online, reconnects) in [(true, true), (false, false)] {
             let (conn, mut wire) = Conn::new();

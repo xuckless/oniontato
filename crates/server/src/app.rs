@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use oniontato_admin_api::Direct;
 use oniontato_policy::Policy;
 use oniontato_protocol::{self as protocol, server_frame, sign};
 use rusqlite::OptionalExtension;
@@ -16,9 +17,11 @@ use crate::approvals::Lobby;
 use crate::bandwidth::{Pace, Pacer};
 use crate::calls::Calls;
 use crate::config::Config;
+use crate::directory::Directory;
 use crate::helper::Tunnels;
 use crate::limits::{Limits, Rate};
 use crate::linking::Links;
+use crate::portmap::Portmap;
 use crate::reach::Reachability;
 use crate::stats::Stats;
 use crate::tickets::Tickets;
@@ -29,6 +32,10 @@ pub struct App {
     pub db: Db,
     /// The server's identity: invites pin its id.
     pub key: sign::Keys,
+    /// The server's place in the public directory, where apps look when every address has failed.
+    pub directory: Directory,
+    /// The ports the router keeps open for the server.
+    pub portmap: Portmap,
     pub registry: Registry,
     pub limits: Limits,
     /// The folder of file chunks.
@@ -104,15 +111,23 @@ impl App {
     ) -> Result<Arc<Self>, Error> {
         std::fs::create_dir_all(&blobs)?;
         let key = server_key(&db).await?;
+        let directory = Directory::new(
+            kept_secret(&db, "directory_key").await?,
+            kept_secret(&db, "directory_reading_key").await?,
+            cfg.keep_address_private,
+        );
         let tunnels = Tunnels::new(cfg.tunnel());
         let restore_floor = backup::restore_floor(&db).await?;
         let backup_folder = RwLock::new(cfg.backup_folder.clone());
+        let portmap = Portmap::new(cfg.direct() == Direct::Router);
         Ok(Arc::new(Self {
             restore_floor,
             backup_folder,
             cfg,
             db,
             key,
+            directory,
+            portmap,
             registry: Registry::default(),
             limits,
             blobs,
@@ -218,20 +233,26 @@ async fn same_key(db: &Db, before: &Path) -> Result<(), Error> {
     Ok(())
 }
 
-/// Made at the first start and kept.
+/// Random bytes made at the first start and kept in the database, so a backup holds them.
+async fn kept_secret<const N: usize>(db: &Db, name: &'static str) -> Result<[u8; N], Error> {
+    let fresh: [u8; N] = random()?;
+    db.write(move |c| {
+        c.execute(
+            "INSERT OR IGNORE INTO meta (key, value) VALUES (?1, ?2)",
+            (name, &fresh[..]),
+        )?;
+        let secret: Option<[u8; N]> = c
+            .query_row("SELECT value FROM meta WHERE key = ?1", [name], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        secret.ok_or_else(|| Error::internal(format!("{name} is missing")))
+    })
+    .await
+}
+
 async fn server_key(db: &Db) -> Result<sign::Keys, Error> {
-    let fresh: [u8; sign::SEED] = random()?;
-    let secret = db
-        .write(move |c| {
-            c.execute(
-                "INSERT OR IGNORE INTO meta (key, value) VALUES ('server_key', ?1)",
-                [&fresh[..]],
-            )?;
-            let secret: Option<[u8; sign::SEED]> =
-                c.query_row(KEY, [], |row| row.get(0)).optional()?;
-            secret.ok_or_else(|| Error::internal("the server key is missing"))
-        })
-        .await?;
+    let secret: [u8; sign::SEED] = kept_secret(db, "server_key").await?;
     sign::Keys::from_seed(&secret).ok_or_else(|| Error::internal("the server key is unusable"))
 }
 

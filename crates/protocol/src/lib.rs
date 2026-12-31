@@ -3,6 +3,7 @@
 #![allow(clippy::doc_markdown, clippy::large_enum_variant)]
 
 pub mod address;
+pub mod directory;
 pub mod sign;
 mod versions;
 pub use prost;
@@ -42,6 +43,8 @@ pub mod context {
     pub const TUNNEL: &[u8] = b"oniontato-tunnel-v2";
     /// Account key signs: [`crate::sign::recovery_parts`].
     pub const RECOVERY: &[u8] = b"oniontato-recovery-v1";
+    /// Associated data of a sealed directory entry, before the directory's public key.
+    pub const DIRECTORY: &[u8] = b"oniontato-directory-v1";
     /// HPKE info for the linking bundle.
     pub const LINK: &[u8] = b"oniontato-link-v2";
     /// Device key signs: call_id(16) conversation_id(16) epoch(8, big endian) from_device(32) to_device(32), then the

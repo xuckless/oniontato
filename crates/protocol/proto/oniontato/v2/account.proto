@@ -73,8 +73,19 @@ message Session {
   // a group made while it was another is dead: nothing is sent under it.
   uint64 restore_floor = 8;
   repeated string no_call_help = 10;  // origins that carry the app's traffic only: a tunnel or relay, with no way for calls
+  Directory directory = 9;        // while the host lets people in: where to look when every address has failed
 }
-message Addresses { repeated string addresses = 1; repeated string no_call_help = 3; }  // push: where the server is reached has changed
+message Addresses { repeated string addresses = 1; Directory directory = 2; repeated string no_call_help = 3; }  // push: where the server is reached has changed
+// A server's place in the public directory (the BitTorrent DHT, a BEP44 mutable item). Secret: never logged.
+message Directory {
+  bytes key = 1;          // Ed25519 public key the entry is signed with, made for this only
+  bytes reading_key = 2;  // XChaCha20-Poly1305 key the entry is sealed with, made for this only
+}
+// What a server posts there, sealed and padded to one size. A hint only: nothing is believed because of it.
+message DirectoryEntry {
+  repeated string addresses = 1;
+  int64 time = 2;  // Unix milliseconds
+}
 // How long the server keeps what no org setting governs, so that members can see it. Hours.
 message ServerKeeps {
   uint32 backup_hours = 1;             // backups may hold deleted data this long; 0: until the owner removes them
@@ -138,6 +149,7 @@ message InviteLink {
   string org = 2;
   string code = 3;
   bytes server_key = 4;       // the id of the server's key: the link stays short, and the key itself comes with the Challenge
+  Directory directory = 5;
 }
 
 message Setting {

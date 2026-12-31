@@ -246,6 +246,7 @@ impl Core {
         org_name: String,
         addresses: Vec<String>,
         verified: Vec<KnownKey>,
+        directory: Vec<u8>,
     ) -> Result<KitAccount> {
         let account = self.account()?;
         if account.user_id.is_empty() {
@@ -260,7 +261,7 @@ impl Core {
             addresses,
             username: account.username.clone(),
             verified,
-            directory: Vec::new(),
+            directory,
         })
     }
 

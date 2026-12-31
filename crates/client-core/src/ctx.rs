@@ -99,7 +99,6 @@ pub(crate) struct Ctx {
     pub db: Db,
     pub core: Arc<Mutex<Core>>,
     pub emit: Emit,
-    pub http: reqwest::Client,
     /// The client's data folder.
     pub dir: PathBuf,
     /// Set by `Client::media`; calls need it.

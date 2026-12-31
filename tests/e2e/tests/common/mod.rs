@@ -5,7 +5,7 @@
 pub mod meddler;
 
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicU32, Ordering},
@@ -13,20 +13,23 @@ use std::{
     time::Duration,
 };
 
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use futures::StreamExt as _;
 use oniontato_admin_api::{
-    ApiError, CONTENT_TYPE, CreatedInvite, CreatedOrg, NewInvite, NewOrg, prost::Message as Proto,
+    Ack, ApiError, BackupKey, BackupRow, CONTENT_TYPE, CreatedInvite, CreatedOrg, NewInvite,
+    NewOrg, prost::Message as Proto,
 };
 use oniontato_client_core::{
     AccountId, Action, AppState, Client, ClientConfig, Id,
     action::OrgAction,
     state::{
-        Account, Body, Connection, Conversation, ConversationKind, Delivery, Link, Membership,
-        Message,
+        Account, Body, Connection, Conversation, ConversationKind, Delivery, KitStatus, KitStep,
+        Link, Membership, Message, Secret,
     },
 };
 use oniontato_policy::Value as Setting;
-use oniontato_protocol::{VERSIONS, Versions};
+use oniontato_protocol::{InviteLink, VERSIONS, Versions};
+use oniontato_server::backup::{self, Occupied};
 use oniontato_server::{
     App, Db, admin,
     config::Config,
@@ -36,11 +39,13 @@ use oniontato_server::{
     reach, router,
 };
 use oniontato_tunnel::Options;
+use reqwest::Method;
 use tempfile::TempDir;
 use tokio::runtime::Runtime;
 
 /// Only a failure waits this long. A hosted test machine is several times slower than a desk.
 pub const PATIENCE: Duration = Duration::from_secs(30);
+const INVITE: &str = "oniontato://join/";
 
 /// What a release of the server would bring: its schema and the protocol versions it speaks.
 #[derive(Clone, Copy)]
@@ -223,8 +228,14 @@ impl Server {
 
     /// Starts again on the same data folder and port.
     pub async fn restart(&mut self) {
+        self.restart_as(|_| {}).await;
+    }
+
+    /// Starts again on the same data folder, with what `configure` changes.
+    pub async fn restart_as(&mut self, configure: impl FnOnce(&mut Config)) {
         self.crash();
-        let config = Config(self.app.cfg.0.clone());
+        let mut config = Config(self.app.cfg.0.clone());
+        configure(&mut config);
         let rates = self.app.limits.rates;
         let (options, programs) = (self.options.clone(), self.programs.clone());
         let run = Self::run(
@@ -308,6 +319,8 @@ pub async fn admin_at<T: Proto + Default>(
     path: &str,
     body: impl Proto,
 ) -> Result<T, (u16, ApiError)> {
+    // Asked as this computer, also when the server listens to all.
+    let listen = listen.replace("0.0.0.0", "127.0.0.1");
     let answer = http
         .request(method, format!("http://{listen}/admin/api/{path}"))
         .bearer_auth(admin::token(dir).unwrap())
@@ -322,6 +335,29 @@ pub async fn admin_at<T: Proto + Default>(
         true => Ok(T::decode(bytes).unwrap()),
         false => Err((status.as_u16(), ApiError::decode(bytes).unwrap())),
     }
+}
+
+/// The same invite, leading to `address` and nowhere else.
+pub fn readdressed(link: &str, address: &str) -> String {
+    let mut invite = read_invite(link);
+    invite.addresses = vec![address.to_owned()];
+    format!("{INVITE}{}", URL_SAFE_NO_PAD.encode(invite.encode_to_vec()))
+}
+
+/// This computer's address on its network. Nothing is sent to find it; the address asked for is reserved for
+/// documentation.
+pub fn lan() -> std::net::IpAddr {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    socket
+        .connect("192.0.2.1:9")
+        .expect("a network besides loopback");
+    socket.local_addr().unwrap().ip()
+}
+
+/// The same invite, read.
+pub fn read_invite(link: &str) -> InviteLink {
+    let code = link.strip_prefix(INVITE).unwrap();
+    InviteLink::decode(URL_SAFE_NO_PAD.decode(code).unwrap().as_slice()).unwrap()
 }
 
 /// A port nobody listens on, to be bound a little later. Tests run as many processes at once, so each port is
@@ -745,4 +781,76 @@ pub fn in_account(state: &AppState, account: AccountId) -> Option<&Account> {
         .iter()
         .find(|a| a.id == account)
         .map(|a| &**a)
+}
+
+/// Makes a kit, types the asked groups back and saves it. Returns the code.
+pub async fn make_kit(who: &Person, path: &Path) -> Secret {
+    who.client.send(Action::MakeKit);
+    let (code, ask) = who
+        .until("the code", |s| match &s.kit_step {
+            KitStep::Showing { code, ask } => Some((code.clone(), *ask)),
+            _ => None,
+        })
+        .await;
+    let groups: Vec<&str> = code.expose().split('-').collect();
+    who.client.send(Action::SaveKit {
+        typed: ask.map(|at| Secret::from(groups[at])),
+        path: path.to_owned(),
+    });
+    who.until("the kit saved", |s| {
+        matches!(s.kit, KitStatus::Saved(_)).then_some(())
+    })
+    .await;
+    code
+}
+
+/// Opens the kit and brings back what isn't there. Returns the accounts it brought.
+pub async fn use_kit(
+    who: &Person,
+    path: &Path,
+    code: &Secret,
+    sign_out_others: bool,
+) -> Vec<AccountId> {
+    who.client.send(Action::OpenKit {
+        path: path.to_owned(),
+        code: code.clone(),
+    });
+    who.until("what is in the kit", |s| {
+        matches!(s.kit_step, KitStep::Opened { .. }).then_some(())
+    })
+    .await;
+    who.client.send(Action::Restore { sign_out_others });
+    who.until("the accounts back", |s| match &s.kit_step {
+        KitStep::Restored { accounts } => Some(accounts.clone()),
+        _ => None,
+    })
+    .await
+}
+
+pub fn kit_file() -> (TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("kit");
+    (dir, path)
+}
+
+pub async fn back_up(server: &Server) -> (tempfile::TempDir, PathBuf, [u8; 32]) {
+    let row: BackupRow = server.admin(Method::POST, "backups", Ack {}).await;
+    let key: BackupKey = server.admin(Method::GET, "backup-key", Ack {}).await;
+    let held = tempfile::tempdir().unwrap();
+    let file = held.path().join(&row.file);
+    std::fs::copy(server.dir.path().join("backups").join(&row.file), &file).unwrap();
+    (held, file, backup::read_key(&key.key).unwrap())
+}
+
+/// The stopped server's computer dies, and the backup is restored into a new, empty folder.
+pub fn go_back(server: &Server, backup_file: &Path, key: [u8; 32]) {
+    let dir = server.dir.path();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        match path.is_dir() {
+            true => std::fs::remove_dir_all(path).unwrap(),
+            false => std::fs::remove_file(path).unwrap(),
+        }
+    }
+    backup::restore(backup_file, Some(key), dir, Occupied::Refuse).unwrap();
 }

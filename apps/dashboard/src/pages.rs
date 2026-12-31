@@ -30,6 +30,7 @@ use crate::{
     backups::Restore,
     dashboard::{Dashboard, Data, Job, Load, PAGES, Page, Shown},
     leave::{Choice, Ending, Leave},
+    letin::router_says,
     live::speed,
     server::{Host, Link, LinkEvent, Then},
 };
@@ -272,7 +273,12 @@ impl Dashboard {
             return Vec::new();
         };
         let status = &seen.status;
+        let router = status.router.as_ref().and_then(router_says);
         let reach = match &status.reach {
+            // An open port nothing has checked: said as it is.
+            Some(Reach::LocalOnly(_)) if router.as_ref().is_some_and(|r| !r.1.is_empty()) => {
+                router.map(|(words, _)| words).unwrap_or_default()
+            }
             Some(Reach::LocalOnly(_)) | None => {
                 "No address for others: invites work only on this computer".to_owned()
             }

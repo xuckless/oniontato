@@ -581,6 +581,7 @@ fn a_recovery_kit_brings_the_account_to_a_new_device() {
         "Home".into(),
         vec![AT.into()],
         vec![],
+        vec![7; 4],
     );
     let (code, file) = seal_kit(vec![entry.unwrap()]).unwrap();
     let kit = open_kit(&file, &code).unwrap();
@@ -588,6 +589,7 @@ fn a_recovery_kit_brings_the_account_to_a_new_device() {
         (kit[0].org_id.as_slice(), kit[0].username.as_str()),
         (&ORG[..], "ann")
     );
+    assert_eq!(kit[0].directory, [7; 4]);
 
     let mut new = empty();
     let identity = new.restore(&kit[0]).unwrap();

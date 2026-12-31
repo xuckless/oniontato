@@ -1,7 +1,8 @@
-//! The server's own certificate: from Let's Encrypt (TLS-ALPN-01, on the same port) or from files.
+//! The server's certificate: from Let's Encrypt (TLS-ALPN-01, on the same port), from files, or without a domain one
+//! the server makes itself, which apps accept at an IP address once the server has signed it.
 
 use std::cell::Cell;
-use std::io;
+use std::io::{self, Write as _};
 use std::path::Path;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Weak};
@@ -27,6 +28,7 @@ use tokio_rustls::server::TlsStream;
 
 use crate::Error;
 use crate::app::App;
+use crate::config::Config;
 use crate::health;
 use crate::reach::{self, Way};
 
@@ -99,26 +101,76 @@ fn key_folder(data_dir: &str) -> Result<std::path::PathBuf, Error> {
     Ok(folder)
 }
 
-/// None: there is nothing to do TLS with for connections that arrive under `domain`. `way` is where the state of an
-/// automatic certificate is reported.
+const OWN_CERTIFICATE: &str = "own-cert.pem";
+const OWN_KEY: &str = "own-cert.key";
+
+/// The certificate the server made itself, made on the first use and kept. No authority vouches for it and no name in
+/// it matters: apps hold it to the hash the server signs.
+fn own_certificate(data_dir: &str) -> Result<CertFiles, Error> {
+    let dir = Path::new(data_dir);
+    let (cert, key) = (dir.join(OWN_CERTIFICATE), dir.join(OWN_KEY));
+    // A crash between the two files leaves no certificate, and both are made again.
+    if !cert.exists() {
+        std::fs::create_dir_all(dir)?;
+        let made = rcgen::generate_simple_self_signed(["oniontato.invalid".to_owned()])
+            .map_err(Error::internal)?;
+        private_file(&key, made.signing_key.serialize_pem().as_bytes())?;
+        private_file(&cert, made.cert.pem().as_bytes())?;
+    }
+    CertFiles::open(cert, key).map_err(Error::internal)
+}
+
+/// Written whole, readable by the server's user alone.
+fn private_file(path: &Path, content: &[u8]) -> Result<(), Error> {
+    let partial = path.with_extension("partial");
+    // One left by a crash may have other rights.
+    let _ = std::fs::remove_file(&partial);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(&partial)?;
+    file.write_all(content)?;
+    file.sync_all()?;
+    std::fs::rename(&partial, path)?;
+    Ok(())
+}
+
+/// Whether connections to this server's own port are served the certificate it made itself.
+pub(crate) fn serves_own_certificate(cfg: &Config) -> bool {
+    match cfg.certificate {
+        None => true,
+        Some(Certificate::Automatic(_)) => cfg.domain.is_none(),
+        Some(Certificate::Files(_)) => false,
+    }
+}
+
+/// The TLS for connections that arrive under `domain`. There is always some. `way` is where the state of an automatic
+/// certificate is reported.
 pub(crate) fn acceptor(
     app: &Arc<App>,
     domain: Option<&str>,
     way: Way,
 ) -> Result<Option<TlsAcceptor>, Error> {
     let provider = Arc::new(aws_lc_rs::default_provider());
+    let own = || {
+        own_certificate(&app.cfg.data_dir).map(|files| {
+            let files: Arc<dyn ResolvesServerCert> = Arc::new(files);
+            (files, vec![HTTP], None)
+        })
+    };
     let (certificates, protocols, renewing): (Arc<dyn ResolvesServerCert>, Vec<&[u8]>, _) =
         match &app.cfg.certificate {
-            None => return Ok(None),
+            None => own()?,
             Some(Certificate::Files(CertificateFiles { cert, key })) => {
                 let files = CertFiles::open(cert.into(), key.into()).map_err(Error::internal)?;
                 (Arc::new(files), vec![HTTP], None)
             }
+            // Without a domain there is nothing to order: the automatic certificate then comes with the relay, and
+            // direct connections get the server's own.
+            Some(Certificate::Automatic(_)) if domain.is_none() => own()?,
             Some(Certificate::Automatic(AutomaticCertificate { contact_email })) => {
-                let Some(domain) = domain else {
-                    return Ok(None);
-                };
-                let mut state = AcmeConfig::new_with_provider([domain], Arc::clone(&provider))
+                let mut state = AcmeConfig::new_with_provider(domain, Arc::clone(&provider))
                     .contact(contact_email.iter().map(|email| format!("mailto:{email}")))
                     .cache(DirCache::new(key_folder(&app.cfg.data_dir)?))
                     .directory(DIRECTORY)
@@ -179,7 +231,6 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::config::Config;
 
     #[tokio::test]
     async fn a_certificate_that_cant_be_ordered_says_why_and_keys_stay_private() {

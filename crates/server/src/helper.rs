@@ -11,7 +11,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use oniontato_admin_api::tunnel_status::State;
-use oniontato_admin_api::{Tunnel, TunnelStatus, WayChoice, way_choice::Way};
+use oniontato_admin_api::{Direct, Tunnel, TunnelStatus, WayChoice, way_choice::Way};
 use oniontato_protocol::Ack;
 use oniontato_protocol::address::{self, Span};
 use sha2::{Digest, Sha256};
@@ -700,6 +700,7 @@ pub(crate) async fn run(app: Arc<App>, listening: SocketAddr) {
 pub async fn choose(app: &App, choice: WayChoice) -> Result<TunnelStatus, Error> {
     let data_dir = Path::new(&app.cfg.data_dir);
     let mut config = Config::load(data_dir)?;
+    let mut router = false;
     let chosen = match choice.way {
         Some(Way::Tunnel(tunnel)) => {
             Tunnel::try_from(tunnel).map_err(|_| Error::bad_request("There is no such way in."))?
@@ -717,6 +718,11 @@ pub async fn choose(app: &App, choice: WayChoice) -> Result<TunnelStatus, Error>
             reach::add_origin(app, origin);
             Tunnel::None
         }
+        // The router's outcome decides whether a tunnel runs.
+        Some(Way::Anywhere(_)) => {
+            router = true;
+            Tunnel::None
+        }
         None => return Err(Error::bad_request("Choose a way in.")),
     };
     if chosen == Tunnel::Tailscale {
@@ -725,10 +731,28 @@ pub async fn choose(app: &App, choice: WayChoice) -> Result<TunnelStatus, Error>
             .map_err(Error::conflict)?;
     }
     config.0.tunnel = chosen as i32;
+    if router {
+        config.0.direct = Direct::Router as i32;
+    } else if config.direct() == Direct::Router {
+        config.0.direct = Direct::Off as i32;
+    }
+    if let Some(private) = choice.keep_address_private {
+        config.0.keep_address_private = private;
+    }
     config.save()?;
-    // Said here too, so that what was true of the one before is never read as true of this one.
-    reach::tunnel_chosen(app, chosen);
-    app.tunnels.choice.send_replace(chosen);
+    reach::keep_private(app, config.keep_address_private);
+    // Before the tunnel, so that nothing the router says from now on undoes it.
+    app.portmap.want(router);
+    if router {
+        app.portmap.again();
+    }
+    // A tunnel that already stands in for the router stays, and its address with it.
+    let stands_in = router && *app.tunnels.choice.borrow() == Tunnel::Cloudflare;
+    if !stands_in {
+        // Said here too, so that what was true of the one before is never read as true of this one.
+        reach::tunnel_chosen(app, chosen);
+        app.tunnels.choice.send_replace(chosen);
+    }
     Ok(reach::tunnel_status(app))
 }
 

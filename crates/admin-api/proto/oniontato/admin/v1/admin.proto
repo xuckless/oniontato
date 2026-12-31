@@ -60,6 +60,8 @@ message Status {
   uint32 files_moving = 16;
   Check worst = 17;  // the worst of `GET health`
   BackupHealth backups = 18;
+  RouterStatus router = 19;
+  bool address_private = 20;  // nothing is posted in the public directory, so a new address needs a new invite
 }
 
 // Where the backups are kept, in terms of the disk the data is on.
@@ -177,6 +179,21 @@ message WayChoice {
   oneof way {
     Tunnel tunnel = 1;
     string origin = 2;
+    // People anywhere: the router's port, and the Cloudflare tunnel by itself while the router gives none.
+    oniontato.v2.Ack anywhere = 3;
+  }
+  // Said with the click, to set ServerConfig's field of the same name. Unset keeps what it was.
+  optional bool keep_address_private = 4;
+}
+
+// Where the ports asked of the home router stand.
+message RouterStatus {
+  oneof state {
+    oniontato.v2.Ack off = 1;
+    oniontato.v2.Ack asking = 2;
+    string unchecked = 3;  // the outside address: the port is open, and no check went out and came back
+    string online = 4;     // the outside address, checked
+    string problem = 5;    // why there is no port, in plain words
   }
 }
 
@@ -234,6 +251,18 @@ message ServerConfig {
   repeated string public_origins = 21;
   // Changed only by `PUT way`, never by `PUT config`.
   Tunnel tunnel = 22;
+  // Who on other computers may connect straight to a server that made its own certificate. A domain, certificate files
+  // and a proxy don't go by this.
+  Direct direct = 23;
+  // Don't post where the server is in the public directory, so its computers don't see this one's address. Invites then
+  // stop working when the address changes. The dashboard shows this the other way round: "Keep invites working".
+  bool keep_address_private = 24;
+}
+
+enum Direct {
+  DIRECT_OFF = 0;     // nobody: such a connection is closed before TLS
+  DIRECT_HOME = 1;    // only my home network
+  DIRECT_ROUTER = 2;  // people anywhere, through a port the router opened
 }
 
 message OrgSummary {

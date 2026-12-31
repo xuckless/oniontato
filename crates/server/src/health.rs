@@ -10,7 +10,8 @@ use oniontato_admin_api::tunnel_status::State as TunnelState;
 use oniontato_admin_api::{Check, CheckState, Tunnel, TunnelStatus};
 
 use crate::app::App;
-use crate::{Error, backup, reach};
+use crate::portmap::Outcome;
+use crate::{Error, backup, reach, tls};
 
 const GIB: u64 = 1024 * 1024 * 1024;
 const HOUR_MS: i64 = 3_600_000;
@@ -22,18 +23,27 @@ const CLOCK_SLACK_MS: i64 = 5 * 60_000;
 /// How long a sleep is worth telling of.
 const SLEEP_TOLD_MS: i64 = 7 * DAY_MS;
 
+/// Whose certificate the server answers with.
+#[derive(Clone, Copy)]
+enum Served {
+    /// One it made itself, which apps check against the server's key.
+    Own,
+    /// The owner's or an authority's, with its end once one has been served.
+    Ends(Option<i64>),
+}
+
 /// What the checks look at.
 struct Facts {
     now: i64,
     reach: Reach,
+    /// Where the ports asked of the router stand.
+    router: Outcome,
     led_here: Vec<String>,
     reach_checked_at: Option<i64>,
     tunnel: TunnelStatus,
     /// The relay's state, when one is set.
     relay: Option<Reach>,
-    has_certificate: bool,
-    /// When the certificate last served ends.
-    certificate_ends: Option<i64>,
+    certificate: Served,
     /// The newest moment the database holds, or why it didn't answer.
     database: Result<i64, String>,
     /// When the newest backup was made, or why the folder of backups can't be read.
@@ -71,21 +81,40 @@ fn broken(title: &str, means: impl Into<String>, next: &str) -> Check {
 
 fn reachable(f: &Facts) -> Option<Check> {
     const TITLE: &str = "Reachable from outside";
-    let check = match &f.reach {
-        Reach::Online(_) => fine(
+    let check = match (&f.reach, f.router) {
+        (Reach::Online(_), _) => fine(
             TITLE,
             match f.led_here.is_empty() {
                 true => "The relay or certificate service reaches this server.".to_owned(),
                 false => format!("{} leads here.", f.led_here.join(", ")),
             },
         ),
-        Reach::Connecting(_) => look(TITLE, "An address is still being tried.", "Wait a minute."),
-        Reach::LocalOnly(_) => look(
+        (Reach::Problem(problem), _) => broken(TITLE, problem.clone(), "Follow what it says."),
+        (_, Outcome::Opened { .. }) => look(
             TITLE,
-            "Only this computer and its network can reach the server.",
-            "Use \"Let people in\" to give it an address.",
+            "The router opened the port. Not checked from outside.",
+            "Ask somebody outside your network to join. If they can't, use the tunnel in \"Let people in\".",
         ),
-        Reach::Problem(problem) => broken(TITLE, problem.clone(), "Follow what it says."),
+        (_, Outcome::Asking) => look(
+            TITLE,
+            "The router is being asked to open a port.",
+            "Wait a minute.",
+        ),
+        (Reach::Connecting(_), _) => {
+            look(TITLE, "An address is still being tried.", "Wait a minute.")
+        }
+        (Reach::LocalOnly(_), router) => match router.problem() {
+            Some(problem) => look(
+                TITLE,
+                problem,
+                "Use the free tunnel in \"Let people in\" instead.",
+            ),
+            None => look(
+                TITLE,
+                "Only this computer and its network can reach the server.",
+                "Use \"Let people in\" to give it an address.",
+            ),
+        },
     };
     Some(Check {
         at: f.reach_checked_at,
@@ -96,30 +125,39 @@ fn reachable(f: &Facts) -> Option<Check> {
 fn certificate(f: &Facts) -> Option<Check> {
     const TITLE: &str = "Certificate";
     const RENEW: &str = "Renew the certificate files, or see in the logs why it wasn't renewed.";
-    let check = match f.certificate_ends {
-        _ if !f.has_certificate => fine(
-            TITLE,
-            "This server has no certificate of its own: a tunnel or proxy in front of it does the encryption.",
+    let (ends, check) = match f.certificate {
+        Served::Own => (
+            None,
+            fine(
+                TITLE,
+                "The server answers with a certificate it made itself, which apps check against the server's key. \
+                 Behind a tunnel or proxy, that one does the encryption.",
+            ),
         ),
-        None => look(
-            TITLE,
-            "No certificate has been served yet, so its end date isn't known.",
-            "Open the server's address once; if that fails, see \"Reachable from outside\".",
+        Served::Ends(None) => (
+            None,
+            look(
+                TITLE,
+                "No certificate has been served yet, so its end date isn't known.",
+                "Open the server's address once; if that fails, see \"Reachable from outside\".",
+            ),
         ),
-        Some(ends) if ends <= f.now => broken(
-            TITLE,
-            "The certificate has ended, so apps refuse to connect.",
-            RENEW,
+        Served::Ends(Some(ends)) => (
+            Some(ends),
+            if ends <= f.now {
+                broken(
+                    TITLE,
+                    "The certificate has ended, so apps refuse to connect.",
+                    RENEW,
+                )
+            } else if ends - f.now < CERTIFICATE_DUE_MS {
+                look(TITLE, "The certificate ends within two weeks.", RENEW)
+            } else {
+                fine(TITLE, "The certificate is valid.")
+            },
         ),
-        Some(ends) if ends - f.now < CERTIFICATE_DUE_MS => {
-            look(TITLE, "The certificate ends within two weeks.", RENEW)
-        }
-        Some(_) => fine(TITLE, "The certificate is valid."),
     };
-    Some(Check {
-        at: f.certificate_ends.filter(|_| f.has_certificate),
-        ..check
-    })
+    Some(Check { at: ends, ..check })
 }
 
 fn tunnel(f: &Facts) -> Option<Check> {
@@ -339,12 +377,15 @@ pub async fn check(app: &Arc<App>) -> Result<Vec<Check>, Error> {
     Ok(checks(&Facts {
         now: app.now(),
         reach: reach::state(app),
+        router: app.portmap.outcome(),
         led_here: reach::led_here(app),
         reach_checked_at: reach::checked_at(app),
         tunnel: reach::tunnel_status(app),
         relay: reach::relay_state(app),
-        has_certificate: app.cfg.certificate.is_some(),
-        certificate_ends: (ends > 0).then_some(ends),
+        certificate: match tls::serves_own_certificate(&app.cfg) {
+            true => Served::Own,
+            false => Served::Ends((ends > 0).then_some(ends)),
+        },
         database,
         last_backup: backup::last_at(app).await.map_err(|e| e.to_string()),
         backup_every_hours: app.cfg.backup_every_hours,
@@ -420,8 +461,8 @@ mod tests {
             reach_checked_at: Some(NOW),
             tunnel: TunnelStatus::default(),
             relay: None,
-            has_certificate: true,
-            certificate_ends: Some(NOW + 60 * DAY_MS),
+            router: Outcome::Off,
+            certificate: Served::Ends(Some(NOW + 60 * DAY_MS)),
             database: Ok(NOW),
             last_backup: Ok(Some(NOW - HOUR_MS)),
             backup_every_hours: 24,
@@ -443,7 +484,7 @@ mod tests {
     fn each_check_says_how_bad_it_is_and_the_worst_comes_first() {
         use CheckState::{Broken, Fine, Look};
         type Case = (fn(&mut Facts), &'static str, CheckState);
-        let cases: [Case; 25] = [
+        let cases: [Case; 28] = [
             (
                 |f| f.reach = Reach::LocalOnly(Ack {}),
                 "Reachable from outside",
@@ -454,14 +495,33 @@ mod tests {
                 "Reachable from outside",
                 Broken,
             ),
-            (|f| f.has_certificate = false, "Certificate", Fine),
-            (|f| f.certificate_ends = None, "Certificate", Look),
+            (|f| f.certificate = Served::Own, "Certificate", Fine),
+            (|f| f.certificate = Served::Ends(None), "Certificate", Look),
             (
-                |f| f.certificate_ends = Some(NOW + DAY_MS),
+                |f| (f.reach, f.router) = (Reach::LocalOnly(Ack {}), Outcome::NoAnswer),
+                "Reachable from outside",
+                Look,
+            ),
+            (
+                |f| (f.reach, f.router) = (Reach::LocalOnly(Ack {}), Outcome::Asking),
+                "Reachable from outside",
+                Look,
+            ),
+            (
+                |f| (f.reach, f.router) = (Reach::Online(Ack {}), Outcome::Refused),
+                "Reachable from outside",
+                Fine,
+            ),
+            (
+                |f| f.certificate = Served::Ends(Some(NOW + DAY_MS)),
                 "Certificate",
                 Look,
             ),
-            (|f| f.certificate_ends = Some(NOW), "Certificate", Broken),
+            (
+                |f| f.certificate = Served::Ends(Some(NOW)),
+                "Certificate",
+                Broken,
+            ),
             (
                 |f| tunnelled(f, TunnelState::Online(Ack {})),
                 "Tunnel",

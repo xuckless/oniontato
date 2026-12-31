@@ -15,6 +15,7 @@ use crate::{
     AccountId, Id, conversations,
     ctx::{Ctx, Error, random, reply},
     db::{Db, Table},
+    directory::Looks,
     event::Change,
     features, messages, net,
     state::{Account, Join, Keeps},
@@ -49,6 +50,9 @@ pub(crate) struct Facts {
     pub keeps: Vec<u8>,
     /// Until this device's first session: it came from a recovery kit, and asks to be let in with that proof.
     pub recovery: Option<Recovering>,
+    /// The wire `Directory`: where to look when every address has failed. Secret, never logged.
+    #[serde(default)]
+    pub directory: Vec<u8>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -78,6 +82,19 @@ impl Facts {
             if self.addresses.len() < ADDRESSES_KEPT && !self.addresses.contains(origin) {
                 self.addresses.push(origin.clone());
             }
+        }
+    }
+
+    pub(crate) fn directory(&self) -> Option<protocol::Directory> {
+        let wire = protocol::Directory::decode(self.directory.as_slice()).ok()?;
+        (!wire.key.is_empty()).then_some(wire)
+    }
+
+    /// The server's place in the directory, as it last said it. It says none while it lets nobody in, which takes
+    /// nothing back.
+    pub(crate) fn keep_directory(&mut self, told: Option<&protocol::Directory>) {
+        if let Some(told) = told {
+            self.directory = told.encode_to_vec();
         }
     }
 
@@ -183,14 +200,29 @@ pub(crate) fn newer(
         return Ok(Some((facts.org_name, Vec::new())));
     }
     facts.also(&link.addresses);
+    // As with addresses, a link can't replace what the server itself said.
+    if facts.directory().is_none() {
+        facts.keep_directory(link.directory.as_ref());
+    }
     facts.save(db)?;
     Ok(Some((facts.org_name, facts.addresses)))
 }
 
 /// What the link leads to, asked of the server itself. `problem`: why joining by it was just refused.
-pub(crate) async fn preview(link: String, problem: Option<String>) -> Result<Join, Error> {
+pub(crate) async fn preview(
+    link: String,
+    may_look: bool,
+    problem: Option<String>,
+) -> Result<Join, Error> {
     let to = invite(&link)?;
-    let greeted = net::greet(&to.addresses, &to.org, &to.server_key).await?;
+    let greeted = net::find(
+        &to.addresses,
+        &to.org,
+        &to.server_key,
+        to.directory.as_ref().filter(|_| may_look),
+        &mut Looks::default(),
+    )
+    .await?;
     let org = greeted.challenge.org.unwrap_or_default();
     Ok(Join::Preview {
         waits: to.code.is_empty() && org.join_mode() == protocol::JoinMode::Approval,
@@ -211,6 +243,8 @@ pub(crate) struct Newcomer {
     /// What the person accepted.
     pub rules: String,
     pub session_only: bool,
+    /// Whether the public directory may be asked for the server.
+    pub may_look: bool,
 }
 
 /// A new account that is ready to run.
@@ -311,7 +345,14 @@ pub(crate) fn sweep(dir: &Path, key: &[u8; 32], listed: &[AccountId]) -> Result<
 pub(crate) async fn register(dir: &Path, key: &[u8; 32], who: Newcomer) -> Result<Joined, Error> {
     let to = invite(&who.link)?;
     let mut begun = Begun::new(dir, key, who.session_only)?;
-    let mut greeted = net::greet(&to.addresses, &to.org, &to.server_key).await?;
+    let mut greeted = net::find(
+        &to.addresses,
+        &to.org,
+        &to.server_key,
+        to.directory.as_ref().filter(|_| who.may_look),
+        &mut Looks::default(),
+    )
+    .await?;
     let org_id = Id::from_slice(&greeted.challenge.org_id)
         .ok_or(Error::Protocol)?
         .0;
@@ -342,6 +383,9 @@ pub(crate) async fn register(dir: &Path, key: &[u8; 32], who: Newcomer) -> Resul
         device_id,
         ..Facts::default()
     };
+    facts.keep_directory(to.directory.as_ref());
+    // The one that answered goes first: it may be one the directory gave.
+    facts.learn(std::slice::from_ref(&greeted.address));
     facts.set_org(greeted.challenge.org.as_ref());
     match greeted
         .socket
@@ -354,6 +398,7 @@ pub(crate) async fn register(dir: &Path, key: &[u8; 32], who: Newcomer) -> Resul
             let session = reply!(body, Session)?;
             let me = session.me.ok_or(Error::Protocol)?;
             introduce(&begun.db, &mut begun.core, &mut facts, &me)?;
+            facts.keep_directory(session.directory.as_ref());
             facts.token = session.token;
             facts.policy = protocol::Policy {
                 settings: session.policy,
@@ -430,9 +475,10 @@ pub(crate) fn load(ctx: &Ctx, facts: &Facts) -> Result<Account, Error> {
 }
 
 /// The server is reached elsewhere now.
-pub(crate) fn moved(ctx: &Ctx, addresses: &[String]) -> Result<(), Error> {
+pub(crate) fn moved(ctx: &Ctx, told: &protocol::Addresses) -> Result<(), Error> {
     let mut facts = Facts::load(&ctx.db)?;
-    facts.learn(addresses);
+    facts.learn(&told.addresses);
+    facts.keep_directory(told.directory.as_ref());
     facts.save(&ctx.db)
 }
 
@@ -513,6 +559,7 @@ pub(crate) async fn connected(
     facts.keeps = session.keeps.unwrap_or_default().encode_to_vec();
     facts.learn(&session.addresses);
     features::calls_reached(ctx, &session.no_call_help);
+    facts.keep_directory(session.directory.as_ref());
     let me = session.me.ok_or(Error::Protocol)?;
     // Let in while it waited: this is its first session.
     if facts.user_id == [0; 16] {

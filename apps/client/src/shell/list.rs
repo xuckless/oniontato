@@ -3,7 +3,9 @@
 use oniontato_client_core::{
     AccountId, Action,
     action::OrgAction,
-    state::{Account, Connection, Conversation, ConversationKind, Membership, OrgPage, Route},
+    state::{
+        Account, Connection, Conversation, ConversationKind, Membership, OrgPage, Privacy, Route,
+    },
 };
 use oniontato_ui_kit::{
     avatar, count_badge, image_source, row, section_label,
@@ -255,6 +257,8 @@ impl Render for ListPane {
             );
         }
 
+        // At the private level nobody is asked where the server is unless the person says so.
+        let private = state.privacy(account) == Privacy::Private;
         // The connection in words unless it is fine.
         let (status, retry) = match &account.connection {
             Connection::Online => (None, false),
@@ -284,6 +288,18 @@ impl Render for ListPane {
                     .on_click(move |_, _, cx| {
                         store::send(Action::Org(id, OrgAction::Reconnect), cx)
                     })
+            }))
+            .children((retry && private).then(|| {
+                Button::new("look-for-server", "Look for the server in the public directory")
+                    .variant(Variant::Secondary)
+                    .on_click(move |_, _, cx| {
+                        store::send(Action::Org(id, OrgAction::LookForServer), cx)
+                    })
+            }))
+            .children((retry && private).then(|| {
+                Text::muted(
+                    "Computers in BitTorrent's public network then see this device's internet address.",
+                )
             }));
 
         div()

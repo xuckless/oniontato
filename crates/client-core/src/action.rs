@@ -91,6 +91,9 @@ pub enum Action {
 pub enum OrgAction {
     Open(OrgPage),
     Reconnect,
+    /// Reconnect, and ask the public directory even at the private privacy level: its computers then see this device's
+    /// address.
+    LookForServer,
     /// Leaves the org on this device and wipes its data here.
     SignOut,
     Search(String),

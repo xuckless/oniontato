@@ -2,63 +2,14 @@
 
 mod common;
 
-use std::path::Path;
-
-use common::{Person, Seat, Server, in_account};
+use common::{Person, Seat, Server, back_up, go_back, in_account, kit_file, make_kit, use_kit};
 use oniontato_client_core::{
     AccountId, Action, AppState,
     action::OrgAction,
-    state::{
-        Account, Body, Connection, KitDue, KitStatus, KitStep, Membership, OrgPage, Secret, Trust,
-    },
+    state::{Account, Body, Connection, KitDue, KitStep, Membership, OrgPage, Trust},
 };
 use oniontato_policy::{Value, keys};
 use oniontato_server::limits::{Rate, Rates};
-use tempfile::TempDir;
-
-/// Makes a kit, types the asked groups back and saves it. Returns the code.
-async fn make_kit(who: &Person, path: &Path) -> Secret {
-    who.client.send(Action::MakeKit);
-    let (code, ask) = who
-        .until("the code", |s| match &s.kit_step {
-            KitStep::Showing { code, ask } => Some((code.clone(), *ask)),
-            _ => None,
-        })
-        .await;
-    let groups: Vec<&str> = code.expose().split('-').collect();
-    who.client.send(Action::SaveKit {
-        typed: ask.map(|at| Secret::from(groups[at])),
-        path: path.to_owned(),
-    });
-    who.until("the kit saved", |s| {
-        matches!(s.kit, KitStatus::Saved(_)).then_some(())
-    })
-    .await;
-    code
-}
-
-/// Opens the kit and brings back what isn't there. Returns the accounts it brought.
-async fn use_kit(
-    who: &Person,
-    path: &Path,
-    code: &Secret,
-    sign_out_others: bool,
-) -> Vec<AccountId> {
-    who.client.send(Action::OpenKit {
-        path: path.to_owned(),
-        code: code.clone(),
-    });
-    who.until("what is in the kit", |s| {
-        matches!(s.kit_step, KitStep::Opened { .. }).then_some(())
-    })
-    .await;
-    who.client.send(Action::Restore { sign_out_others });
-    who.until("the accounts back", |s| match &s.kit_step {
-        KitStep::Restored { accounts } => Some(accounts.clone()),
-        _ => None,
-    })
-    .await
-}
 
 async fn sees<T>(
     who: &Person,
@@ -78,12 +29,6 @@ fn refused_saying(words: &'static str) -> impl Fn(&Account) -> Option<()> {
         Connection::Refused { message } => message.contains(words).then_some(()),
         _ => None,
     }
-}
-
-fn kit_file() -> (TempDir, std::path::PathBuf) {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("kit");
-    (dir, path)
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -383,4 +328,57 @@ async fn a_recovery_that_is_rate_limited_is_tried_again() {
             .then_some(())
     })
     .await;
+}
+
+/// A backup from before a kit was used knows nothing of the device the kit added. That device isn't signed up there,
+/// and no kit is blamed for it; the kit itself still works.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kit_works_against_a_server_restored_from_a_backup() {
+    let mut server = Server::start().await;
+    let [mut ann, ben] = Seat::org(&server, ["ann", "ben"]).await;
+    let chat = ann.direct("ben").await;
+    ben.enters(chat).await;
+    ann.says(chat, "before").await;
+    let (_dir, path) = kit_file();
+    let code = make_kit(&ann.person, &path).await;
+    let (_held, file, key) = back_up(&server).await;
+
+    let mut since = Person::new("ann");
+    let added = use_kit(&since, &path, &code, true).await[0];
+    sees(&since, added, "online", online).await;
+    sees(
+        &ann.person,
+        ann.account,
+        "why it was signed out",
+        refused_saying("recovery kit"),
+    )
+    .await;
+    server.stop().await;
+    go_back(&server, &file, key);
+    server.restart().await;
+
+    sees(
+        &since,
+        added,
+        "that it isn't signed up",
+        refused_saying("not signed up"),
+    )
+    .await;
+    // Her first device is there again, as the backup has it.
+    ann.person.stop();
+    ann.person.start();
+    sees(&ann.person, ann.account, "online", online).await;
+    ann.person.stop();
+    since.stop();
+
+    let new = Person::new("ann");
+    let account = use_kit(&new, &path, &code, false).await[0];
+    sees(&new, account, "online", online).await;
+    sees(&new, account, "the chat", |a| {
+        let c = a.conversations.iter().find(|c| c.id == chat)?;
+        (c.membership == Membership::Joined).then_some(())
+    })
+    .await;
+    ben.says(chat, "after the restore").await;
+    new.reads(account, chat, "after the restore").await;
 }

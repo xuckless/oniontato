@@ -19,8 +19,11 @@ pub(crate) mod files;
 pub(crate) mod linking;
 mod org;
 mod people;
+pub(crate) mod recovery;
 mod reports;
 mod search;
+
+pub(crate) use org::devices;
 
 pub(crate) enum FeatureEvent {
     Calls(calls::Event),
@@ -88,7 +91,7 @@ pub(crate) async fn on_push(ctx: Arc<Ctx>, body: &server_frame::Body) -> Result<
         reports::arrived(&ctx, report);
         return Ok(true);
     }
-    if org::on_push(&ctx, body) {
+    if org::on_push(&ctx, body) || recovery::on_push(&ctx, body) {
         return Ok(true);
     }
     calls::on_push(ctx, body).await

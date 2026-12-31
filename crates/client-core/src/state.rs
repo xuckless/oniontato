@@ -8,6 +8,7 @@ use std::{
 
 use oniontato_media::{Access, Chosen, DeviceKind, Devices};
 use oniontato_policy::keys;
+use zeroize::Zeroizing;
 
 use crate::{AccountId, Id};
 
@@ -25,6 +26,109 @@ pub struct AppState {
     pub notices_made: u64,
     pub settings: LocalSettings,
     pub lock: Lock,
+    /// Whether this app has made a recovery kit.
+    pub kit: KitStatus,
+    /// What is under way with one.
+    pub kit_step: KitStep,
+}
+
+/// Whether the person has a recovery kit. Unasked -(first message)-> Offered -(later)-> Later; (Offered or Later)
+/// -(never)-> Refused; (any) -(saved, or used)-> Saved.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum KitStatus {
+    #[default]
+    Unasked,
+    Offered,
+    Later,
+    Refused,
+    /// With these accounts in it: one joined since is not.
+    Saved(Vec<AccountId>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KitEvent {
+    Wrote,
+    Later,
+    Never,
+}
+
+impl KitStatus {
+    /// Every transition that an action makes by itself is a row here; saving replaces the status.
+    pub fn after(&self, event: KitEvent) -> Self {
+        match (self, event) {
+            (Self::Unasked, KitEvent::Wrote) => Self::Offered,
+            (Self::Offered | Self::Later, KitEvent::Later) => Self::Later,
+            (Self::Offered | Self::Later, KitEvent::Never) => Self::Refused,
+            (status, _) => status.clone(),
+        }
+    }
+}
+
+/// What the person should hear about their kit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KitDue {
+    /// Ask whether to make one.
+    Offer,
+    /// A quiet reminder.
+    Remind,
+    /// An org joined since the kit was saved is not in it.
+    OutOfDate,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum KitStep {
+    #[default]
+    Idle,
+    /// Made: the code is shown, then the groups at `ask` are typed back. Shown once, never stored.
+    Showing { code: Secret, ask: [usize; 2] },
+    /// A kit was opened: what is in it.
+    Opened { orgs: Vec<KitOrg> },
+    /// These accounts came back; each signs itself in, and shows the person's other devices.
+    Restored { accounts: Vec<AccountId> },
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct KitOrg {
+    pub name: String,
+    pub username: String,
+    /// On this device already, so it is left as it is.
+    pub already: bool,
+}
+
+/// A recovery code, or part of one: wiped when the last copy goes, and never printed.
+#[derive(Clone, Default, PartialEq)]
+pub struct Secret(Arc<Zeroizing<String>>);
+
+impl Secret {
+    pub fn new(text: Zeroizing<String>) -> Self {
+        Self(Arc::new(text))
+    }
+
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<&str> for Secret {
+    fn from(text: &str) -> Self {
+        Self::new(Zeroizing::new(text.to_owned()))
+    }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Secret")
+    }
+}
+
+/// A device that a recovery kit added to the account after this one was.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RecoveryWarning {
+    pub device_id: Vec<u8>,
+    pub device_name: String,
+    pub at: i64,
+    /// An admin has yet to let it in.
+    pub pending: bool,
 }
 
 /// The app lock.
@@ -49,6 +153,22 @@ pub enum NotificationText {
 }
 
 impl AppState {
+    pub fn kit_due(&self) -> Option<KitDue> {
+        // Accounts that can be in a kit: kept here and known to their server.
+        let mut eligible = self
+            .accounts
+            .iter()
+            .filter(|a| !a.session_only && a.me != Id::default());
+        match &self.kit {
+            KitStatus::Offered => eligible.next().map(|_| KitDue::Offer),
+            KitStatus::Later => eligible.next().map(|_| KitDue::Remind),
+            KitStatus::Saved(kept) => eligible
+                .any(|a| !kept.contains(&a.id))
+                .then_some(KitDue::OutOfDate),
+            KitStatus::Unasked | KitStatus::Refused => None,
+        }
+    }
+
     /// The org wants a PIN before it is shown, and there is none.
     pub fn needs_pin(&self, account: &Account) -> bool {
         self.lock == Lock::Off && account.policy.flag(keys::SECURITY_APP_LOCK)
@@ -189,6 +309,8 @@ pub struct Account {
     /// Loaded ones only.
     pub timelines: BTreeMap<Id, Arc<Timeline>>,
     pub devices: Vec<Device>,
+    /// Times a recovery kit was used on this account after this device was added.
+    pub recoveries: Vec<RecoveryWarning>,
     pub invites: Vec<Invite>,
     /// Admins only: who waits to be let in.
     pub join_requests: Vec<JoinRequest>,
@@ -296,6 +418,8 @@ pub struct Member {
     pub last_seen_at: i64,
     pub avatar: Option<Arc<[u8]>>,
     pub suspended: bool,
+    /// Suspended, and a recovery kit was used on the account: restoring lets whoever holds it back in.
+    pub kit_used: bool,
     /// Adds to `role`.
     pub custom_role: Option<Id>,
     /// Guests: when their time is over.
@@ -515,6 +639,8 @@ pub struct Device {
     pub current: bool,
     /// An admin has yet to approve it.
     pub pending: bool,
+    /// It came with a recovery kit.
+    pub recovery: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -535,6 +661,8 @@ pub struct JoinRequest {
     pub display_name: String,
     pub device_name: String,
     pub created_at: i64,
+    /// The new device came with a recovery kit.
+    pub recovery: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

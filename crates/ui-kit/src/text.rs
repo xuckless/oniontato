@@ -102,6 +102,21 @@ pub const REPORT_SEEN_BY: &str = "Those who handle reports see who wrote it, you
 pub const REPORT_WORD: &str =
     "This chat is encrypted, so the author and text of a report are the reporter's word.";
 
+/// What a recovery kit is.
+pub const KIT: &str = "A recovery kit brings your account, your orgs and the people you verified back on a new device. It doesn't bring back messages: a new device only reads new ones.";
+
+/// Said wherever a kit is made.
+pub const KIT_HOLDER: &str = "Whoever has this file and the code can become you.";
+
+/// What can't be done about a stolen kit.
+pub const KIT_STOLEN: &str = "A kit can't be cancelled or changed. Against a stolen one, an admin can suspend your account; you would then need a new account, under another username.";
+
+/// Said at the end of a recovery.
+pub const KIT_DEVICES: &str = "Your accounts are back on this computer. Sign out any device below that is lost, stolen or not yours.";
+
+/// Said where an admin can restore a suspended member whose account a kit was used on.
+pub const KIT_RESTORE: &str = "A recovery kit was used on this account. If the kit was stolen, restoring lets its holder back in; the only way out for the real person is then a new account, under another username.";
+
 /// Said before a person is blocked.
 pub const BLOCK: &str = "Their messages are hidden on this computer, and they can't call or message you directly. You both still see each other in shared channels. Admins and moderators can do what they could before. They aren't told. This applies to this computer and to devices you link from now on.";
 

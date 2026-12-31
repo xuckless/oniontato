@@ -15,6 +15,7 @@ message ClientFrame {
     Authenticate authenticate = 10;
     ResumeSession resume = 11;
     Register register = 12;
+    Recover recover = 190;
     LinkOpen link_open = 13;
     // Signed in
     ListMembers list_members = 20;
@@ -117,5 +118,6 @@ message ServerFrame {
     Ticket ticket = 102;
     // Ways in
     Addresses addresses = 120;       // push
+    RecoveryWarnings recovery_warnings = 190;  // push: replaces what was pushed before
   }
 }

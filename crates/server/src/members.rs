@@ -124,7 +124,8 @@ impl Standing {
 
 const COLUMNS: &str =
     "SELECT id, org_id, username, display_name, account_key, role, joined_at, last_seen_at,
-     avatar_version, suspended, removed_at IS NOT NULL, custom_role, leaves_at, coalesce(grants, '')
+     avatar_version, suspended, removed_at IS NOT NULL, custom_role, leaves_at, coalesce(grants, ''),
+     suspended AND EXISTS (SELECT 1 FROM devices d WHERE d.user_id = users.id AND d.recovered_at IS NOT NULL)
      FROM users LEFT JOIN roles ON role_id = custom_role";
 
 pub(crate) struct UserRow {
@@ -138,6 +139,8 @@ pub(crate) struct UserRow {
     pub last_seen_at: i64,
     pub avatar_version: u32,
     pub suspended: bool,
+    /// Suspended, and a recovery kit was used on the account.
+    pub kit_used: bool,
     pub custom_role: Option<[u8; 16]>,
     /// What it lets through besides `role`.
     pub grants: Vec<String>,
@@ -163,6 +166,7 @@ impl UserRow {
             custom_role: row.get(11)?,
             leaves_at: row.get(12)?,
             grants: grants(&row.get::<_, String>(13)?),
+            kit_used: row.get(14)?,
         })
     }
 
@@ -194,6 +198,7 @@ impl UserRow {
                 .unwrap_or_default()
                 .into(),
             leaves_at: self.leaves_at.unwrap_or(0),
+            kit_used: self.kit_used,
         }
     }
 
@@ -326,6 +331,29 @@ pub(crate) fn enroll(
     Ok(user)
 }
 
+/// The member whose account key this is, unless they were removed.
+pub(crate) fn by_account(
+    c: &Connection,
+    org: [u8; 16],
+    account_key: &[u8],
+) -> Result<Option<UserRow>, Error> {
+    Ok(select(
+        c,
+        org,
+        "removed_at IS NULL AND account_key = ?2",
+        &account_key,
+    )?
+    .pop())
+}
+
+pub(crate) fn banned(c: &Connection, org: [u8; 16], account_key: &[u8]) -> Result<bool, Error> {
+    Ok(c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM bans WHERE org_id = ?1 AND account_key = ?2)",
+        params![org, account_key],
+        |row| row.get(0),
+    )?)
+}
+
 /// The admins and owners who can act.
 pub(crate) fn admins(c: &Connection, org: [u8; 16]) -> Result<Vec<[u8; 16]>, Error> {
     let filter = "removed_at IS NULL AND suspended = 0 AND role >= ?2";
@@ -363,7 +391,7 @@ fn select(
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
-fn find(c: &Connection, org: [u8; 16], user: [u8; 16]) -> Result<UserRow, Error> {
+pub(crate) fn find(c: &Connection, org: [u8; 16], user: [u8; 16]) -> Result<UserRow, Error> {
     select(c, org, "id = ?2", &user)?
         .pop()
         .ok_or_else(|| Error::not_found("There is no such member."))
@@ -738,6 +766,7 @@ async fn rows(
                         joined_at: user.joined_at,
                         last_seen_at: user.last_seen_at,
                         suspended: user.suspended,
+                        kit_used: user.kit_used,
                         devices,
                     })
                 })

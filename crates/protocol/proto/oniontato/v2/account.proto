@@ -105,6 +105,7 @@ message Member {
   bool suspended = 10;
   bytes custom_role_id = 11;  // adds to `role`; empty: none
   int64 leaves_at = 12;       // guests; 0: stays
+  bool kit_used = 13;         // only while suspended: a recovery kit was used, so restoring lets its holder back in
 }
 message ListMembers {
   string query = 1;            // empty: everyone visible
@@ -166,6 +167,7 @@ message Device {
   int64 last_seen_at = 5;
   bool current = 6;
   bool pending = 7;           // an admin has yet to approve it
+  bool recovery = 8;          // it came with a recovery kit
 }
 message ListDevices {}
 message Devices { repeated Device devices = 1; }
@@ -174,6 +176,27 @@ message SignOut {}  // ends the session and removes this device
 
 // Linking. The new device opens a link and shows LinkPayload as a QR or paste code; a signed-in device certifies it
 // and seals LinkBundle to it with HPKE (X-Wing, HKDF-SHA256, ChaCha20Poly1305, info LINK, aad link_id).
+// A recovery kit's way in: the account certifies a new device itself, with no signed-in one. Sent instead of
+// Authenticate; the reply is Session or JoinPending.
+message Recover {
+  bytes account_key = 1;
+  DeviceCert device = 2;
+  bytes signature = 3;         // context AUTH, by the device key
+  bytes proof = 4;             // context RECOVERY, by the account key
+  bool replace_devices = 5;    // sign every other device of the account out, once this one is let in
+  string device_name = 6;
+  Platform platform = 7;
+  string client_version = 8;
+}
+// A device that a recovery kit added after the receiving one was, and that is still there.
+message RecoveryWarning {
+  bytes device_id = 1;
+  string device_name = 2;
+  int64 at = 3;
+  bool pending = 4;            // an admin has yet to let it in
+}
+message RecoveryWarnings { repeated RecoveryWarning warnings = 1; }
+
 message LinkOpen { bytes link_id = 1; bytes device_id = 2; string device_name = 3; Platform platform = 4; bytes device_key = 5; }
 message LinkOpened { int64 expires_at = 1; }
 message LinkPayload {
@@ -219,6 +242,7 @@ message JoinRequest {
   string display_name = 4;
   string device_name = 5;
   int64 created_at = 6;
+  bool recovery = 7;           // the new device came with a recovery kit
 }
 message ListJoinRequests {}
 message JoinRequests { repeated JoinRequest requests = 1; }

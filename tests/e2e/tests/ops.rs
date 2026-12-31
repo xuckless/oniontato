@@ -9,7 +9,7 @@ use std::{
 };
 
 use common::{
-    PATIENCE, Person, Release, Seat, Server,
+    PATIENCE, Person, Release, Seat, Server, back_up, go_back,
     meddler::{Proxy, Verdict},
 };
 use oniontato_admin_api::{
@@ -30,14 +30,25 @@ use reqwest::Method;
 use rusqlite::Connection as Sql;
 
 /// The schema a later release might have.
-const NEXT: [(i64, &str); 3] = [
+const NEXT: [(i64, &str); 4] = [
     STEPS[0],
     STEPS[1],
-    (3, "ALTER TABLE users ADD COLUMN later TEXT"),
+    STEPS[2],
+    (4, "ALTER TABLE users ADD COLUMN later TEXT"),
 ];
-/// Takes a database back to the first release's schema, with its data.
-const AS_THE_FIRST_RELEASE: &str =
-    "DROP TABLE removals; DROP TABLE ran_by; PRAGMA user_version = 1;";
+/// Takes today's database back to an older step's schema, with its data. The first step's also has no record of which
+/// version ran it.
+const OLDER: [(i64, &str); 2] = [
+    (
+        2,
+        "ALTER TABLE devices DROP COLUMN recovered_at; ALTER TABLE approvals DROP COLUMN recovery;",
+    ),
+    (
+        1,
+        "ALTER TABLE devices DROP COLUMN recovered_at; ALTER TABLE approvals DROP COLUMN recovery;
+         DROP TABLE removals; DROP TABLE ran_by;",
+    ),
+];
 
 const fn spoken(min: u32, max: u32) -> Versions {
     Versions { min, max }
@@ -176,18 +187,19 @@ async fn an_update_keeps_everything_and_copies_it_first() {
         "a new server has nothing to copy"
     );
 
-    server.stop().await;
-    Sql::open(&db)
-        .unwrap()
-        .execute_batch(AS_THE_FIRST_RELEASE)
-        .unwrap();
-    server.restart().await;
-    still_lived_in(&seats, chats, "after the step").await;
-    assert_eq!(look(&db, "PRAGMA user_version"), 2);
-    let first = copies(&db);
-    assert_eq!(first.len(), 1);
-    assert_eq!(look(&first[0], "PRAGMA user_version"), 1);
-
+    for (from, back) in OLDER {
+        server.stop().await;
+        Sql::open(&db)
+            .unwrap()
+            .execute_batch(&format!("{back} PRAGMA user_version = {from}"))
+            .unwrap();
+        server.restart().await;
+        still_lived_in(&seats, chats, &format!("after the steps from {from}")).await;
+        assert_eq!(look(&db, "PRAGMA user_version"), 3);
+        let copy = copies(&db).pop().unwrap();
+        assert_eq!(look(&copy, "PRAGMA user_version"), from);
+    }
+    let first = copies(&db).pop().unwrap();
     // Another version of the program, with no step to run: copied too, and the newest two are kept.
     for version in ["0.0.1", "0.0.2"] {
         server.stop().await;
@@ -200,7 +212,7 @@ async fn an_update_keeps_everything_and_copies_it_first() {
     still_lived_in(&seats, chats, "after another version").await;
     let kept = copies(&db);
     assert_eq!(kept.len(), 2);
-    assert!(!kept.contains(&first[0]));
+    assert!(!kept.contains(&first));
 }
 
 /// Opens the stopped server's database as a release with these steps would.
@@ -253,10 +265,10 @@ async fn an_update_that_does_not_work_leaves_the_server_as_it_was() {
             std::fs::remove_dir_all(&folder).unwrap();
             std::fs::write(&folder, "").unwrap();
         }
-        let steps = [STEPS[0], STEPS[1], (3, step)];
+        let steps = [STEPS[0], STEPS[1], STEPS[2], (4, step)];
         let error = tried(&server, &steps).await.expect_err(name);
         assert!(error.contains(said), "{name}: {error}");
-        assert_eq!(look(&db, "PRAGMA user_version"), 2, "{name}");
+        assert_eq!(look(&db, "PRAGMA user_version"), 3, "{name}");
         assert_eq!(look(&db, "SELECT count(*) FROM users"), 2, "{name}");
         if step.is_empty() {
             std::fs::remove_file(&folder).unwrap();
@@ -276,8 +288,9 @@ fn updating_until_killed() {
     let steps = [
         STEPS[0],
         STEPS[1],
+        STEPS[2],
         (
-            3,
+            4,
             "DELETE FROM users;
              CREATE TABLE junk AS WITH RECURSIVE n(x) AS (VALUES (1) UNION ALL SELECT x + 1 FROM n LIMIT 1000000)
              SELECT x, zeroblob(1000) FROM n",
@@ -314,7 +327,7 @@ async fn a_server_killed_during_an_update_loses_nothing() {
     // The program from before finds its data.
     server.restart().await;
     still_lived_in(&seats, chats, "after the kill").await;
-    assert_eq!(look(&db, "PRAGMA user_version"), 2);
+    assert_eq!(look(&db, "PRAGMA user_version"), 3);
     // And the update can be tried again.
     server.stop().await;
     server.release.steps = &NEXT;
@@ -401,28 +414,6 @@ async fn the_app_copies_its_database_before_an_update_and_refuses_a_newer_one() 
 }
 
 /// A backup made now, kept outside the server's folder, and its key.
-async fn back_up(server: &Server) -> (tempfile::TempDir, PathBuf, [u8; 32]) {
-    let row: BackupRow = server.admin(Method::POST, "backups", Ack {}).await;
-    let key: BackupKey = server.admin(Method::GET, "backup-key", Ack {}).await;
-    let held = tempfile::tempdir().unwrap();
-    let file = held.path().join(&row.file);
-    std::fs::copy(server.dir.path().join("backups").join(&row.file), &file).unwrap();
-    (held, file, backup::read_key(&key.key).unwrap())
-}
-
-/// The stopped server's computer dies, and the backup is restored into a new, empty folder.
-fn go_back(server: &Server, backup_file: &Path, key: [u8; 32]) {
-    let dir = server.dir.path();
-    for entry in std::fs::read_dir(dir).unwrap() {
-        let path = entry.unwrap().path();
-        match path.is_dir() {
-            true => std::fs::remove_dir_all(path).unwrap(),
-            false => std::fs::remove_file(path).unwrap(),
-        }
-    }
-    backup::restore(backup_file, Some(key), dir, Occupied::Refuse).unwrap();
-}
-
 async fn online(seat: &Seat) {
     seat.sees("the connection", |a| {
         (a.connection == Connection::Online).then_some(())

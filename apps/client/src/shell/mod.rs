@@ -7,6 +7,7 @@ mod notices;
 pub mod pages;
 mod palette;
 mod privacy;
+mod recovery;
 mod welcome;
 
 use oniontato_client_core::{
@@ -24,6 +25,7 @@ pub use list::ListPane;
 pub use lock::PinForm;
 pub use notices::{Announcer, Permitted, announce, destination, learn as learn_permission};
 pub use palette::open as open_palette;
+pub use recovery::{KitPanel, kit_bar};
 pub use welcome::{Welcome, centred};
 
 actions!(shell, [OpenPalette]);

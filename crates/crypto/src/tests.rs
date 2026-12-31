@@ -11,8 +11,8 @@ use sha2::{Digest as _, Sha256};
 
 use crate::{
     CHUNK_OVERHEAD, Core, Error, FileKey, MemberDevice, PendingCommit, Received, Record,
-    RecordMutation, account::LINK_HPKE, group::pad, safety_number, seal::Sealer,
-    verify_server_hello,
+    RecordMutation, account::LINK_HPKE, group::pad, open_kit, passphrase_open, passphrase_seal,
+    safety_number, seal::Sealer, seal_kit, verify_server_hello,
 };
 
 const KEY: [u8; 32] = [7; 32];
@@ -95,6 +95,7 @@ fn listed(core: &Core) -> MemberDevice {
             device_id: me.device_id.into(),
             key: me.device_key.into(),
         }),
+        recovery: false,
     }
 }
 
@@ -572,6 +573,62 @@ fn link_codes_are_checked_and_cancelled_links_forgotten() {
 }
 
 #[test]
+fn a_recovery_kit_brings_the_account_to_a_new_device() {
+    let old = account("ann", 1);
+    let entry = old.kit_account(
+        vec![1; 32],
+        "home".into(),
+        "Home".into(),
+        vec![AT.into()],
+        vec![],
+        vec![7; 4],
+    );
+    let (code, file) = seal_kit(vec![entry.unwrap()]).unwrap();
+    let kit = open_kit(&file, &code).unwrap();
+    assert_eq!(
+        (kit[0].org_id.as_slice(), kit[0].username.as_str()),
+        (&ORG[..], "ann")
+    );
+    assert_eq!(kit[0].directory, [7; 4]);
+
+    let mut new = empty();
+    let identity = new.restore(&kit[0]).unwrap();
+    let before = old.identity().unwrap().unwrap();
+    assert_eq!(identity.account_key, before.account_key);
+    assert_ne!(identity.device_id, before.device_id);
+    assert!(new.restore(&kit[0]).is_ok(), "not registered yet");
+
+    let server = key(5);
+    let challenge = hello(&server, &[1; 32], &[0; 32]);
+    let sent = new.recovery(&challenge, &[1; 32], true).unwrap();
+    let cert = sent.device.unwrap();
+    let server_id = server.id();
+    let parts = sign::recovery_parts(
+        &server_id,
+        &ORG,
+        &[1; 32],
+        &challenge.server_nonce,
+        &cert.device_id,
+        true,
+    );
+    assert!(sign::verify(
+        &sent.account_key,
+        context::RECOVERY,
+        &parts,
+        &sent.proof
+    ));
+    assert!(sign::device_cert_valid(
+        &sent.account_key,
+        &ORG,
+        &cert.device_id,
+        &cert.key,
+        &cert.cert
+    ));
+    new.set_account_info(&[1; 16], "ann").unwrap();
+    assert!(new.restore(&kit[0]).is_err(), "it has an account now");
+}
+
+#[test]
 fn safety_numbers_are_the_same_on_both_sides() {
     let [a, b, c] = [("alice", 1), ("bob", 2), ("carol", 3)].map(|(name, id)| account(name, id));
     let key = |core: &Core| sign::id(&core.identity().unwrap().unwrap().account_key);
@@ -905,4 +962,63 @@ fn a_call_signal_needs_both_of_the_senders_signatures() {
         let theirs = c.sign_call_signal(&stranger, b"offer").unwrap();
         assert!(receiver.verify_call_signal(&stranger, &theirs).is_err());
     }
+}
+
+#[test]
+fn what_a_passphrase_sealed_opens_with_it_alone() {
+    const HEAD: &[u8] = b"oniontato-test\n\x01";
+    let file = passphrase_seal(b"correct horse", HEAD, b"a signing key").unwrap();
+    assert!(file.starts_with(HEAD));
+    let opened = passphrase_open(b"correct horse", HEAD, &file).unwrap();
+    assert_eq!(opened[..], *b"a signing key");
+    let changed = |at: usize| {
+        let mut bad = file.clone();
+        bad[at] ^= 1;
+        bad
+    };
+    for (name, passphrase, head, file) in [
+        (
+            "another passphrase",
+            &b"wrong horse"[..],
+            HEAD,
+            file.clone(),
+        ),
+        ("no passphrase", b"", HEAD, file.clone()),
+        (
+            "another head",
+            b"correct horse",
+            b"oniontato-test\n\x02",
+            file.clone(),
+        ),
+        (
+            "less of the head",
+            b"correct horse",
+            &HEAD[..4],
+            file.clone(),
+        ),
+        ("salt changed", b"correct horse", HEAD, changed(HEAD.len())),
+        (
+            "body changed",
+            b"correct horse",
+            HEAD,
+            changed(file.len() - 1),
+        ),
+        ("nothing", b"correct horse", HEAD, vec![]),
+        ("only the head", b"correct horse", HEAD, HEAD.to_vec()),
+        (
+            "cut in the salt",
+            b"correct horse",
+            HEAD,
+            file[..HEAD.len() + 7].to_vec(),
+        ),
+        (
+            "cut in the nonce",
+            b"correct horse",
+            HEAD,
+            file[..HEAD.len() + 20].to_vec(),
+        ),
+    ] {
+        assert!(passphrase_open(passphrase, head, &file).is_err(), "{name}");
+    }
+    assert!(passphrase_seal(b"", HEAD, b"a signing key").is_err());
 }

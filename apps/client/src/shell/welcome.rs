@@ -4,7 +4,7 @@ use super::pages::{device_name_field, link_progress};
 use crate::store;
 use oniontato_client_core::{
     Action,
-    state::{AppState, Join},
+    state::{AppState, Join, Route},
 };
 use oniontato_ui_kit::{note, text::SESSION_ONLY};
 use parallax::{
@@ -98,6 +98,14 @@ impl Welcome {
                     .into_any_element(),
                 ];
                 parts.extend(self.keeping(cx));
+                parts.push(
+                    button(
+                        "Use a recovery kit",
+                        Variant::Ghost,
+                        Action::Go(Route::AppSettings),
+                    )
+                    .into_any_element(),
+                );
                 parts.push(
                     button(
                         "Link to my account",

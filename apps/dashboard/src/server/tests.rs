@@ -47,14 +47,14 @@ fn the_program_is_looked_for_beside_the_dashboard_first() {
     assert_eq!(program(Some(&dashboard)), folder.path().join(&name));
 }
 
-fn attached(url: &str) -> Host {
+pub fn attached(url: &str) -> Host {
     Host::Attached {
         url: url.into(),
         token: "t".into(),
     }
 }
 
-fn seen() -> Seen {
+pub fn seen() -> Seen {
     Seen {
         api: Arc::new(Api::new("http://127.0.0.1:1", "t").expect("an address")),
         status: Status {

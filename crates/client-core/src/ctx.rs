@@ -40,6 +40,8 @@ pub(crate) enum Error {
     Io(#[from] std::io::Error),
     #[error(transparent)]
     Media(#[from] oniontato_media::Error),
+    #[error(transparent)]
+    Kit(#[from] oniontato_crypto::KitError),
 }
 
 impl Error {

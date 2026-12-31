@@ -1033,10 +1033,11 @@ async fn two_orgs_on_two_servers_share_nothing_but_the_app() {
     assert!(keys_of(home).iter().all(|key| !theirs.contains(key)));
 
     // What is said while the app is closed is there when it opens again.
+    let spare = tempfile::tempdir().unwrap();
     let mut old = ben.client.changes();
     drop(std::mem::replace(
         &mut ben.client,
-        Person::client(tempfile::tempdir().unwrap().path()),
+        Person::client(spare.path()),
     ));
     tokio::time::timeout(PATIENCE, async {
         while futures::StreamExt::next(&mut old).await.is_some() {}

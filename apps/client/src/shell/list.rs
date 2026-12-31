@@ -3,13 +3,14 @@
 use oniontato_client_core::{
     AccountId, Action,
     action::OrgAction,
-    state::{Connection, Conversation, ConversationKind, Membership, OrgPage, Route},
+    state::{Account, Connection, Conversation, ConversationKind, Membership, OrgPage, Route},
 };
 use oniontato_ui_kit::{
     avatar, count_badge, image_source, row, section_label,
-    text::{ago, now_ms},
+    text::{ago, date, now_ms},
 };
 use parallax::{
+    TestTextExt as _,
     gpui::Role,
     gpui::img,
     prelude::*,
@@ -21,7 +22,10 @@ use parallax::{
 };
 
 use super::{Run, commands, pages::withdraw_button};
-use crate::store;
+use crate::{
+    conversation::{blocked_direct, is_blocked, name_of, show_message},
+    store,
+};
 
 const SECTIONS: [(&str, ConversationKind); 3] = [
     ("Channels", ConversationKind::Channel),
@@ -52,7 +56,10 @@ impl ListPane {
 }
 
 /// The line under a conversation's name.
-fn summary(conversation: &Conversation) -> String {
+fn summary(account: &Account, conversation: &Conversation) -> String {
+    if blocked_direct(account, conversation) {
+        return "Blocked".into();
+    }
     match conversation.membership {
         Membership::NotJoined => "Choose to join".into(),
         Membership::WaitingForKeys => "Waiting for keys".into(),
@@ -60,10 +67,12 @@ fn summary(conversation: &Conversation) -> String {
         Membership::Joined if !conversation.draft.is_empty() => {
             format!("Draft: {}", conversation.draft)
         }
-        Membership::Joined => conversation
-            .last_message
-            .as_ref()
-            .map_or("No messages yet".into(), |m| m.text.clone()),
+        Membership::Joined => match &conversation.last_message {
+            Some(m) if is_blocked(account, m.sender) => "Message from someone you blocked".into(),
+            Some(m) => m.text.clone(),
+            None if conversation.missed_history => "Nothing to read yet".into(),
+            None => "No messages yet".into(),
+        },
     }
 }
 
@@ -95,7 +104,11 @@ impl Render for ListPane {
                 .flex_1()
                 .min_w_0()
                 .child(div().truncate().child(Text::body(title)))
-                .child(div().truncate().child(Text::caption(under)))
+                .child(
+                    div()
+                        .truncate()
+                        .child(Text::caption(under.clone()).test_text(under)),
+                )
         };
         let conversation = |c: &Conversation| {
             let run = match c.membership {
@@ -123,7 +136,7 @@ impl Render for ListPane {
                 AvatarSize::Small,
                 other.map(|m| m.online),
             ))
-            .child(lines(c.title.clone(), summary(c)))
+            .child(lines(c.title.clone(), summary(account, c)))
             .children(c.muted.then(|| Text::caption("Muted")))
             .children(
                 c.last_message
@@ -185,7 +198,7 @@ impl Render for ListPane {
             items.extend(people.into_iter().map(|m| person(m).into_any_element()));
         }
         if !query.is_empty() {
-            if !account.search.messages.is_empty() {
+            if !account.search.messages.is_empty() || !account.search.on_server.is_empty() {
                 items.push(section_label("Messages", window, cx).into_any_element());
             }
             items.extend(account.search.messages.iter().map(|(found, key, snippet)| {
@@ -201,6 +214,29 @@ impl Render for ListPane {
                     Run::open(id, OrgPage::Conversation(*found)),
                 )
                 .child(lines(title, snippet.clone()))
+                .into_any_element()
+            }));
+            items.extend(account.search.on_server.iter().map(|found| {
+                let title = account
+                    .conversations
+                    .iter()
+                    .find(|c| c.id == found.conversation)
+                    .map_or_else(String::new, |c| c.title.clone());
+                let (conversation, seq) = (found.conversation, found.seq);
+                let sender = name_of(account, found.sender);
+                row(
+                    SharedString::from(format!("f-{:?}-{seq}", conversation.0)),
+                    false,
+                    window,
+                    cx,
+                )
+                .role(Role::Button)
+                .aria_label(SharedString::from(format!("{title}: {}", found.text)))
+                .on_click(move |_, _, cx| show_message(id, conversation, seq, cx))
+                .child(lines(
+                    title,
+                    format!("{sender} · {} · {}", date(found.sent_at), found.text),
+                ))
                 .into_any_element()
             }));
         }

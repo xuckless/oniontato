@@ -93,6 +93,14 @@ impl Feed {
         }
     }
 
+    /// Puts message `at` at the top of the view, where the person stays until they go to the end.
+    pub fn show(&mut self, at: usize) {
+        self.list.scroll_to(ListOffset {
+            item_ix: HEAD + at,
+            offset_in_item: px(0.),
+        });
+    }
+
     /// Goes to the newest message and stays with it.
     pub fn follow(&mut self) {
         self.list.set_follow_mode(FollowMode::Tail);

@@ -9,7 +9,8 @@ use oniontato_ui_kit::{empty_state, note, theme};
 use parallax::{
     AppOpened, OpenedBy,
     gpui::{
-        AnyView, AsyncApp, Bounds, FocusHandle, Global, TaskExt as _, TitlebarOptions, WindowBounds,
+        AnyView, AnyWindowHandle, AsyncApp, Bounds, FocusHandle, Global, TaskExt as _,
+        TitlebarOptions, WindowBounds,
     },
     prelude::*,
     widgets::{button::elastic::Variant, dialog::Modals, generic::Button},
@@ -21,20 +22,21 @@ use parallax_desktop_app_lifecycle::{
 };
 
 use crate::{
+    background,
     call::{self, CallBanner},
     conversation::{self, ConversationPane},
     shell::{
-        self, Announcer, ListPane, OpenPalette, PinForm, Run, Welcome,
+        self, Announcer, ListPane, OpenPalette, PinForm, Run, Welcome, announce,
         pages::{
             AppSettingsPage, DevicesPage, InvitesPage, OrgSettingsPage, PeoplePage, ProfilePage,
-            confirmed_button, withdraw_button,
+            ReportsPage, confirmed_button, withdraw_button,
         },
     },
     store,
 };
 
-const APP_ID: &str = "com.oniontato.oniontato";
-const NAME: &str = "Oniontato";
+pub const APP_ID: &str = "com.oniontato.oniontato";
+pub const NAME: &str = "Oniontato";
 /// Invite links open the app by this.
 const SCHEME: &str = "oniontato";
 const STORAGE_KEY: &str = "storage-key";
@@ -46,6 +48,28 @@ pub const ONE_PANE: f32 = 700.;
 struct Instance(#[allow(dead_code, reason = "dropping it gives up the claim")] SingleInstance);
 
 impl Global for Instance {}
+
+/// The app's window, while there is one; there may be a call's window beside it.
+struct MainWindow(AnyWindowHandle);
+
+impl Global for MainWindow {}
+
+fn main_window(cx: &App) -> Option<AnyWindowHandle> {
+    let handle = cx.try_global::<MainWindow>()?.0;
+    cx.windows().contains(&handle).then_some(handle)
+}
+
+/// Brings the app forward, opening its window again if it was closed.
+pub fn show_window(cx: &mut App) {
+    let Some(handle) = main_window(cx) else {
+        return open_window(None, cx);
+    };
+    // An error means the window closed just now.
+    handle
+        .update(cx, |_, window, _| window.activate_window())
+        .ok();
+    cx.activate(true);
+}
 
 pub fn launch(cx: &mut App) {
     // Without an identity the system drops notifications; only `cargo parallax` builds are given one by themselves.
@@ -62,10 +86,7 @@ pub fn launch(cx: &mut App) {
         APP_ID,
         |launch, cx| {
             open_links(launch.arguments, cx);
-            match cx.windows().is_empty() {
-                true => open_window(None, cx),
-                false => cx.activate(true),
-            }
+            show_window(cx);
         },
         cx,
     );
@@ -81,6 +102,18 @@ pub fn launch(cx: &mut App) {
                 Ok(client) => {
                     store::init(client, cx);
                     call::init(cx);
+                    background::init(cx);
+                    // With no window open, nobody else tells of what arrives.
+                    store::observe_app(cx, |cx| {
+                        if main_window(cx).is_none() {
+                            announce(None, cx);
+                        }
+                    });
+                    cx.on_app_quit(|cx| {
+                        store::stop(cx);
+                        async {}
+                    })
+                    .detach();
                     parallax::on_app_opened(cx, opened);
                     register_link_scheme(APP_ID, NAME, SCHEME, cx).detach_and_log_err(cx);
                     open_links(std::env::args().collect(), cx);
@@ -153,7 +186,7 @@ fn opened(opened: AppOpened, cx: &mut App) {
         }
         _ => return,
     }
-    cx.activate(true);
+    show_window(cx);
 }
 
 fn open_window(failure: Option<SharedString>, cx: &mut App) {
@@ -172,6 +205,8 @@ fn open_window(failure: Option<SharedString>, cx: &mut App) {
         ..Default::default()
     };
     cx.open_window(options, move |window, cx| {
+        cx.set_global(MainWindow(window.window_handle()));
+        background::guard(window, cx);
         let view: AnyView = match failure {
             Some(message) => cx.new(|_| Failed(message)).into(),
             None => cx
@@ -221,6 +256,7 @@ impl Main {
             }
             this.locked = locked;
             this.announcer.on_change(window, cx);
+            announce(Some(window), cx);
             cx.notify();
         })];
         subscriptions.extend(theme::follow(window, cx));
@@ -228,7 +264,8 @@ impl Main {
         focus.focus(window, cx);
         // What was already there when the window opened is said too, once the window has its `Root` for toasts.
         cx.defer_in(window, |this, window, cx| {
-            this.announcer.on_change(window, cx)
+            this.announcer.on_change(window, cx);
+            announce(Some(window), cx);
         });
         Self {
             focus,
@@ -287,6 +324,7 @@ impl Main {
                     .new(|cx| ProfilePage::new(account, member, window, cx))
                     .into(),
                 OrgPage::People => cx.new(|cx| PeoplePage::new(account, window, cx)).into(),
+                OrgPage::Reports => cx.new(|cx| ReportsPage::new(account, window, cx)).into(),
                 OrgPage::Devices => cx.new(|cx| DevicesPage::new(account, window, cx)).into(),
                 OrgPage::Invites => cx.new(|cx| InvitesPage::new(account, window, cx)).into(),
                 OrgPage::OrgSettings => cx

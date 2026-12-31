@@ -2,7 +2,7 @@
 
 use oniontato_client_core::{
     action::OrgAction,
-    state::{Account, Connection, Conversation, ConversationKind, OrgPage, Trust},
+    state::{Account, AsideKind, Connection, Conversation, ConversationKind, OrgPage, Trust},
 };
 use oniontato_policy::keys;
 use oniontato_ui_kit::{
@@ -14,7 +14,7 @@ use parallax::{
     widgets::{Space, Text, button::elastic::Variant, generic::Button},
 };
 
-use super::{ConversationPane, send};
+use super::{ConversationPane, aside, blocked_direct, send};
 
 fn vanishing(ms: i64) -> Option<String> {
     const UNITS: [(i64, &str); 4] = [
@@ -88,7 +88,9 @@ impl ConversationPane {
         ];
         let calls = calls
             .into_iter()
-            .filter(|(setting, ..)| account.policy.flag(setting))
+            .filter(|(setting, ..)| {
+                account.policy.flag(setting) && !blocked_direct(account, conversation)
+            })
             .map(|(_, key, start, join, video)| {
                 let label = if conversation.active_call.is_some() {
                     join
@@ -131,16 +133,39 @@ impl ConversationPane {
         facts.extend(vanishing(conversation.disappear_after_ms));
         facts.extend((!conversation.topic.is_empty()).then(|| conversation.topic.clone()));
 
+        let open = aside::open_in(account, c).map(|a| a.kind);
+        let (aside_open, pins_open) = (open.is_some(), open == Some(AsideKind::Pins));
+        let pins = match pins_open {
+            true => OrgAction::CloseAside,
+            false => OrgAction::OpenAside {
+                conversation: c,
+                kind: AsideKind::Pins,
+            },
+        };
+        let pinned = (!conversation.pinned.is_empty()).then(|| {
+            let label = format!("Pins ({})", conversation.pinned.len());
+            Button::new("pins", label)
+                .variant(Variant::Ghost)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.members_open = false;
+                    send(id, pins.clone(), cx);
+                    cx.notify();
+                }))
+        });
         div()
             .flex_none()
             .child(
                 page_header(title, window, cx)
                     .flex_wrap()
                     .children(calls)
+                    .children(pinned)
                     .child(button("mute", mute, OrgAction::Mute { conversation: c, muted: !conversation.muted }))
                     .children(other.map(|other| button("profile", "Profile", OrgAction::Open(OrgPage::Profile(other)))))
-                    .child(Button::new("members", "Details").variant(Variant::Ghost).on_click(cx.listener(|this, _, _, cx| {
-                        this.members_open = !this.members_open;
+                    .child(Button::new("members", "Details").variant(Variant::Ghost).on_click(cx.listener(move |this, _, _, cx| {
+                        this.members_open = aside_open || !this.members_open;
+                        if aside_open {
+                            send(id, OrgAction::CloseAside, cx);
+                        }
                         cx.notify();
                     })))
                     .children(group.then(|| button("leave", "Leave", OrgAction::Leave(c)))),

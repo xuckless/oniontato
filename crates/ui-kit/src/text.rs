@@ -95,6 +95,19 @@ pub fn meaning(server_readable: bool) -> &'static str {
     }
 }
 
+/// Said before a report is sent.
+pub const REPORT_SEEN_BY: &str = "Those who handle reports see who wrote it, your reason and the text if you send it. The org's server keeps the report until they close it.";
+
+/// Said of reports from encrypted conversations.
+pub const REPORT_WORD: &str =
+    "This chat is encrypted, so the author and text of a report are the reporter's word.";
+
+/// Said before a person is blocked.
+pub const BLOCK: &str = "Their messages are hidden on this computer, and they can't call or message you directly. You both still see each other in shared channels. Admins and moderators can do what they could before. They aren't told. This applies to this computer and to devices you link from now on.";
+
+/// Said beside the choice to keep the app running.
+pub const KEEPS_RUNNING: &str = "Oniontato keeps running so you get messages. To stop it, choose Quit in its menu in the system tray.";
+
 /// Said beside a downloaded file.
 pub const SAVED_FILE: &str = "Saved on this device as an ordinary file that other apps can open.";
 

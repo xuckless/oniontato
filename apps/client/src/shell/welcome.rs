@@ -84,7 +84,8 @@ impl Welcome {
             Join::Idle => {
                 let link = self.link.trim().to_owned();
                 let mut parts = vec![
-                    note("Paste an invite link from someone in the org.").into_any_element(),
+                    note("Paste an invite link from someone in the org. To add this device to your account, paste the org's link from your other device's Devices page.")
+                        .into_any_element(),
                     self.field("Invite link", &self.link, |this, v| this.link = v, cx)
                         .into_any_element(),
                     self.device_name(cx),

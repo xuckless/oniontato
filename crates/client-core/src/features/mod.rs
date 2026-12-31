@@ -66,7 +66,8 @@ pub(crate) async fn handle(ctx: Arc<Ctx>, action: OrgAction) -> Result<(), Error
         | A::SetCustomRole { .. }
         | A::Suspend { .. }
         | A::Kick(_)
-        | A::Ban(_) => people::handle(ctx, action).await,
+        | A::Ban(_)
+        | A::Block { .. } => people::handle(ctx, action).await,
         A::Open(OrgPage::Devices | OrgPage::Invites)
         | A::CreateInvite { .. }
         | A::RevokeInvite(_)

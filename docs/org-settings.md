@@ -122,7 +122,7 @@ ignore it. `E` the server can enforce it only in server-readable channels, becau
 ## Moderation
 | Setting | Default | By | v1 |
 |---|---|---|---|
-| Block, mute, time out, kick, ban | on | S | ✓ |
+| Suspend, remove, ban | on | S | ✓ |
 | Reports go to: owner / moderators | moderators | S | |
 | Report includes the reported message (reporter agrees) | yes | C | |
 | New-member limits: posting, files, links, for how long | off | S | |

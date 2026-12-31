@@ -8,20 +8,25 @@ use oniontato_client_core::{
     state::{Account, AppState, CallPhase, Conversation, NotificationText, OrgPage},
 };
 use parallax::{
-    gpui::{App, TaskExt as _, Window},
+    gpui::{App, Global, TaskExt as _, Window},
     widgets::{Status, Toast, Toasts},
 };
 use parallax_notifications::Notification;
 
 use crate::{conversation, store};
 
-/// What has been told already.
+/// The toasts one window has shown.
 #[derive(Default)]
 pub struct Announcer {
-    seen: Arc<AppState>,
     /// Notice ids only grow: everything up to here has been shown.
     toasted: u64,
 }
+
+/// What has been told in system notifications and the badge already, by whichever window or none.
+#[derive(Default)]
+struct Told(Arc<AppState>);
+
+impl Global for Told {}
 
 /// The id of a conversation's notification, which a tap hands back.
 fn tag(account: AccountId, conversation: Id) -> String {
@@ -107,44 +112,53 @@ impl Announcer {
             .iter()
             .map(|n| n.id)
             .fold(self.toasted, u64::max);
-
-        let app = &*cx;
-        let watched = |account, conversation| conversation::watched(account, conversation, app);
-        let news: Vec<_> = arrivals(&self.seen, &now, watched)
-            .map(|(account, conversation)| {
-                let text = conversation.last_message.as_ref().map(|m| m.text.as_str());
-                let tells = now.notification_text(account);
-                notification(account, conversation, tells, "New message", text)
-            })
-            .collect();
-        for shown in news {
-            parallax_notifications::show(shown, cx).detach_and_log_err(cx);
-        }
-        let ringing = now
-            .call
-            .as_ref()
-            .filter(|call| call.phase == CallPhase::RingingIn);
-        if let Some(call) = ringing
-            && self.seen.call.as_ref().is_none_or(|old| old.id != call.id)
-            && !window.is_window_active()
-            && let Some(account) = now.accounts.iter().find(|a| a.id == call.account)
-            && let Some(conversation) = account
-                .conversations
-                .iter()
-                .find(|c| c.id == call.conversation)
-        {
-            let tells = now.notification_text(account);
-            let shown = notification(account, conversation, tells, "Incoming call", None);
-            parallax_notifications::show(shown, cx).detach_and_log_err(cx);
-        }
-        let badge = unread(&now);
-        if badge != unread(&self.seen) {
-            parallax_notifications::set_badge(badge, cx).detach_and_log_err(cx);
-        }
-        // Asked for when there is first something to notify about, not on a bare first start.
-        if self.seen.accounts.is_empty() && !now.accounts.is_empty() {
-            parallax_notifications::ask_permission(window, cx).detach_and_log_err(cx);
-        }
-        self.seen = now;
     }
+}
+
+/// Tells of what is new since the last time: new messages and ringing calls, and the count on the app's badge.
+/// `window` is the app's own, if it has one open.
+pub fn announce(mut window: Option<&mut Window>, cx: &mut App) {
+    let now = store::state(cx);
+    let seen = cx.default_global::<Told>().0.clone();
+    let app = &*cx;
+    let watched = |account, conversation| conversation::watched(account, conversation, app);
+    let news: Vec<_> = arrivals(&seen, &now, watched)
+        .map(|(account, conversation)| {
+            let text = conversation.last_message.as_ref().map(|m| m.text.as_str());
+            let tells = now.notification_text(account);
+            notification(account, conversation, tells, "New message", text)
+        })
+        .collect();
+    for shown in news {
+        parallax_notifications::show(shown, cx).detach_and_log_err(cx);
+    }
+    let ringing = now
+        .call
+        .as_ref()
+        .filter(|call| call.phase == CallPhase::RingingIn);
+    if let Some(call) = ringing
+        && seen.call.as_ref().is_none_or(|old| old.id != call.id)
+        && !window.as_ref().is_some_and(|w| w.is_window_active())
+        && let Some(account) = now.accounts.iter().find(|a| a.id == call.account)
+        && let Some(conversation) = account
+            .conversations
+            .iter()
+            .find(|c| c.id == call.conversation)
+    {
+        let tells = now.notification_text(account);
+        let shown = notification(account, conversation, tells, "Incoming call", None);
+        parallax_notifications::show(shown, cx).detach_and_log_err(cx);
+    }
+    let badge = unread(&now);
+    if badge != unread(&seen) {
+        parallax_notifications::set_badge(badge, cx).detach_and_log_err(cx);
+    }
+    // Asked for when there is first something to notify about, not on a bare first start.
+    if let Some(window) = window.as_mut()
+        && seen.accounts.is_empty()
+        && !now.accounts.is_empty()
+    {
+        parallax_notifications::ask_permission(window, cx).detach_and_log_err(cx);
+    }
+    cx.set_global(Told(now));
 }

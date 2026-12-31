@@ -587,8 +587,21 @@ impl Engine {
         };
         if self.kept.contains_key(&account) {
             // What leaves no trace here can't leave a note for later: the server hears it now or not at all.
-            if running.ctx.conn.online() {
-                let body = client_frame::Body::SignOut(protocol::SignOut {});
+            let waiting = self
+                .publish
+                .borrow()
+                .accounts
+                .iter()
+                .any(|a| a.id == account && a.connection == state::Connection::Waiting);
+            let goodbye = match (running.ctx.conn.online(), waiting) {
+                (true, _) => Some(client_frame::Body::SignOut(protocol::SignOut {})),
+                // A device no admin has let in yet takes its request back, so that nobody answers it.
+                (false, true) => Some(client_frame::Body::WithdrawJoinRequest(
+                    protocol::WithdrawJoinRequest {},
+                )),
+                (false, false) => None,
+            };
+            if let Some(body) = goodbye {
                 let _ = timeout(SIGN_OUT_WAIT, running.ctx.conn.request(body)).await;
             }
         } else {
@@ -770,7 +783,9 @@ async fn push(ctx: &Arc<Ctx>, body: server_frame::Body) -> Result<(), Error> {
         B::Addresses(moved) => join::moved(ctx, &moved.addresses),
         B::Typing(typing) => {
             let ids = Id::from_slice(&typing.conversation_id).zip(Id::from_slice(&typing.user_id));
-            if let Some((conversation, user)) = ids {
+            if let Some((conversation, user)) = ids
+                && !conversations::blocked(&ctx.db, user)?
+            {
                 let (emit, account) = (ctx.emit.clone(), ctx.account);
                 emit.change(
                     account,

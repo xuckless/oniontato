@@ -20,6 +20,7 @@ pub(crate) enum Event {
     Devices(Vec<Device>),
     Invites(Vec<Invite>),
     InviteLink(String),
+    OwnLink(String),
     JoinRequests(Vec<JoinRequest>),
     CustomRoles(Vec<CustomRole>),
 }
@@ -32,6 +33,7 @@ pub(super) fn reduce(state: &mut AppState, account: AccountId, event: Event) {
         Event::Devices(devices) => account.devices = devices,
         Event::Invites(invites) => account.invites = invites,
         Event::InviteLink(link) => account.new_invite_link = Some(link),
+        Event::OwnLink(link) => account.own_link = link,
         Event::JoinRequests(requests) => account.join_requests = requests,
         Event::CustomRoles(roles) => account.custom_roles = roles,
     }
@@ -149,7 +151,12 @@ async fn invites(ctx: &Ctx) -> Result<(), Error> {
 
 pub(super) async fn handle(ctx: Arc<Ctx>, action: OrgAction) -> Result<(), Error> {
     match action {
-        OrgAction::Open(OrgPage::Devices) => devices(&ctx).await?,
+        OrgAction::Open(OrgPage::Devices) => {
+            let facts = Facts::load(&ctx.db)?;
+            let own = link(&facts, facts.addresses.clone(), String::new());
+            tell(&ctx, FeatureEvent::Org(Event::OwnLink(own)));
+            devices(&ctx).await?;
+        }
         OrgAction::Open(OrgPage::Invites) => invites(&ctx).await?,
         OrgAction::RevokeDevice(device) => {
             let revoke = protocol::RevokeDevice {

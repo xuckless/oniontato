@@ -31,7 +31,8 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject as _};
 use tokio::task::JoinHandle;
 
 /// Large enough that no handshake or keep-alive could be taken for it.
-const SIZE: usize = 2 << 20;
+const CHUNK: usize = 1 << 20;
+const SIZE: usize = 4 * CHUNK;
 
 /// Ann and ben, each reaching the server over a path of their own.
 async fn apart(server: &Server, paths: [&Route; 2]) -> [Seat; 2] {
@@ -49,7 +50,7 @@ fn carried(paths: [&Route; 2]) -> [usize; 2] {
     paths.map(|path| path.carried.load(Ordering::SeqCst))
 }
 
-/// Sends files until one has gone over QUIC at both ends: the connection comes up beside the sign-in.
+/// Sends files until one has gone over QUIC at both ends. Its first chunks may go over TCP, while QUIC is dialled.
 async fn until_files_take_quic([ann, ben]: &[Seat; 2], paths: [&Route; 2], label: &str) {
     let contents = vec![7; SIZE];
     tokio::time::timeout(PATIENCE, async {
@@ -61,7 +62,7 @@ async fn until_files_take_quic([ann, ben]: &[Seat; 2], paths: [&Route; 2], label
             if now
                 .iter()
                 .zip(before)
-                .all(|(now, before)| now - before > SIZE)
+                .all(|(now, before)| now - before > CHUNK)
             {
                 return;
             }
@@ -263,6 +264,10 @@ async fn messages_go_over_quic_from_the_next_start_and_over_tcp_once_udp_dies() 
     ann.reads(direct, "udp died").await;
 }
 
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "a Mac has no second loopback address to move to"
+)]
 #[tokio::test(flavor = "multi_thread")]
 async fn the_orgs_address_rules_follow_a_quic_connection_that_moves() {
     let server = Server::start().await;
@@ -386,7 +391,7 @@ async fn at_the_routers_address_files_go_over_quic_on_the_port_it_gave() {
             let before = forwarded.carried.load(Ordering::SeqCst);
             let text = format!("through the router {attempt}");
             a_file_arrives(&ann, &ben, ["ann", "ben"], &text, &contents).await;
-            if forwarded.carried.load(Ordering::SeqCst) - before > SIZE {
+            if forwarded.carried.load(Ordering::SeqCst) - before > CHUNK {
                 return;
             }
         }

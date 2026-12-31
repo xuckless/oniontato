@@ -30,27 +30,42 @@ use reqwest::Method;
 use rusqlite::Connection as Sql;
 
 /// The schema a later release might have.
-const NEXT: [(i64, &str); 5] = [
+const NEXT: [(i64, &str); 6] = [
     STEPS[0],
     STEPS[1],
     STEPS[2],
     STEPS[3],
-    (5, "ALTER TABLE users ADD COLUMN later TEXT"),
+    STEPS[4],
+    (6, "ALTER TABLE users ADD COLUMN later TEXT"),
 ];
+/// Undoes the fifth step.
+macro_rules! without_directory {
+    () => {
+        "DROP TRIGGER link_after_sign_out; DROP TRIGGER link_after_moderation;
+         ALTER TABLE users DROP COLUMN kit_directory; ALTER TABLE orgs DROP COLUMN link_generation;"
+    };
+}
 /// Takes today's database back to an older step's schema, with its data. The first step's also has no record of which
 /// version ran it.
-const OLDER: [(i64, &str); 3] = [
-    (3, "DROP TABLE secret;"),
+const OLDER: [(i64, &str); 4] = [
+    (4, without_directory!()),
+    (3, concat!(without_directory!(), "DROP TABLE secret;")),
     (
         2,
-        "DROP TABLE secret;
-         ALTER TABLE devices DROP COLUMN recovered_at; ALTER TABLE approvals DROP COLUMN recovery;",
+        concat!(
+            without_directory!(),
+            "DROP TABLE secret;
+             ALTER TABLE devices DROP COLUMN recovered_at; ALTER TABLE approvals DROP COLUMN recovery;"
+        ),
     ),
     (
         1,
-        "DROP TABLE secret;
-         ALTER TABLE devices DROP COLUMN recovered_at; ALTER TABLE approvals DROP COLUMN recovery;
-         DROP TABLE removals; DROP TABLE ran_by;",
+        concat!(
+            without_directory!(),
+            "DROP TABLE secret;
+             ALTER TABLE devices DROP COLUMN recovered_at; ALTER TABLE approvals DROP COLUMN recovery;
+             DROP TABLE removals; DROP TABLE ran_by;"
+        ),
     ),
 ];
 
@@ -199,7 +214,7 @@ async fn an_update_keeps_everything_and_copies_it_first() {
             .unwrap();
         server.restart().await;
         still_lived_in(&seats, chats, &format!("after the steps from {from}")).await;
-        assert_eq!(look(&db, "PRAGMA user_version"), 4);
+        assert_eq!(look(&db, "PRAGMA user_version"), 5);
         let copy = copies(&db).pop().unwrap();
         assert_eq!(look(&copy, "PRAGMA user_version"), from);
     }
@@ -269,10 +284,10 @@ async fn an_update_that_does_not_work_leaves_the_server_as_it_was() {
             std::fs::remove_dir_all(&folder).unwrap();
             std::fs::write(&folder, "").unwrap();
         }
-        let steps = [STEPS[0], STEPS[1], STEPS[2], STEPS[3], (5, step)];
+        let steps = [STEPS[0], STEPS[1], STEPS[2], STEPS[3], STEPS[4], (6, step)];
         let error = tried(&server, &steps).await.expect_err(name);
         assert!(error.contains(said), "{name}: {error}");
-        assert_eq!(look(&db, "PRAGMA user_version"), 4, "{name}");
+        assert_eq!(look(&db, "PRAGMA user_version"), 5, "{name}");
         assert_eq!(look(&db, "SELECT count(*) FROM users"), 2, "{name}");
         if step.is_empty() {
             std::fs::remove_file(&folder).unwrap();
@@ -294,8 +309,9 @@ fn updating_until_killed() {
         STEPS[1],
         STEPS[2],
         STEPS[3],
+        STEPS[4],
         (
-            5,
+            6,
             "DELETE FROM users;
              CREATE TABLE junk AS WITH RECURSIVE n(x) AS (VALUES (1) UNION ALL SELECT x + 1 FROM n LIMIT 1000000)
              SELECT x, zeroblob(1000) FROM n",
@@ -332,7 +348,7 @@ async fn a_server_killed_during_an_update_loses_nothing() {
     // The program from before finds its data.
     server.restart().await;
     still_lived_in(&seats, chats, "after the kill").await;
-    assert_eq!(look(&db, "PRAGMA user_version"), 4);
+    assert_eq!(look(&db, "PRAGMA user_version"), 5);
     // And the update can be tried again.
     server.stop().await;
     server.release.steps = &NEXT;

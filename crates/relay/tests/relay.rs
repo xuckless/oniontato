@@ -15,7 +15,7 @@ use std::net::{SocketAddr, UdpSocket};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use oniontato_relay::{Limits, Names, Relay};
 use oniontato_tunnel::certs::CertFiles;
@@ -139,7 +139,8 @@ impl World {
             min_backoff: Duration::from_millis(20),
             max_backoff: Duration::from_millis(200),
             refused_backoff: Duration::from_secs(60),
-            heartbeat: Duration::from_millis(100),
+            // Three of these without an answer and the tunnel counts as lost: a busy machine must not look like that.
+            heartbeat: Duration::from_secs(2),
             head_start: CARRIERS[0].1,
         }
     }
@@ -834,6 +835,45 @@ async fn reachable(world: &World) {
     .expect("the tunnel is there");
 }
 
+/// Only the dial that is through first registers, so what arrives late of the other changes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_dial_knocks_nothing_out() {
+    // The way that wins, and the milliseconds UDP and TCP are held back. Both are dialled either way.
+    for (winner, late_udp, late_tcp) in [("TCP", 600, 0), ("QUIC", 300, 2000)] {
+        let world = World::start(Limits::default()).await;
+        let path = Route::to(world.address).await;
+        path.late_udp.store(late_udp, Ordering::SeqCst);
+        path.late_tcp.store(late_tcp, Ordering::SeqCst);
+        let options = Options {
+            head_start: Some(Duration::from_millis(200)),
+            // Nothing may time out here: a tunnel knocked out stays out, and the visit fails.
+            heartbeat: Duration::from_secs(30),
+            ..through(&world, &path)
+        };
+        let home = world.home_with(1, "potato", options).await;
+        path.late_udp.store(0, Ordering::SeqCst);
+        // One visitor is being carried while the other dial arrives, and new ones keep coming.
+        let held = world.visit("potato").await;
+        let arrived = Instant::now() + Duration::from_millis(late_tcp.max(2 * late_udp) + 500);
+        while Instant::now() < arrived {
+            echo(world.visit("potato").await, b"meanwhile")
+                .await
+                .unwrap();
+            sleep(Duration::from_millis(20)).await;
+        }
+        echo(held, b"still carried").await.unwrap();
+        assert_eq!((path.tcp(), path.callers.lock().unwrap().len()), (1, 1));
+
+        let before = path.carried.load(Ordering::SeqCst);
+        echo(world.visit("potato").await, &bytes(64 * 1024))
+            .await
+            .unwrap();
+        let over_udp = path.carried.load(Ordering::SeqCst) - before > 64 * 1024;
+        assert_eq!(over_udp, winner == "QUIC", "{winner} carries the visitors");
+        assert!(matches!(home.client.status(), Status::Online { .. }));
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn without_udp_the_tunnel_is_tcp() {
     let world = World::start(Limits::default()).await;
@@ -849,7 +889,7 @@ async fn udp_that_dies_is_left_for_tcp_once() {
     let world = World::start(Limits::default()).await;
     let path = Route::to(world.address).await;
     let options = Options {
-        heartbeat: Duration::from_millis(500),
+        heartbeat: Duration::from_secs(2),
         ..through(&world, &path)
     };
     let home = world.home_with(1, "potato", options).await;

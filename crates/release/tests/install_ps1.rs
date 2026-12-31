@@ -126,7 +126,7 @@ fn publish(world: &World, registry: &Registry, version: &str, signed: &Key, carr
 }
 
 fn local(world: &World) -> PathBuf {
-    world.root.path().join("home dir/Local")
+    world.root.path().join("home dir").join("Local")
 }
 
 fn roaming(world: &World) -> PathBuf {
@@ -134,7 +134,8 @@ fn roaming(world: &World) -> PathBuf {
 }
 
 fn dest(world: &World, name: &str) -> PathBuf {
-    local(world).join("Programs/Oniontato").join(name)
+    // Written as Windows and the app write it: the installer compares it with what is in the registry.
+    local(world).join("Programs").join("Oniontato").join(name)
 }
 
 /// Windows PowerShell 5.1, with the test's folders as the person's.

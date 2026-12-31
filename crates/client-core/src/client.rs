@@ -606,7 +606,7 @@ impl Engine {
             Action::MakeKit
             | Action::SaveKit { .. }
             | Action::OpenKit { .. }
-            | Action::Restore { .. } => self.kit_effect(action)?,
+            | Action::Restore { .. } => self.kit_effect(action).await?,
             Action::CloseKit => self.kit = Default::default(),
             Action::PostponeKit | Action::RefuseKit => {}
             Action::SetPin { old, new } => {
@@ -656,13 +656,13 @@ impl Engine {
     }
 
     /// Making and using a recovery kit.
-    fn kit_effect(&mut self, action: Action) -> Result<(), Error> {
+    async fn kit_effect(&mut self, action: Action) -> Result<(), Error> {
         use features::recovery::{self, Held};
         match action {
             Action::MakeKit => {
                 let kept = self.accounts.iter();
                 let kept = kept.filter(|(id, _)| !self.kept.contains_key(id));
-                self.kit = recovery::make(kept.map(|(_, running)| &running.ctx))?;
+                self.kit = recovery::make(kept.map(|(_, running)| &running.ctx)).await?;
                 if let Held::Made { code, ask, .. } = &self.kit {
                     let (code, ask) = (code.clone(), *ask);
                     self.apply(Event::KitStep(KitStep::Showing { code, ask }));

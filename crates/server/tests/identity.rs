@@ -119,12 +119,12 @@ impl Server {
             name: slug.into(),
             description: String::new(),
         };
-        let (_, _, code) = orgs::admin_create(&self.app, new).await.unwrap();
+        let (_, _, invite) = orgs::admin_create(&self.app, new).await.unwrap();
         let id = orgs::by_slug(&self.app, slug).await.unwrap().unwrap().id;
         Org {
             id,
             slug: slug.into(),
-            code,
+            code: invite.code,
         }
     }
 

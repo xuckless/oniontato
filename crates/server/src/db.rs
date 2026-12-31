@@ -16,7 +16,7 @@ use crate::app::system_ms;
 use crate::stats::Recent;
 
 /// The schema, one step for each version of it. Released steps never change: add one.
-pub const STEPS: [(i64, &str); 4] = [
+pub const STEPS: [(i64, &str); 5] = [
     (
         1,
         concat!(
@@ -27,6 +27,7 @@ pub const STEPS: [(i64, &str); 4] = [
     (2, include_str!("schema/removals.sql")),
     (3, include_str!("schema/recovery.sql")),
     (4, include_str!("schema/quic.sql")),
+    (5, include_str!("schema/directory.sql")),
 ];
 /// Copies made before updates that stay, and for how long at most.
 pub(crate) const COPIES: usize = 2;

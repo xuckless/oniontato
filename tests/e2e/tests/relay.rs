@@ -11,7 +11,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use common::{PATIENCE, Person, Server, in_account};
+use common::{PATIENCE, Person, Server, free_port, in_account};
 use futures::{SinkExt as _, StreamExt as _};
 use oniontato_admin_api::server_config::Certificate;
 use oniontato_admin_api::status::Reach;
@@ -69,13 +69,6 @@ fn chosen_group(answer: &[u8]) -> Option<u16> {
         at += 4 + usize::from(two(at + 2)?);
     }
     None
-}
-
-fn free_port() -> SocketAddr {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
 }
 
 /// Copies between the two, keeping what passes. Each direction has its own buffer, so no record is cut by another.
@@ -152,7 +145,9 @@ impl PublicRelay {
     async fn start(ca: &pki::Authority) -> Self {
         let dir = tempfile::tempdir().unwrap();
         ca.issue(dir.path(), "relay", &[DOMAIN]);
-        let (public, behind, seen) = (free_port(), free_port(), Seen::default());
+        let [public, behind] =
+            [free_port(), free_port()].map(|p| SocketAddr::from(([127, 0, 0, 1], p)));
+        let seen = Seen::default();
         let listener = TcpListener::bind(public).await.unwrap();
         let hellos = Hellos::default();
         let (keeping, noting) = (seen.clone(), hellos.clone());
@@ -208,7 +203,8 @@ impl PublicRelay {
             min_backoff: Duration::from_millis(50),
             max_backoff: Duration::from_millis(200),
             refused_backoff: Duration::from_secs(60),
-            heartbeat: Duration::from_millis(200),
+            // Short enough to notice a cut quickly, long enough that a busy machine does not look like one.
+            heartbeat: Duration::from_secs(2),
             head_start: None,
         };
         self.home_dialling(ca, hosts, options).await

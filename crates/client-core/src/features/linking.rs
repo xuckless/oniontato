@@ -89,7 +89,7 @@ pub(crate) async fn start(
             device_id: identity.device_id,
             ..Facts::default()
         };
-        facts.keep_directory(to.directory.as_ref());
+        facts.keep_directory(to.directory.as_ref(), None);
         // The one that answered goes first: it may be one the directory gave.
         facts.learn(std::slice::from_ref(&greeted.address));
         facts.save(&begun.db)?;

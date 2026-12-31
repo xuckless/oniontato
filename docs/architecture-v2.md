@@ -89,17 +89,41 @@ also on a machine with a public address. A server with a domain, certificate fil
 
 While the host lets people in by a way the server keeps open (a tunnel, or the router's port), the server posts where it
 is reached in the BitTorrent DHT: a public network anyone can join, with nobody of ours in it. An owner's domain or proxy
-alone posts nothing. The entry (BEP44, one fixed size) holds the addresses and a time, sealed with a key made for this
-alone and signed with another. Both public halves of what is needed to find and read it go in invite links and to signed-in
-apps. An app asks only when every address it knows has failed, at once and then ever more rarely, only asks and never
-serves, and forgets the network afterwards. The server posts again every hour and when its addresses change. When the
-host stops letting people in, nothing more is posted and the entry fades within hours.
+alone posts nothing.
+
+**One entry for each holder.** Whoever may find the server has an entry of their own (BEP44, one fixed size: the
+addresses and a time), sealed with one key and signed with another, both made from two secrets the server keeps. Taking
+the right away is to stop posting that entry. Nobody else's keys change, so whoever stays finds the server however long
+they were away and however many others were removed meanwhile.
+
+| Entry | Who is given it | Posted while |
+|---|---|---|
+| a device, also one waiting to be let in | that device | not signed out, its member not removed, banned or suspended, and seen in the last 90 days |
+| an invite | whoever gets its link | not revoked, expired or used up, and its maker not removed, banned or suspended |
+| an org's links without an invite | signed-in apps | always; the key changes whenever someone is removed, banned, suspended or signed out |
+| a recovery kit | the device making the kit | the member is not removed, banned or suspended |
+
+So after someone is removed or banned, or a device is signed out, nothing newer is posted under the keys they hold, and
+the last entry fades within hours. At most 1000 entries are posted, the org's links first and then those seen or made
+most recently. An org that keeps no "last seen" has no 90 days. Apps and servers from before this don't find each other
+through the directory; the addresses they know work as before.
+
+A new or changed entry is posted at once, one start a second at most; after that each is posted again every hour, the
+posts spread over the hour. When the addresses change all are posted anew: a minute at 50 entries, about 17 minutes at
+1000. One post took about 47 KB of traffic (121 packets) on a stand-in network of 20 nodes; the public network's lookups
+go further, so expect more. At that figure 30 entries are about 1.4 MB an hour and 1000 about 47 MB. When the host stops
+letting people in, nothing more is posted.
+
+Both halves of what is needed to find and read an entry reach its holder over the signed-in connection, in the invite
+link or in the recovery kit. A kit made while the server can't be reached holds the making device's own keys instead,
+which stop when that device is signed out. An app asks only when every address it knows has failed, at once and then
+ever more rarely, only asks and never serves, and forgets the network afterwards.
 
 **The host decides.** *Keep invites working when the address changes* is on by default, shown with its cost before the
 click (`keep_address_private` in the server's settings). It matters most with a tunnel: a host may pick Cloudflare's
 tunnel so that nobody learns the home address, and posting would undo that, since the directory's computers see the
-poster's address and anyone with an invite knows the directory key and can look for it there. Off, nothing is posted and
-no invite or session says where to look.
+poster's address and whoever holds an entry's keys can look for it there. Off, nothing is posted and no invite or
+session says where to look.
 
 **The app's privacy level.** At *Private* the app looks nothing up by itself, as it fetches no previews and downloads
 nothing by itself; the person can start a look, and is told what it shows.
@@ -109,10 +133,19 @@ from it is held to the same rules as one from a link, and the server's answer un
 
 **What others learn.**
 
-- Nodes of the network see the server's directory key, the size of its entry, and the internet address of whoever posts
-  it or asks for it. So the server's home address is known to them as the poster, and an app's as an asker.
-- Everyone who ever had an invite, or was signed in, can read the entry, **also people who were removed**. They learn
-  where the server is now. Changing the reading key after removing someone is not built yet.
+- Nodes of the network see an entry's key, its size, and the internet address of whoever posts it or asks for it. So
+  the server's home address is known to them as the poster, and an app's as an asker.
+- Whoever watches much of the network can count the entries posted from one address, so learn roughly how many devices
+  and open invites a server has, and can tell which of those entries a device asked for.
+- A holder can read their own entry only. Someone removed still knows the address they had, which stays theirs until it
+  changes; a domain never does. They still find the server through an invite somebody else gave them, while it is open,
+  and as a member of another org on the same server. Someone who had gathered other entries' public keys beforehand, by
+  running very many nodes, could watch who posts them.
+- A device that asked for a kit's keys and was signed out afterwards still has them. It also holds the account key, with
+  which it can ask to be let in again. Removing or banning the member ends the entry.
+- A removed app whose server has moved since shows that it can't connect, and isn't told why.
+- A restored backup brings back the people removed since it was made (the restore screen says so), and their entries
+  with them.
 
 ### The router's port
 

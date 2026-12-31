@@ -44,6 +44,8 @@ pub struct App {
     pub(crate) lobby: Lobby,
     pub(crate) tickets: Tickets,
     pub(crate) policies: Arc<RwLock<HashMap<[u8; 16], Arc<Policy>>>>,
+    /// Held while settings are read and sent out, so that the newest are sent last.
+    pub(crate) publishing: tokio::sync::Mutex<()>,
     clock_offset_ms: AtomicI64,
     /// Set once, when the server is asked to stop. Whoever holds a receiver has something to end first.
     pub stopping: watch::Sender<bool>,
@@ -84,6 +86,7 @@ impl App {
             lobby: Lobby::default(),
             tickets: Tickets::default(),
             policies: Arc::default(),
+            publishing: tokio::sync::Mutex::default(),
             clock_offset_ms: AtomicI64::new(0),
             stopping: watch::Sender::new(false),
         }))

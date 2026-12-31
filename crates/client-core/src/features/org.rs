@@ -212,11 +212,12 @@ pub(super) async fn handle(ctx: Arc<Ctx>, action: OrgAction) -> Result<(), Error
             let set = protocol::SetPolicy {
                 settings: wanted.to_wire(),
             };
-            let policy = reply!(
+            // Everyone is sent the new settings, this app too, in the order they were made. The reply isn't in that
+            // order: an older push could come after it.
+            reply!(
                 ctx.conn.request(client_frame::Body::SetPolicy(set)).await?,
                 Policy
             )?;
-            join::set_policy(&ctx, policy.settings).await?;
         }
         OrgAction::ShareLink => {
             let facts = Facts::load(&ctx.db)?;
@@ -263,8 +264,7 @@ pub(super) async fn handle(ctx: Arc<Ctx>, action: OrgAction) -> Result<(), Error
                 image: image.into(),
             };
             let body = client_frame::Body::SetOrgPicture(set);
-            let policy = reply!(ctx.conn.request(body).await?, Policy)?;
-            join::set_policy(&ctx, policy.settings).await?;
+            reply!(ctx.conn.request(body).await?, Policy)?;
         }
         _ => {}
     }

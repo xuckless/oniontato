@@ -26,7 +26,9 @@ use parallax::{
 };
 use parallax_rich_text::text::TextView;
 
-use super::{Composing, ConversationPane, Rights, dialogs, name_of, send, timeline::HEAD};
+use super::{
+    Composing, ConversationPane, Rights, dialogs, is_blocked, name_of, send, timeline::HEAD,
+};
 use crate::store;
 
 pub const REACTIONS: [&str; 6] = ["👍", "❤️", "😂", "🎉", "😮", "😢"];
@@ -61,11 +63,6 @@ pub(super) fn may_edit(account: &Account, message: &Message, now: i64) -> bool {
             keys::MESSAGES_EDIT_WINDOW_MS,
             now,
         )
-}
-
-/// Whose messages are hidden until asked for.
-pub(super) fn hidden(account: &Account, sender: Id) -> bool {
-    account.members.get(&sender).is_some_and(|m| m.blocked)
 }
 
 /// A body as one line, for quotes.
@@ -338,7 +335,7 @@ impl ConversationPane {
                 )
                 .into_any_element();
         }
-        if hidden(account, message.sender) && !self.revealed.contains(&key) {
+        if is_blocked(account, message.sender) && !self.revealed.contains(&key) {
             let show = Button::new(SharedString::from(format!("reveal-{:?}", key.0)), "Show")
                 .variant(Variant::Ghost)
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -367,7 +364,7 @@ impl ConversationPane {
         let quote = message.reply_to.map(|seq| {
             let quoted = all.iter().find(|m| m.seq == seq).map_or_else(
                 || "a message that isn't loaded".to_owned(),
-                |m| match hidden(account, m.sender) {
+                |m| match is_blocked(account, m.sender) {
                     true => "a message from someone you blocked".to_owned(),
                     false => format!("{}: {}", name_of(account, m.sender), line(&m.body)),
                 },

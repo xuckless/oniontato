@@ -23,7 +23,7 @@ use parallax::{
 
 use super::{Run, commands, pages::withdraw_button};
 use crate::{
-    conversation::{blocked_direct, show_message},
+    conversation::{blocked_direct, is_blocked, name_of, show_message},
     store,
 };
 
@@ -60,7 +60,6 @@ fn summary(account: &Account, conversation: &Conversation) -> String {
     if blocked_direct(account, conversation) {
         return "Blocked".into();
     }
-    let blocked = |sender| account.members.get(&sender).is_some_and(|m| m.blocked);
     match conversation.membership {
         Membership::NotJoined => "Choose to join".into(),
         Membership::WaitingForKeys => "Waiting for keys".into(),
@@ -69,7 +68,7 @@ fn summary(account: &Account, conversation: &Conversation) -> String {
             format!("Draft: {}", conversation.draft)
         }
         Membership::Joined => match &conversation.last_message {
-            Some(m) if blocked(m.sender) => "Message from someone you blocked".into(),
+            Some(m) if is_blocked(account, m.sender) => "Message from someone you blocked".into(),
             Some(m) => m.text.clone(),
             None if conversation.missed_history => "Nothing to read yet".into(),
             None => "No messages yet".into(),
@@ -224,10 +223,7 @@ impl Render for ListPane {
                     .find(|c| c.id == found.conversation)
                     .map_or_else(String::new, |c| c.title.clone());
                 let (conversation, seq) = (found.conversation, found.seq);
-                let sender = account
-                    .members
-                    .get(&found.sender)
-                    .map_or("Someone", |m| m.display_name.as_str());
+                let sender = name_of(account, found.sender);
                 row(
                     SharedString::from(format!("f-{:?}-{seq}", conversation.0)),
                     false,

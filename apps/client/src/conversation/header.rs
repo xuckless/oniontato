@@ -162,7 +162,7 @@ impl ConversationPane {
                     .child(button("mute", mute, OrgAction::Mute { conversation: c, muted: !conversation.muted }))
                     .children(other.map(|other| button("profile", "Profile", OrgAction::Open(OrgPage::Profile(other)))))
                     .child(Button::new("members", "Details").variant(Variant::Ghost).on_click(cx.listener(move |this, _, _, cx| {
-                        this.members_open = !this.members_open;
+                        this.members_open = aside_open || !this.members_open;
                         if aside_open {
                             send(id, OrgAction::CloseAside, cx);
                         }

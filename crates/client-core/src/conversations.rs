@@ -463,10 +463,7 @@ pub(crate) async fn upsert(ctx: &Ctx, wire: protocol::Conversation) -> Result<Id
             "The server tried to change what a conversation is. Nothing was sent.",
         ));
     }
-    let came = match &old {
-        Some(old) => newcomers(ctx, &old.wire(), &wire),
-        None => Vec::new(),
-    };
+    let before = old.as_ref().map(Chat::wire);
     let first = old.is_none();
     let mut chat = old.unwrap_or_default();
     if first && wire.protection() == protocol::Protection::E2ee {
@@ -476,7 +473,9 @@ pub(crate) async fn upsert(ctx: &Ctx, wire: protocol::Conversation) -> Result<Id
     chat.wire = wire.encode_to_vec();
     messages::settle_reads(ctx, id, &mut chat)?;
     chat.save(ctx, id)?;
-    note_joined(ctx, id, came).await?;
+    if let Some(before) = before {
+        note_joined(ctx, id, before, &wire).await?;
+    }
     if !wire.joined {
         ctx.crypto(|core| core.forget_group(id.0))?;
     } else if !chat.server_readable() {
@@ -489,23 +488,21 @@ pub(crate) async fn upsert(ctx: &Ctx, wire: protocol::Conversation) -> Result<Id
     Ok(id)
 }
 
-/// Who a group or a channel now has that it didn't, while this person was in it to see them come.
-fn newcomers(ctx: &Ctx, old: &protocol::Conversation, new: &protocol::Conversation) -> Vec<Bytes> {
+/// Says in a group or a channel who came while this person was in it to see them come, by the server's word.
+async fn note_joined(
+    ctx: &Ctx,
+    id: Id,
+    old: protocol::Conversation,
+    new: &protocol::Conversation,
+) -> Result<(), Error> {
     if !old.joined || !new.joined || new.kind() == protocol::ConversationKind::Direct {
-        return Vec::new();
+        return Ok(());
     }
     let me = ctx.me().map(|me| me.me);
-    new.member_ids
-        .iter()
-        .filter(|m| !old.member_ids.contains(m) && Id::from_slice(m) != me)
-        .cloned()
-        .collect()
-}
-
-/// Says in the conversation who came, by the server's word.
-async fn note_joined(ctx: &Ctx, id: Id, came: Vec<Bytes>) -> Result<(), Error> {
+    let came = new.member_ids.iter();
+    let came = came.filter(|m| !old.member_ids.contains(m) && Id::from_slice(m) != me);
     let mut unknown = Vec::new();
-    for user in &came {
+    for user in came.clone() {
         if stored_member(&ctx.db, user)?.is_none() {
             unknown.push(user.clone());
         }
@@ -513,7 +510,7 @@ async fn note_joined(ctx: &Ctx, id: Id, came: Vec<Bytes>) -> Result<(), Error> {
     if !unknown.is_empty() {
         fetch_these(ctx, &unknown).await?;
     }
-    for user in came.iter().filter_map(|user| Id::from_slice(user)) {
+    for user in came.filter_map(|user| Id::from_slice(user)) {
         let name = stored_member(&ctx.db, &user.0)?
             .and_then(|stored| stored.view())
             .map(|member| member.display_name);

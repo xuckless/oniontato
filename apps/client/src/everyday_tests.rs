@@ -5,7 +5,7 @@ use std::sync::Arc;
 use oniontato_client_core::{
     Action, Id,
     action::OrgAction,
-    state::{Account, AsideKind, Found, OrgPage},
+    state::{Account, AsideKind, Found, OrgPage, Route},
 };
 use oniontato_policy::{Value, keys};
 use parallax::gpui::{self, TestAppContext};
@@ -14,6 +14,7 @@ use crate::{
     action_tests::{reported, threaded},
     app_tests::{at, home},
     background::{self, Closing},
+    conversation::watched,
     testing::{Core as _, Screen, Step::RightClick, WIDE, open},
 };
 
@@ -92,7 +93,7 @@ fn a_blocked_persons_message_shows_only_when_asked(cx: &mut TestAppContext) {
         a.members.entry(ANA).and_modify(|m| m.blocked = true);
         a.conversations[4].members = vec![a.me, ANA];
     });
-    state.route = oniontato_client_core::state::Route::Org {
+    state.route = Route::Org {
         account: home(),
         page: OrgPage::Conversation(DIRECT),
     };
@@ -105,15 +106,17 @@ fn a_blocked_persons_message_shows_only_when_asked(cx: &mut TestAppContext) {
 /// Each row: what is changed about `general`, and words the screen then says.
 #[gpui::test]
 fn what_cannot_be_read_or_reached_is_said(cx: &mut TestAppContext) {
-    type Row = (&'static str, fn(&mut Account), &'static str);
+    type Row = (&'static str, OrgPage, fn(&mut Account), &'static str);
+    const CHAT: OrgPage = OrgPage::Conversation(GENERAL);
     const MISSED: &str = "Messages from before you joined can't be read on this device.";
     fn empty(account: &mut Account) {
         account.timelines.insert(GENERAL, Arc::default());
     }
     let rows: [Row; 6] = [
-        ("a new conversation", empty, "No messages yet"),
+        ("a new conversation", CHAT, empty, "No messages yet"),
         (
             "nothing from before",
+            CHAT,
             |a| {
                 empty(a);
                 a.conversations[0].missed_history = true;
@@ -122,6 +125,7 @@ fn what_cannot_be_read_or_reached_is_said(cx: &mut TestAppContext) {
         ),
         (
             "above what came since",
+            CHAT,
             |a| {
                 a.conversations[0].missed_history = true;
                 let timeline = a.timelines.get_mut(&GENERAL).expect("messages");
@@ -132,28 +136,29 @@ fn what_cannot_be_read_or_reached_is_said(cx: &mut TestAppContext) {
         ),
         (
             "nobody else has been here",
+            CHAT,
             |a| a.conversations[0].unreached = true,
             "Messages wait until another member has been online once.",
         ),
         (
             "a draft marked in the list",
+            CHAT,
             |a| a.conversations[0].draft = "half a potato".into(),
             "Draft: half a potato",
         ),
         (
             "the org's link on the devices page",
+            OrgPage::Devices,
             |a| a.own_link = "oniontato://join/own".into(),
             "It holds no invite.",
         ),
     ];
-    for (name, change, words) in rows {
+    for (name, page, change, words) in rows {
         let mut state = chat(change);
-        if name.contains("devices") {
-            state.route = oniontato_client_core::state::Route::Org {
-                account: home(),
-                page: OrgPage::Devices,
-            };
-        }
+        state.route = Route::Org {
+            account: home(),
+            page,
+        };
         let mut screen = open(cx, state, WIDE);
         assert!(screen.says(words), "{name}: {:?}", screen.words());
         screen.close();
@@ -263,8 +268,24 @@ fn closing_the_window_says_once_that_the_app_runs_on(cx: &mut TestAppContext) {
             screen.cx.simulate_click(ok, Default::default());
             screen.cx.run_until_parked();
             assert_eq!(screen.cx.windows().len(), 0, "the window closes after");
+            // What arrives from now on is told of.
+            screen
+                .cx
+                .cx
+                .read(|cx| assert!(!watched(home(), GENERAL, cx)));
         } else {
             screen.close();
         }
     }
+}
+
+#[gpui::test]
+fn a_thread_or_the_pins_go_over_the_members(cx: &mut TestAppContext) {
+    let mut screen = open(cx, threaded(None), WIDE);
+    screen.click("Details");
+    screen.show(threaded(Some(AsideKind::Pins)));
+    assert!(screen.says("Show in conversation"), "{:?}", screen.words());
+    screen.taken();
+    screen.press("escape");
+    assert_eq!(screen.taken(), [Action::Org(home(), OrgAction::CloseAside)]);
 }

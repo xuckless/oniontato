@@ -103,7 +103,11 @@ impl ConversationPane {
                         "Show in conversation",
                     )
                     .variant(Variant::Ghost)
-                    .on_click(move |_, _, cx| show_message(id, c, seq, cx))
+                    .on_click(move |_, _, cx| {
+                        // In a narrow window the panel is over the conversation.
+                        send(id, OrgAction::CloseAside, cx);
+                        show_message(id, c, seq, cx);
+                    })
                 });
                 let unpin = (pins && may_unpin).then(|| {
                     let action = OrgAction::Pin {

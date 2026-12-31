@@ -1,6 +1,6 @@
 //! Reports, for those the org sends them to: what was said about which message, a way to it, and closing.
 
-use oniontato_client_core::{AccountId, Action, action::OrgAction, state::Account};
+use oniontato_client_core::{AccountId, Action, action::OrgAction};
 use oniontato_ui_kit::{
     empty_state, note,
     text::{REPORT_WORD, date},
@@ -11,7 +11,10 @@ use parallax::{
 };
 
 use super::{account, action_button, follow, page};
-use crate::{conversation::show_message, store};
+use crate::{
+    conversation::{name_of, show_message},
+    store,
+};
 
 pub struct ReportsPage {
     account: AccountId,
@@ -26,13 +29,6 @@ impl ReportsPage {
             _state: follow(window, cx),
         }
     }
-}
-
-fn name(account: &Account, user: oniontato_client_core::Id) -> &str {
-    account
-        .members
-        .get(&user)
-        .map_or("Someone", |m| m.display_name.as_str())
 }
 
 impl Render for ReportsPage {
@@ -77,8 +73,8 @@ impl Render for ReportsPage {
                     .gap(Space::Inline.px(window, cx))
                     .child(note(format!(
                         "{} reported a message by {} in {place} on {}",
-                        name(&account, report.reporter),
-                        name(&account, report.author),
+                        name_of(&account, report.reporter),
+                        name_of(&account, report.author),
                         date(report.created_at),
                     )))
                     .child(note(format!("Reason: {}", report.reason)))

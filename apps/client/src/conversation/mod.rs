@@ -61,13 +61,18 @@ pub fn show_message(account: AccountId, conversation: Id, seq: u64, cx: &mut App
     send(account, OrgAction::ShowMessage { conversation, seq }, cx);
 }
 
+/// Whose messages are hidden until asked for.
+pub fn is_blocked(account: &Account, user: Id) -> bool {
+    account.members.get(&user).is_some_and(|m| m.blocked)
+}
+
 /// The other person of a direct conversation whom this person blocked.
 pub fn blocked_direct(account: &Account, conversation: &Conversation) -> bool {
     conversation.kind == ConversationKind::Direct
         && conversation
             .members
             .iter()
-            .any(|member| account.members.get(member).is_some_and(|m| m.blocked))
+            .any(|member| is_blocked(account, *member))
 }
 
 pub fn init(cx: &mut App) {
@@ -145,7 +150,7 @@ pub struct ConversationPane {
     _subscriptions: [Subscription; 4],
 }
 
-fn name_of(account: &Account, user: Id) -> SharedString {
+pub fn name_of(account: &Account, user: Id) -> SharedString {
     account
         .members
         .get(&user)
@@ -386,11 +391,11 @@ impl ConversationPane {
             .is_some_and(|a| aside::open_in(a, self.conversation).is_some());
         if self.composing != Composing::New {
             self.compose(Composing::New, "", window, cx);
+        } else if aside {
+            send(self.account, OrgAction::CloseAside, cx);
         } else if self.members_open {
             self.members_open = false;
             cx.notify();
-        } else if aside {
-            send(self.account, OrgAction::CloseAside, cx);
         } else {
             match self.host {
                 Host::Page => send(self.account, OrgAction::Open(OrgPage::Home), cx),
@@ -417,14 +422,15 @@ impl Render for ConversationPane {
             .into_any_element();
         };
         let narrow = window.viewport_size().width < px(ONE_PANE);
-        // One panel beside the conversation at a time.
-        let side = match self.members_open {
-            true => Some(
-                self.members(account, conversation, window, cx)
+        // One panel beside the conversation at a time; a thread or the pins, asked for from a message, go over the
+        // members.
+        let side = match aside::open_in(account, conversation.id) {
+            Some(aside) => Some(
+                self.aside(account, conversation, aside, window, cx)
                     .into_any_element(),
             ),
-            false => aside::open_in(account, conversation.id).map(|aside| {
-                self.aside(account, conversation, aside, window, cx)
+            None => self.members_open.then(|| {
+                self.members(account, conversation, window, cx)
                     .into_any_element()
             }),
         };

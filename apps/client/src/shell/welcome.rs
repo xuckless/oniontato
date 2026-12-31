@@ -148,6 +148,10 @@ impl Welcome {
                     link,
                     org_name,
                     address,
+                    rules,
+                    welcome,
+                    waits,
+                    problem,
                 },
             ) => {
                 let (username, display_name) = (
@@ -158,25 +162,45 @@ impl Welcome {
                     link: link.clone(),
                     username: username.clone(),
                     display_name: display_name.clone(),
+                    rules: rules.clone(),
                 };
+                let label = if rules.is_empty() {
+                    "Join"
+                } else {
+                    "Accept the rules and join"
+                };
+                let waits = waits.then_some("An admin has to let you in after you ask.");
+                let said = [
+                    problem.as_deref(),
+                    Some(welcome.as_str()),
+                    Some(rules.as_str()),
+                    waits,
+                ]
+                .into_iter()
+                .flatten()
+                .filter(|text| !text.is_empty())
+                .map(|text| Text::body(text.to_owned()).into_any_element());
                 (
                     "Join this org",
-                    vec![
-                        Text::body(format!("{org_name} at {address}")).into_any_element(),
-                        self.field("Username", &self.username, |this, v| this.username = v, cx)
+                    [Text::body(format!("{org_name} at {address}")).into_any_element()]
+                        .into_iter()
+                        .chain(said)
+                        .chain([
+                            self.field("Username", &self.username, |this, v| this.username = v, cx)
+                                .into_any_element(),
+                            self.field(
+                                "Display name",
+                                &self.display_name,
+                                |this, v| this.display_name = v,
+                                cx,
+                            )
                             .into_any_element(),
-                        self.field(
-                            "Display name",
-                            &self.display_name,
-                            |this, v| this.display_name = v,
-                            cx,
-                        )
-                        .into_any_element(),
-                        button("Join", Variant::Primary, join)
-                            .disabled(username.is_empty() || display_name.is_empty())
-                            .into_any_element(),
-                        cancel_join(),
-                    ],
+                            button(label, Variant::Primary, join)
+                                .disabled(username.is_empty() || display_name.is_empty())
+                                .into_any_element(),
+                            cancel_join(),
+                        ])
+                        .collect(),
                 )
             }
             (Link::Idle, Join::Working) => ("Joining…", vec![waiting(), cancel_join()]),

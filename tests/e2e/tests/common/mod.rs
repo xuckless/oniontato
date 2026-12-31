@@ -118,6 +118,7 @@ impl Server {
     }
 }
 
+/// A client's engine over this folder, as a restart finds it.
 pub struct Person {
     pub client: Client,
     pub dir: TempDir,
@@ -134,7 +135,7 @@ impl Person {
         }
     }
 
-    fn client(dir: &Path) -> Client {
+    pub fn client(dir: &Path) -> Client {
         Client::start(ClientConfig {
             data_dir: dir.to_owned(),
             storage_key: [7; 32],
@@ -170,6 +171,7 @@ impl Person {
             link,
             username: self.name.into(),
             display_name: self.name.into(),
+            rules: String::new(),
         });
         self.until("joining", |s| {
             s.accounts

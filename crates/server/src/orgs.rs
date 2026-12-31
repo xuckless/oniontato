@@ -37,6 +37,7 @@ impl Org {
             icon: self.icon.clone().unwrap_or_default().into(),
             join_mode: mode as i32,
             rules: policy.text(keys::JOINING_RULES),
+            welcome_message: policy.text(keys::JOINING_WELCOME_MESSAGE),
         }
     }
 }

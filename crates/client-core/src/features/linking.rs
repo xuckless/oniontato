@@ -4,7 +4,7 @@
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use oniontato_protocol::{self as protocol, client_frame, server_frame};
-use tokio::time::{interval, timeout};
+use tokio::time::timeout;
 
 use crate::{
     AccountId, Id, conversations,
@@ -56,23 +56,13 @@ pub(crate) async fn start(
         });
 
         let left = Duration::from_millis(u64::try_from(opened.expires_at - now()).unwrap_or(0));
-        let offered = timeout(left, async {
-            let mut ping = interval(net::PING);
-            loop {
-                tokio::select! {
-                    frame = socket.receive() => {
-                        if let Some(server_frame::Body::LinkOffered(offered)) = frame?.body {
-                            return Ok::<_, Error>(offered);
-                        }
-                    }
-                    _ = ping.tick() => {
-                        socket.send(client_frame::Body::Ping(protocol::Ping {})).await?;
-                    }
-                }
-            }
-        })
-        .await
-        .map_err(|_| Error::Invalid("The code has expired."))??;
+        let offered = socket.pushed(|body| match body {
+            server_frame::Body::LinkOffered(offered) => Some(offered),
+            _ => None,
+        });
+        let offered = timeout(left, offered)
+            .await
+            .map_err(|_| Error::Invalid("The code has expired."))??;
         say(Link::Working);
 
         let (identity, known) = core.link_finish(&offered, greeted_org)?;

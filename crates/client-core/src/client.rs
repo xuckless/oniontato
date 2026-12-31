@@ -317,24 +317,31 @@ impl Engine {
                 )?;
             }
             Action::OpenInvite { link } => self.attempt(async move {
-                emit.send(join::preview(link).await.map_or_else(failed, Event::Join));
+                let preview = join::preview(link, None).await;
+                emit.send(preview.map_or_else(failed, Event::Join));
             }),
             Action::Join {
                 link,
                 username,
                 display_name,
+                rules,
             } => self.attempt(async move {
                 let who = join::Newcomer {
-                    link,
+                    link: link.clone(),
                     username,
                     display_name,
                     device_name,
+                    rules,
                 };
                 match join::register(&dir, &key, who).await {
                     Ok(account) => {
                         let _ = emit.0.send(Input::Start(account));
                     }
-                    Err(error) => emit.send(failed(error)),
+                    // Back to the form as the org now stands, so that the person can try again.
+                    Err(error) => {
+                        let form = join::preview(link, Some(error.to_string())).await;
+                        emit.send(form.map_or_else(|_| failed(error), Event::Join));
+                    }
                 }
             }),
             Action::CancelJoin | Action::CancelLink => {
@@ -534,7 +541,7 @@ async fn push(ctx: &Arc<Ctx>, body: server_frame::Body) -> Result<(), Error> {
         B::Events(events) => messages::apply(ctx, events.events).await,
         B::Member(member) => conversations::members_changed(ctx, std::slice::from_ref(&member)),
         B::MemberRemoved(user) => conversations::member_removed(ctx, &user),
-        B::Policy(policy) => join::set_policy(ctx, policy.settings),
+        B::Policy(policy) => join::set_policy(ctx, policy.settings).await,
         B::KeyPackageCount(left) => join::key_packages(ctx, left.count).await,
         B::Typing(typing) => {
             let ids = Id::from_slice(&typing.conversation_id).zip(Id::from_slice(&typing.user_id));

@@ -7,12 +7,13 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chacha20poly1305::{KeyInit as _, XChaCha20Poly1305, XNonce, aead::Aead as _, aead::Payload};
 use common::{PATIENCE, Person, Server, in_account};
 use oniontato_client_core::{
-    AccountId, Action, Id,
-    action::OrgAction,
-    state::{Body, ConversationKind, Join, Link, Membership, Transfer},
+    AccountId, Action, AppState, Id,
+    action::{OrgAction, Picture},
+    state::{Body, Connection, ConversationKind, Join, Link, Membership, Role, Transfer},
 };
+use oniontato_policy::{Value, keys};
 use oniontato_protocol::{Attachment, InviteLink, prost::Message as _};
-use rusqlite::Connection;
+use rusqlite::Connection as Sqlite;
 
 /// What `common` gives every client to seal its storage with.
 const STORAGE_KEY: [u8; 32] = [7; 32];
@@ -94,7 +95,7 @@ fn unseal(aad: &[u8], sealed: &[u8]) -> Vec<u8> {
 }
 
 /// The values of one table, opened as the client opens them.
-fn table(db: &Connection, name: &str) -> Vec<(Vec<u8>, Vec<u8>)> {
+fn table(db: &Sqlite, name: &str) -> Vec<(Vec<u8>, Vec<u8>)> {
     let mut statement = db.prepare(&format!("SELECT k, v FROM {name}")).unwrap();
     let rows = statement
         .query_map([], |row| {
@@ -112,7 +113,7 @@ fn table(db: &Connection, name: &str) -> Vec<(Vec<u8>, Vec<u8>)> {
 /// What an account's database holds that must never lie in the clear: its token, file keys, private keys and the
 /// crypto core's records, which are private keys and group secrets.
 fn secrets(database: &Path) -> Vec<(&'static str, Vec<u8>)> {
-    let db = Connection::open(database).unwrap();
+    let db = Sqlite::open(database).unwrap();
     let mut found = Vec::new();
     for (key, value) in table(&db, "meta") {
         if key == b"account" {
@@ -353,6 +354,7 @@ async fn a_join_that_is_not_finished_leaves_nothing_on_disk() {
             link,
             username: ben.name.into(),
             display_name: ben.name.into(),
+            rules: String::new(),
         });
     };
     // Cancelled while the server is silent: the database that was begun goes.
@@ -369,11 +371,442 @@ async fn a_join_that_is_not_finished_leaves_nothing_on_disk() {
     // A taken name, and an invite that isn't one.
     for link in [server.invite("home").await, "nonsense".into()] {
         join(link);
-        ben.until("the refusal", |s| {
-            matches!(s.join, Join::Failed { .. }).then_some(())
+        ben.until("the refusal", |s| match &s.join {
+            Join::Failed { .. } => Some(()),
+            Join::Preview { problem, .. } => problem.as_ref().map(|_| ()),
+            _ => None,
         })
         .await;
         assert_eq!(accounts(ben.dir.path()), 0);
         ben.client.send(Action::CancelJoin);
     }
+}
+
+/// Sets the org's settings as one of its admins and waits until they hold.
+async fn set(admin: (&Person, AccountId), settings: &[(&str, Value)]) {
+    let changes = settings
+        .iter()
+        .map(|(key, value)| ((*key).to_owned(), value.clone()))
+        .collect();
+    admin.0.act(admin.1, OrgAction::ChangePolicy(changes));
+    admin
+        .0
+        .until("the new settings", |s| {
+            let policy = &in_account(s, admin.1)?.policy;
+            settings
+                .iter()
+                .all(|(key, value)| policy.get(key).as_ref() == Some(value))
+                .then_some(())
+        })
+        .await;
+}
+
+fn text(value: &str) -> Value {
+    Value::Text(value.into())
+}
+
+/// The first account in this state.
+async fn connected(who: &Person, what: &str, is: impl Fn(&Connection) -> bool) -> AccountId {
+    who.until(what, |s| {
+        s.accounts.iter().find(|a| is(&a.connection)).map(|a| a.id)
+    })
+    .await
+}
+
+fn enter(who: &Person, link: &str, rules: &str) {
+    who.client.send(Action::Join {
+        link: link.into(),
+        username: who.name.into(),
+        display_name: who.name.into(),
+        rules: rules.into(),
+    });
+}
+
+/// Why the form came back, once it has.
+async fn refusal(who: &Person) -> String {
+    let problem = who
+        .until("the form with the refusal", |s| match &s.join {
+            Join::Preview { problem, .. } => problem.clone(),
+            Join::Failed { message } => Some(message.clone()),
+            _ => None,
+        })
+        .await;
+    who.client.send(Action::CancelJoin);
+    who.until("the form closed", |s| (s.join == Join::Idle).then_some(()))
+        .await;
+    problem
+}
+
+/// The link the org hands out without an invite.
+async fn shared_link(who: (&Person, AccountId)) -> String {
+    who.0.act(who.1, OrgAction::ForgetInviteLink);
+    who.0.act(who.1, OrgAction::ShareLink);
+    who.0
+        .until("the shared link", |s| {
+            in_account(s, who.1)?.new_invite_link.clone()
+        })
+        .await
+}
+
+/// The same invite with an address nobody listens on tried first.
+fn dead_first(link: &str) -> String {
+    let code = link.strip_prefix("oniontato://join/").unwrap();
+    let mut invite = InviteLink::decode(URL_SAFE_NO_PAD.decode(code).unwrap().as_slice()).unwrap();
+    invite.addresses.insert(0, "http://127.0.0.1:1".into());
+    format!(
+        "oniontato://join/{}",
+        URL_SAFE_NO_PAD.encode(invite.encode_to_vec())
+    )
+}
+
+/// The id of the request by this name, as an admin sees it.
+async fn request(admin: (&Person, AccountId), username: &str) -> Id {
+    admin
+        .0
+        .until("the join request", |s: &AppState| {
+            in_account(s, admin.1)?
+                .join_requests
+                .iter()
+                .find(|r| r.username == username)
+                .map(|r| r.id)
+        })
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_way_into_an_org() {
+    let server = Server::start().await;
+    let owner = server.org("home").await;
+    let ann = Person::new("annabell.q");
+    let a = ann.join(dead_first(&owner)).await;
+    let admin = (&ann, a);
+    let link = shared_link(admin).await;
+
+    // Invite only: a link without an invite opens nothing.
+    let ben = Person::new("benedict.q");
+    enter(&ben, &link, "");
+    let why = refusal(&ben).await;
+    assert!(why.contains("invite"), "{why}");
+
+    // Approval, with rules and a greeting.
+    set(
+        admin,
+        &[
+            (keys::JOINING_MODE, text("approval")),
+            (keys::JOINING_RULES, text("Be kind.")),
+            (keys::JOINING_WELCOME_MESSAGE, text("Come in.")),
+        ],
+    )
+    .await;
+    ben.client.send(Action::OpenInvite { link: link.clone() });
+    let seen = ben
+        .until("the preview", |s| match &s.join {
+            Join::Preview {
+                rules,
+                welcome,
+                waits,
+                problem: None,
+                ..
+            } => Some((rules.clone(), welcome.clone(), *waits)),
+            _ => None,
+        })
+        .await;
+    assert_eq!(seen, ("Be kind.".into(), "Come in.".into(), true));
+    enter(&ben, &link, "");
+    let why = refusal(&ben).await;
+    assert!(why.contains("rules"), "{why}");
+
+    for (name, accepted) in [("benedict.q", true), ("cassandra.q", false)] {
+        let who = Person::new(name);
+        enter(&who, &link, "Be kind.");
+        let account = connected(&who, "waiting", |c| *c == Connection::Waiting).await;
+        // A restart finds it still waiting.
+        let Person { client, dir, .. } = who;
+        drop(client);
+        let who = Person {
+            client: Person::client(dir.path()),
+            dir,
+            name,
+        };
+        connected(&who, "waiting again", |c| *c == Connection::Waiting).await;
+        let asked = request(admin, name).await;
+        ann.act(
+            a,
+            OrgAction::AnswerJoinRequest {
+                request: asked,
+                accept: accepted,
+            },
+        );
+        ann.until("the request answered", |s| {
+            let requests = &in_account(s, a)?.join_requests;
+            requests.iter().all(|r| r.id != asked).then_some(())
+        })
+        .await;
+        if accepted {
+            connected(&who, "let in", |c| *c == Connection::Online).await;
+            // In the channel with the rest, with its keys.
+            let general = who
+                .conversation(account, "general", |c| {
+                    c.title == "general" && c.membership == Membership::Joined
+                })
+                .await;
+            who.say(account, general, "hello from the newcomer");
+            ann.reads(a, general, "hello from the newcomer").await;
+        } else {
+            connected(&who, "turned away", |c| {
+                matches!(c, Connection::Refused { .. })
+            })
+            .await;
+        }
+    }
+
+    // Open: the same link lets anyone in at once, by any address that answers.
+    set(
+        admin,
+        &[
+            (keys::JOINING_MODE, text("open")),
+            (keys::JOINING_RULES, text("")),
+        ],
+    )
+    .await;
+    let dan = Person::new("dandelion.q");
+    enter(&dan, &dead_first(&link), "");
+    connected(&dan, "in", |c| *c == Connection::Online).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_app_older_than_the_org_takes_is_told_so() {
+    let server = Server::start().await;
+    let owner = server.org("home").await;
+    let ann = Person::new("annabell.q");
+    let a = ann.join(owner).await;
+    let admin = (&ann, a);
+    // This app says its version once the org asks for one.
+    set(admin, &[(keys::SECURITY_MIN_CLIENT_VERSION, text("0.1.0"))]).await;
+    let ben = Person::new("benedict.q");
+    let b = ben.join(server.invite("home").await).await;
+
+    let settings = [(keys::SECURITY_MIN_CLIENT_VERSION.to_owned(), text("99.0.0"))];
+    ann.act(a, OrgAction::ChangePolicy(settings.into()));
+    ben.until("the new minimum", |s| {
+        let policy = &in_account(s, b)?.policy;
+        (policy.text(keys::SECURITY_MIN_CLIENT_VERSION) == "99.0.0").then_some(())
+    })
+    .await;
+    ben.act(b, OrgAction::Reconnect);
+    let why = ben
+        .until("refused", |s| match &in_account(s, b)?.connection {
+            Connection::Refused { message } => Some(message.clone()),
+            _ => None,
+        })
+        .await;
+    assert!(why.contains("99.0.0"), "{why}");
+    let cat = Person::new("cassandra.q");
+    enter(&cat, &server.invite("home").await, "");
+    let why = refusal(&cat).await;
+    assert!(why.contains("99.0.0"), "{why}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_device_waits_for_approval_where_the_org_asks_it() {
+    let server = Server::start().await;
+    let owner = server.org("home").await;
+    let (ann, ben) = (Person::new("annabell.q"), Person::new("benedict.q"));
+    let a = ann.join(owner).await;
+    let b = ben.join(server.invite("home").await).await;
+    let admin = (&ann, a);
+    set(
+        admin,
+        &[(keys::SECURITY_DEVICE_APPROVAL, Value::Flag(true))],
+    )
+    .await;
+    let chat = direct((&ann, a), (&ben, b)).await;
+
+    for accepted in [false, true] {
+        let second = Person::new("benedict.q");
+        let invite = dead_first(&server.invite("home").await);
+        second.client.send(Action::StartLink { invite });
+        let code = second
+            .until("the link code", |s| match &s.link {
+                Link::Showing { code, .. } => Some(code.clone()),
+                _ => None,
+            })
+            .await;
+        ben.client.send(Action::ReadLinkCode { account: b, code });
+        ben.until("the question whether to link", |s| {
+            matches!(s.link, Link::Confirm { .. }).then_some(())
+        })
+        .await;
+        ben.client.send(Action::ApproveLink);
+        let s = connected(&second, "waiting", |c| *c == Connection::Waiting).await;
+        ben.act(
+            b,
+            OrgAction::Open(oniontato_client_core::state::OrgPage::Devices),
+        );
+        ben.until("the pending device", |s| {
+            let devices = &in_account(s, b)?.devices;
+            devices.iter().any(|d| d.pending).then_some(())
+        })
+        .await;
+        let asked = request(admin, "benedict.q").await;
+        ann.act(
+            a,
+            OrgAction::AnswerJoinRequest {
+                request: asked,
+                accept: accepted,
+            },
+        );
+        ann.until("the request answered", |s| {
+            let requests = &in_account(s, a)?.join_requests;
+            requests.is_empty().then_some(())
+        })
+        .await;
+        if accepted {
+            second
+                .conversation(s, "the chat", |c| {
+                    c.id == chat && c.membership == Membership::Joined
+                })
+                .await;
+            ann.say(a, chat, "for both of your devices");
+            second.reads(s, chat, "for both of your devices").await;
+        } else {
+            connected(&second, "turned away", |c| {
+                matches!(c, Connection::Refused { .. })
+            })
+            .await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn roles_guests_and_the_orgs_looks_reach_everyone() {
+    let server = Server::start().await;
+    let owner = server.org("home").await;
+    let (ann, ben) = (Person::new("annabell.q"), Person::new("benedict.q"));
+    let a = ann.join(owner).await;
+    let b = ben.join(server.invite("home").await).await;
+    let admin = (&ann, a);
+    let ben_id = ann.member(a, "benedict.q").await;
+
+    // A role of the org's own.
+    set(admin, &[(keys::CHANNELS_CUSTOM_ROLES, Value::Flag(true))]).await;
+    ann.act(
+        a,
+        OrgAction::SaveCustomRole {
+            role: None,
+            name: "Host".into(),
+            base: Role::Member,
+            grants: vec![keys::JOINING_WHO_MAY_INVITE.into()],
+        },
+    );
+    let host = ben
+        .until("the role", |s| {
+            let role = in_account(s, b)?.custom_roles.first()?;
+            (role.name == "Host" && role.base == Role::Member).then_some(role.id)
+        })
+        .await;
+    ann.act(
+        a,
+        OrgAction::SetCustomRole {
+            member: ben_id,
+            role: host,
+        },
+    );
+    ben.until("holding it", |s| {
+        let me = in_account(s, b)?.members.get(&ben_id)?;
+        (me.custom_role == Some(host)).then_some(())
+    })
+    .await;
+    ben.act(
+        b,
+        OrgAction::CreateInvite {
+            ttl_hours: None,
+            uses: None,
+            role: None,
+        },
+    );
+    ben.until("an invite of their own", |s| {
+        in_account(s, b)?.new_invite_link.clone()
+    })
+    .await;
+    ann.act(a, OrgAction::DeleteCustomRole(host));
+    ben.until("the role gone", |s| {
+        let account = in_account(s, b)?;
+        let me = account.members.get(&ben_id)?;
+        (account.custom_roles.is_empty() && me.custom_role.is_none()).then_some(())
+    })
+    .await;
+
+    // Guests: where allowed, and with an end.
+    set(admin, &[(keys::JOINING_GUESTS_ALLOWED, Value::Flag(true))]).await;
+    ann.act(
+        a,
+        OrgAction::CreateInvite {
+            ttl_hours: None,
+            uses: None,
+            role: Some(Role::Guest),
+        },
+    );
+    let invite = ann
+        .until("the guest's invite", |s| {
+            in_account(s, a)?.new_invite_link.clone()
+        })
+        .await;
+    let gus = Person::new("gustav.q");
+    gus.join(invite).await;
+    ann.until("the guest with their time", |s| {
+        let members = &in_account(s, a)?.members;
+        members
+            .values()
+            .any(|m| m.role == Role::Guest && m.leaves_at.is_some())
+            .then_some(())
+    })
+    .await;
+
+    // Name, icon and banner.
+    let (icon, banner) = (b"\x89PNG-icon".to_vec(), b"\x89PNG-banner".to_vec());
+    ann.act(
+        a,
+        OrgAction::SetOrgPicture {
+            picture: Picture::Icon,
+            image: icon.clone(),
+        },
+    );
+    ann.act(
+        a,
+        OrgAction::SetOrgPicture {
+            picture: Picture::Banner,
+            image: banner.clone(),
+        },
+    );
+    set(admin, &[(keys::ORG_NAME, text("Potato Farm"))]).await;
+    ben.until("the org's looks", |s| {
+        let account = in_account(s, b)?;
+        (account.org_name == "Potato Farm"
+            && account.org_icon.as_deref() == Some(icon.as_slice())
+            && account.org_banner.as_deref() == Some(banner.as_slice()))
+        .then_some(())
+    })
+    .await;
+    // Someone who comes later gets them too, and taking one away takes it from everyone.
+    let cat = Person::new("cassandra.q");
+    let c = cat.join(server.invite("home").await).await;
+    cat.until("the org's looks", |s| {
+        let account = in_account(s, c)?;
+        (account.org_icon.as_deref() == Some(icon.as_slice())
+            && account.org_banner.as_deref() == Some(banner.as_slice()))
+        .then_some(())
+    })
+    .await;
+    ann.act(
+        a,
+        OrgAction::SetOrgPicture {
+            picture: Picture::Banner,
+            image: Vec::new(),
+        },
+    );
+    ben.until("no banner", |s| {
+        in_account(s, b)?.org_banner.is_none().then_some(())
+    })
+    .await;
 }

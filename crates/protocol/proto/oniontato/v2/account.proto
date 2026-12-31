@@ -28,6 +28,7 @@ message OrgInfo {
   bytes icon = 5;             // PNG, JPEG or WebP, at most 256 KiB
   JoinMode join_mode = 6;
   string rules = 7;           // to accept when registering
+  string welcome_message = 8;
 }
 enum JoinMode {
   JOIN_MODE_UNSPECIFIED = 0;

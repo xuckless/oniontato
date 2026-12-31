@@ -10,11 +10,11 @@ settings! {
         "Org name",
         "The name people see for this org.",
         Kind::Text { max_chars: 64 }, DefaultValue::Text("");
-    ORG_ICON = "org.icon", Joining, Server, false,
+    ORG_ICON = "org.icon", Joining, Server, true,
         "Icon",
         "The picture shown in the org band.",
         Kind::Picture, DefaultValue::Text("");
-    ORG_BANNER = "org.banner", Joining, Server, false,
+    ORG_BANNER = "org.banner", Joining, Server, true,
         "Banner",
         "The picture shown at the top of the org.",
         Kind::Picture, DefaultValue::Text("");
@@ -26,15 +26,15 @@ settings! {
         "Accent colour",
         "The colour apps use for this org, as #RRGGBB.",
         Kind::Text { max_chars: 7 }, DefaultValue::Text("#7A4E9C");
-    JOINING_WELCOME_MESSAGE = "joining.welcome_message", Joining, Server, false,
+    JOINING_WELCOME_MESSAGE = "joining.welcome_message", Joining, Server, true,
         "Welcome message",
         "Shown to people when they join.",
         Kind::Text { max_chars: 2000 }, DefaultValue::Text("");
-    JOINING_RULES = "joining.rules", Joining, Server, false,
+    JOINING_RULES = "joining.rules", Joining, Server, true,
         "Rules to accept",
         "People must accept these rules before they join.",
         Kind::Text { max_chars: 4000 }, DefaultValue::Text("");
-    JOINING_MODE = "joining.mode", Joining, Server, false,
+    JOINING_MODE = "joining.mode", Joining, Server, true,
         "Join mode",
         "Invite only; anyone may ask and an admin decides; or anyone may join. An invite always works.",
         Kind::Choice(JOIN_MODES), DefaultValue::Text("invite");
@@ -90,7 +90,7 @@ settings! {
         "Member directory visible to",
         "Who can see the list of members.",
         Kind::Choice(DIRECTORY), DefaultValue::Text("all");
-    CHANNELS_CUSTOM_ROLES = "channels.custom_roles", Channels, Server, false,
+    CHANNELS_CUSTOM_ROLES = "channels.custom_roles", Channels, Server, true,
         "Custom roles",
         "Lets the org define its own roles and permissions.",
         Kind::Flag, DefaultValue::Flag(false);
@@ -362,7 +362,7 @@ settings! {
         "Devices per member",
         "The most devices one account can use.",
         Kind::Number { min: 1, max: 20, unit: Unit::Count }, DefaultValue::Number(5);
-    SECURITY_DEVICE_APPROVAL = "security.device_approval", Security, Server, false,
+    SECURITY_DEVICE_APPROVAL = "security.device_approval", Security, Server, true,
         "New devices need approval",
         "An admin must approve every new device.",
         Kind::Flag, DefaultValue::Flag(false);
@@ -382,7 +382,7 @@ settings! {
         "Web client allowed",
         "Lets members use Oniontato in a web browser.",
         Kind::Flag, DefaultValue::Flag(true);
-    SECURITY_MIN_CLIENT_VERSION = "security.min_client_version", Security, Server, false,
+    SECURITY_MIN_CLIENT_VERSION = "security.min_client_version", Security, Server, true,
         "Oldest app version allowed",
         "Apps older than this version are refused; empty allows all.",
         Kind::Text { max_chars: 32 }, DefaultValue::Text("");

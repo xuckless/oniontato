@@ -42,6 +42,7 @@ pub(crate) enum Change {
     Org {
         name: String,
         icon: Option<Arc<[u8]>>,
+        banner: Option<Arc<[u8]>>,
         me: Id,
     },
     Policy(Arc<Policy>),

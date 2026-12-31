@@ -214,8 +214,14 @@ fn apply_change(account: &mut Account, change: Change) {
     match change {
         Change::Removed | Change::Open(_) => {}
         Change::Connection(connection) => account.connection = connection,
-        Change::Org { name, icon, me } => {
-            (account.org_name, account.org_icon, account.me) = (name, icon, me)
+        Change::Org {
+            name,
+            icon,
+            banner,
+            me,
+        } => {
+            (account.org_name, account.org_icon, account.me) = (name, icon, me);
+            account.org_banner = banner;
         }
         Change::Policy(policy) => account.policy = policy,
         Change::Members(members) => {

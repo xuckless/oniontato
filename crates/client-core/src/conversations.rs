@@ -78,6 +78,8 @@ impl StoredMember {
             online: wire.online,
             last_seen_at: wire.last_seen_at,
             suspended: wire.suspended,
+            custom_role: Id::from_slice(&wire.custom_role_id),
+            leaves_at: (wire.leaves_at > 0).then_some(wire.leaves_at),
             ..Member::default()
         })
     }

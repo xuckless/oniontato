@@ -4,16 +4,17 @@ use std::{collections::BTreeMap, path::Path, path::PathBuf, sync::Arc};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use oniontato_crypto::{Core, Record};
-use oniontato_policy::Policy;
-use oniontato_protocol::{self as protocol, client_frame, prost::Message as _};
+use oniontato_policy::{Policy, keys};
+use oniontato_protocol::{self as protocol, client_frame, prost::Message as _, server_frame};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 
 use crate::{
     AccountId, Id, conversations,
     ctx::{Ctx, Error, random, reply},
     db::{Db, Table},
     event::Change,
-    messages, net,
+    features, messages, net,
     state::{Account, Join},
 };
 
@@ -30,6 +31,11 @@ pub(crate) struct Facts {
     pub server_key: Vec<u8>,
     pub org_name: String,
     pub org_icon: Vec<u8>,
+    pub org_banner: Vec<u8>,
+    /// The policy's ids of the pictures kept here.
+    pub icon_id: String,
+    pub banner_id: String,
+    /// Zeros until the first session: an admin may have yet to let the account in.
     pub user_id: [u8; 16],
     pub device_id: Vec<u8>,
     pub token: String,
@@ -62,8 +68,15 @@ impl Facts {
         Arc::new(Policy::from_wire(&wire.settings))
     }
 
-    fn icon(&self) -> Option<Arc<[u8]>> {
-        (!self.org_icon.is_empty()).then(|| self.org_icon.as_slice().into())
+    /// What the band and the org's header show.
+    fn shown(&self) -> Change {
+        let picture = |image: &Vec<u8>| (!image.is_empty()).then(|| image.as_slice().into());
+        Change::Org {
+            name: self.org_name.clone(),
+            icon: picture(&self.org_icon),
+            banner: picture(&self.org_banner),
+            me: Id(self.user_id),
+        }
     }
 }
 
@@ -96,19 +109,26 @@ pub(crate) fn invite(link: &str) -> Result<protocol::InviteLink, Error> {
         .ok_or(Error::Invalid("That is not an invite link."))
 }
 
-/// What the link leads to, asked of the server itself.
-pub(crate) async fn preview(link: String) -> Result<Join, Error> {
+pub(crate) fn invite_link(to: &protocol::InviteLink) -> String {
+    format!(
+        "{INVITE_PREFIX}{}",
+        URL_SAFE_NO_PAD.encode(to.encode_to_vec())
+    )
+}
+
+/// What the link leads to, asked of the server itself. `problem`: why joining by it was just refused.
+pub(crate) async fn preview(link: String, problem: Option<String>) -> Result<Join, Error> {
     let to = invite(&link)?;
     let greeted = net::greet(&to.addresses, &to.org, &to.server_key).await?;
-    let org_name = greeted
-        .challenge
-        .org
-        .map(|o| o.name)
-        .unwrap_or_else(|| to.org.clone());
+    let org = greeted.challenge.org.unwrap_or_default();
     Ok(Join::Preview {
+        waits: to.code.is_empty() && org.join_mode() == protocol::JoinMode::Approval,
         link,
-        org_name,
+        org_name: org.name,
         address: greeted.address,
+        rules: org.rules,
+        welcome: org.welcome_message,
+        problem,
     })
 }
 
@@ -117,6 +137,8 @@ pub(crate) struct Newcomer {
     pub username: String,
     pub display_name: String,
     pub device_name: String,
+    /// What the person accepted.
+    pub rules: String,
 }
 
 /// An account that isn't finished leaves nothing on disk, also when the attempt is cancelled.
@@ -190,37 +212,55 @@ pub(crate) async fn register(
         signature: signature.into(),
         device_name: who.device_name,
         platform: protocol::Platform::Desktop as i32,
-        ..Default::default()
+        client_version: net::client_version(&greeted.challenge),
+        accepted_rules: match who.rules.is_empty() {
+            true => Default::default(),
+            false => Sha256::digest(&who.rules).to_vec().into(),
+        },
     };
-    let session = reply!(
-        greeted
-            .socket
-            .call(client_frame::Body::Register(register))
-            .await?,
-        Session
-    )?;
-    let me = session.me.ok_or(Error::Protocol)?;
-    let user_id = Id::from_slice(&me.user_id).ok_or(Error::Protocol)?.0;
-    core.set_account_info(&me.user_id, &me.username)?;
-    db.persist(&mut core)?;
-    conversations::keep_member(&db, &me)?;
     let mut facts = Facts {
         addresses: to.addresses,
         org: to.org,
         server_key: to.server_key.to_vec(),
-        user_id,
         device_id,
-        token: session.token,
-        policy: protocol::Policy {
-            settings: session.policy,
-        }
-        .encode_to_vec(),
         ..Facts::default()
     };
     facts.set_org(greeted.challenge.org.as_ref());
+    match greeted
+        .socket
+        .call(client_frame::Body::Register(register))
+        .await?
+    {
+        // The account is kept: its socket waits for the admin, and signs in when let in.
+        server_frame::Body::JoinPending(_) => db.persist(&mut core)?,
+        body => {
+            let session = reply!(body, Session)?;
+            let me = session.me.ok_or(Error::Protocol)?;
+            introduce(&db, &mut core, &mut facts, &me)?;
+            facts.token = session.token;
+            facts.policy = protocol::Policy {
+                settings: session.policy,
+            }
+            .encode_to_vec();
+        }
+    }
     facts.save(&db)?;
     unfinished.keep();
     Ok(account)
+}
+
+/// Who the server says this account is, noted at its first session.
+fn introduce(
+    db: &Db,
+    core: &mut Core,
+    facts: &mut Facts,
+    me: &protocol::Member,
+) -> Result<(), Error> {
+    facts.user_id = Id::from_slice(&me.user_id).ok_or(Error::Protocol)?.0;
+    core.set_account_info(&me.user_id, &me.username)?;
+    db.persist(core)?;
+    conversations::keep_member(db, me)?;
+    Ok(())
 }
 
 /// Deletes an account's database and its journal.
@@ -245,26 +285,72 @@ pub(crate) fn load(ctx: &Ctx, facts: &Facts) -> Result<Account, Error> {
         .into_iter()
         .map(|m| (m.id, m))
         .collect();
-    Ok(Account {
+    let mut account = Account {
         id: ctx.account,
-        org_name: facts.org_name.clone(),
         org_slug: facts.org.clone(),
-        org_icon: facts.icon(),
         address: facts.addresses.first().cloned().unwrap_or_default(),
-        me: Id(facts.user_id),
         members,
         conversations: conversations::all(ctx)?,
         policy: facts.policy(),
         ..Account::default()
-    })
+    };
+    if let Change::Org {
+        name,
+        icon,
+        banner,
+        me,
+    } = facts.shown()
+    {
+        (
+            account.org_name,
+            account.org_icon,
+            account.org_banner,
+            account.me,
+        ) = (name, icon, banner, me);
+    }
+    Ok(account)
 }
 
-/// Keeps and shows the org's settings.
-pub(crate) fn set_policy(ctx: &Ctx, settings: Vec<protocol::Setting>) -> Result<(), Error> {
+/// Keeps and shows the org's settings, with the name and pictures they stand for.
+pub(crate) async fn set_policy(ctx: &Ctx, settings: Vec<protocol::Setting>) -> Result<(), Error> {
     let mut facts = Facts::load(&ctx.db)?;
     facts.policy = protocol::Policy { settings }.encode_to_vec();
+    let policy = facts.policy();
+    let name = policy.text(keys::ORG_NAME);
+    if !name.is_empty() {
+        facts.org_name = name;
+    }
+    let pictures = [
+        (
+            protocol::OrgPicture::Icon,
+            keys::ORG_ICON,
+            &mut facts.org_icon,
+            &mut facts.icon_id,
+        ),
+        (
+            protocol::OrgPicture::Banner,
+            keys::ORG_BANNER,
+            &mut facts.org_banner,
+            &mut facts.banner_id,
+        ),
+    ];
+    for (picture, key, image, kept) in pictures {
+        let id = policy.text(key);
+        if *kept == id {
+            continue;
+        }
+        let get = protocol::GetOrgPicture {
+            picture: picture as i32,
+        };
+        let body = client_frame::Body::GetOrgPicture(get);
+        *image = reply!(ctx.conn.request(body).await?, OrgPicture)?
+            .image
+            .to_vec();
+        *kept = id;
+    }
     facts.save(&ctx.db)?;
-    ctx.emit.change(ctx.account, Change::Policy(facts.policy()));
+    ctx.emit.change(ctx.account, Change::Policy(policy));
+    ctx.emit.change(ctx.account, facts.shown());
     Ok(())
 }
 
@@ -291,16 +377,14 @@ pub(crate) async fn connected(
     let mut facts = Facts::load(&ctx.db)?;
     facts.token = session.token;
     facts.set_org(challenge.org.as_ref());
+    let me = session.me.ok_or(Error::Protocol)?;
+    // Let in while it waited: this is its first session.
+    if facts.user_id == [0; 16] {
+        introduce(&ctx.db, &mut ctx.core(), &mut facts, &me)?;
+    }
     facts.save(&ctx.db)?;
-    ctx.emit.change(
-        ctx.account,
-        Change::Org {
-            name: facts.org_name.clone(),
-            icon: facts.icon(),
-            me: Id(facts.user_id),
-        },
-    );
-    set_policy(ctx, session.policy)?;
+    set_policy(ctx, session.policy).await?;
+    features::signed_in(ctx, conversations::role(me.role)).await?;
 
     // The server doesn't say how many are left at sign-in, only when few are; upload once for a new device.
     if ctx.db.read(Table::Meta, b"key_packages")?.is_none() {

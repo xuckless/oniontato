@@ -163,6 +163,14 @@ pub(super) async fn handle(ctx: Arc<Ctx>, action: OrgAction) -> Result<(), Error
             };
             changed(&ctx, client_frame::Body::SetRole(set)).await?;
         }
+        OrgAction::SetCustomRole { member, role } => {
+            let set = protocol::SetRole {
+                user_id: member.0.to_vec().into(),
+                custom_role_id: role.0.to_vec().into(),
+                ..Default::default()
+            };
+            changed(&ctx, client_frame::Body::SetRole(set)).await?;
+        }
         OrgAction::Suspend { member, suspended } => {
             let action = if suspended {
                 ModerationAction::Suspend

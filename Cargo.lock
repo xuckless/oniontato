@@ -6018,6 +6018,7 @@ dependencies = [
  "futures",
  "oniontato-admin-api",
  "oniontato-client-core",
+ "oniontato-policy",
  "oniontato-protocol",
  "oniontato-relay",
  "oniontato-server",

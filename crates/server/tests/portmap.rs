@@ -706,12 +706,10 @@ async fn a_click_chooses_the_way_and_it_holds_at_once() {
 /// The check that goes out and comes back passes for this server alone.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_address_leads_back_only_to_the_server_behind_it() {
-    let (ours, theirs) = (
-        Standin::start(at(9), PCP).await,
-        Standin::start(at(10), PCP).await,
-    );
-    let server = Server::start(&ours).await;
-    let other = Server::start(&theirs).await;
+    // Two servers in one home. A second router would wait for ever on a Mac, where both have the same address.
+    let standin = Standin::start(at(9), PCP).await;
+    let server = Server::start(&standin).await;
+    let other = Server::start(&standin).await;
     let (own, _) = ports(server.settled().await);
     let (another, _) = ports(other.settled().await);
     for (name, port, expected) in [("its own", own, true), ("another's", another, false)] {
@@ -721,6 +719,5 @@ async fn an_address_leads_back_only_to_the_server_behind_it() {
     }
     server.stop().await;
     other.stop().await;
-    ours.stop().await;
-    theirs.stop().await;
+    standin.stop().await;
 }

@@ -1,0 +1,4 @@
+# Fifty apps in one test, timed against each other: nothing else runs beside it.
+[[profile.default.overrides]]
+filter = 'test(fifty_people_change_a_group_without_a_storm)'
+threads-required = "num-test-threads"

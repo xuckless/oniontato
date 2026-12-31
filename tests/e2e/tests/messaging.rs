@@ -1642,8 +1642,8 @@ async fn fifty_people_change_a_group_without_a_storm() {
         seat.reads(group, "made it").await;
     }
     // Each change has one commit that counts. Were every device to send its own, about 200 would be refused; as each
-    // waits a turn and the first one settles it, far fewer are: some 20 here, and 102 on a small Mac, where fifty
-    // people share a processor that each would have to themselves.
+    // waits a turn and the first one settles it, far fewer are: some 20 where there is room. Fifty people share
+    // one processor here, which on a small one delays the news of the first: `.config/nextest.toml` runs this alone.
     let lost = refused.load(Ordering::Relaxed);
     eprintln!("commits that lost the race: {lost}");
     assert!(lost < 150, "a storm: {lost} commits lost the race");

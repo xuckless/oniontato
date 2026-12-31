@@ -253,6 +253,43 @@ async fn file_message(
     (message.key, files[0].id)
 }
 
+/// The push of a server's new address to whoever is signed in already.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_app_signed_in_before_the_relay_answered_learns_the_address() {
+    let ca = pki::Authority::new();
+    trust_test_root(&ca.der());
+    let mut relay = PublicRelay::start(&ca).await;
+    let gone = relay.relay.take().unwrap();
+    gone.abort();
+    let _ = gone.await;
+    let host = format!("home.{DOMAIN}");
+    let server = relay.home(&ca, &[&host]).await;
+    let public = relay.origin(&host);
+
+    let oda = Person::new("oda");
+    let link = server.org("home").await;
+    assert!(!addresses_in(&link).contains(&public));
+    let o = oda.join(link).await;
+    relay.run().await;
+    online_at(&server, &public).await;
+
+    // What the app now shares leads through the relay.
+    tokio::time::timeout(PATIENCE, async {
+        loop {
+            oda.act(o, OrgAction::ShareLink);
+            let shared = oda
+                .until("a link", |s| in_account(s, o)?.new_invite_link.clone())
+                .await;
+            if addresses_in(&shared).first() == Some(&public) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the address arrives");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_server_with_no_open_port_works_through_a_relay_that_reads_nothing() {
     let ca = pki::Authority::new();
@@ -497,7 +534,7 @@ async fn an_invite_from_a_server_without_a_public_address_says_so() {
         .admin(Method::POST, "orgs/home/invites", NewInvite::default())
         .await;
     let warning = made.warning.unwrap();
-    assert!(warning.contains("domain or a relay"), "{warning}");
+    assert!(warning.contains("no public address"), "{warning}");
 
     // An invite made in the app says it too.
     let owner = server.org("away").await;
@@ -507,7 +544,7 @@ async fn an_invite_from_a_server_without_a_public_address_says_so() {
     ann.until("the warning", |s| {
         s.notices
             .iter()
-            .any(|n| n.problem && n.text.contains("domain or a relay"))
+            .any(|n| n.problem && n.text.contains("no public address"))
             .then_some(())
     })
     .await;

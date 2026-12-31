@@ -8,13 +8,15 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::extract::connect_info::Connected;
-use axum::extract::{ConnectInfo, Request};
+use axum::extract::{ConnectInfo, Request, State};
+use axum::http::HeaderMap;
 use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::serve::{IncomingStream, Listener};
 use oniontato_admin_api::server_config::Certificate;
 use oniontato_admin_api::status::Reach;
-use oniontato_protocol::Ack;
+use oniontato_protocol::address::{self, Span, on_tailnet};
+use oniontato_protocol::{Ack, Addresses, server_frame};
 use oniontato_tunnel::{Client, Options, Status, TunnelConfig};
 use rusqlite::OptionalExtension;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -27,6 +29,7 @@ use tokio_rustls::TlsAcceptor;
 use crate::Error;
 use crate::app::App;
 use crate::bandwidth::{Pace, Paced};
+use crate::config::Config;
 use crate::tls::{self, CertHash};
 
 const HANDSHAKE: Duration = Duration::from_secs(10);
@@ -107,8 +110,8 @@ pub fn state(app: &App) -> Reach {
         .unwrap_or(Reach::LocalOnly(Ack {}))
 }
 
-/// The origins to put in an invite, best first.
-pub fn addresses(app: &App) -> Vec<String> {
+/// Every address the owner or a relay gave this server, best first.
+fn known(app: &App) -> Vec<String> {
     let port = app
         .cfg
         .listen
@@ -129,23 +132,75 @@ pub fn addresses(app: &App) -> Vec<String> {
         .unwrap_or_else(PoisonError::into_inner)
         .relay
         .clone();
-    let mut addresses: Vec<String> = domain.into_iter().chain(relay).collect();
+    let mut known: Vec<String> = Vec::new();
+    for origin in domain
+        .into_iter()
+        .chain(app.cfg.public_origins.iter().cloned())
+        .chain(relay)
+    {
+        if !known.contains(&origin) {
+            known.push(origin);
+        }
+    }
+    known
+}
+
+/// The origins to put in an invite, best first.
+pub fn addresses(app: &App) -> Vec<String> {
+    let mut addresses = known(app);
     if addresses.is_empty() {
+        let listen = app.cfg.listen.parse::<SocketAddr>();
+        let port = listen.map_or(443, |listen| listen.port());
         addresses.push(format!("http://localhost:{port}"));
     }
     addresses
 }
 
-/// What to say where an invite is made, when it is of no use to anyone else.
+/// What signed-in apps are told to keep: never an address that only means something on this computer.
+pub(crate) fn shareable(app: &App) -> Vec<String> {
+    let mut shareable = known(app);
+    shareable.retain(|origin| address::span(origin) != Ok(Span::Loopback));
+    shareable
+}
+
+/// Takes the relay's origin, or none, and tells whoever is signed in when that changes where the server is.
+fn relay_is(app: &App, origin: Option<String>) {
+    let before = shareable(app);
+    app.reach
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .relay = origin;
+    let addresses = shareable(app);
+    if addresses != before {
+        app.registry
+            .push_all(server_frame::Body::Addresses(Addresses { addresses }));
+    }
+}
+
+/// What to say of an invite whose addresses reach no further than this.
+const SHORT_OF_EVERYONE: [(Span, &str); 2] = [
+    (
+        Span::Loopback,
+        "This invite only works on the server's own computer, because the server has no public address right now. \
+         Give it a domain, a public address or a relay (or wait for the relay to connect), then make a new invite.",
+    ),
+    (
+        Span::Tailnet,
+        "This invite only works for people on your tailnet, because the server has no public address.",
+    ),
+];
+
+/// What to say where an invite is made, when not everyone can use it.
 pub fn invite_warning(addresses: &[String]) -> Option<&'static str> {
-    // Plain HTTP is only ever the fallback to this computer.
-    addresses
+    let furthest = addresses
         .iter()
-        .all(|address| address.starts_with("http://"))
-        .then_some(
-            "This invite only works on the server's own computer, because the server has no public address right now. \
-             Give it a domain or a relay (or wait for the relay to connect), then make a new invite.",
-        )
+        .filter_map(|origin| address::span(origin).ok())
+        .max()
+        .unwrap_or(Span::Loopback);
+    SHORT_OF_EVERYONE
+        .iter()
+        .find(|(span, _)| *span == furthest)
+        .map(|(_, warning)| *warning)
 }
 
 trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -162,9 +217,10 @@ struct Peer {
     relayed: bool,
 }
 
-/// Marks a request that came through the relay.
+/// Marks a request that may not ask the admin API, whatever it shows: it came through the relay or a proxy, or from
+/// another computer without TLS.
 #[derive(Clone, Copy)]
-pub struct Relayed;
+pub struct NoAdmin;
 
 type Sender = mpsc::Sender<(Io, Peer)>;
 
@@ -199,16 +255,72 @@ impl Connected<IncomingStream<'_, Incoming>> for Peer {
     }
 }
 
-/// Puts what is known of the connection where the handlers look for it.
+/// Headers that something between the visitor and this server adds.
+const FORWARDED: [&str; 7] = [
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+    "x-real-ip",
+    "forwarded",
+    "via",
+    "cf-connecting-ip",
+];
+
+/// How one request is judged.
+#[derive(Debug, PartialEq, Eq)]
+struct Visit {
+    /// What limits, the access log and the address lists go by.
+    address: SocketAddr,
+    /// What `Challenge` signs: nothing when the visitor's TLS ends before this server.
+    certificate: CertHash,
+    admin: bool,
+}
+
+/// The one place that decides who a visitor is. A proxy is this computer when it says it forwards, or the address the
+/// owner named; only its own last word counts, for earlier entries are the visitor's. Nobody else's headers count.
+fn visit(peer: Peer, proxy: Option<IpAddr>, headers: &HeaderMap) -> Visit {
+    let own = peer.address.ip().to_canonical();
+    let forwards = || FORWARDED.iter().any(|name| headers.contains_key(*name));
+    if !peer.relayed && (proxy == Some(own) || own.is_loopback() && forwards()) {
+        let said = headers
+            .get_all("x-forwarded-for")
+            .iter()
+            .next_back()
+            .and_then(|value| value.to_str().ok()?.rsplit(',').next())
+            .and_then(|entry| {
+                let entry = entry.trim();
+                let bare = || entry.trim_matches(['[', ']']).parse::<IpAddr>().ok();
+                let with_port = entry.parse::<SocketAddr>().ok();
+                with_port.or_else(|| bare().map(|ip| SocketAddr::new(ip, 0)))
+            })
+            // Unreadable: still somebody else, never this computer.
+            .unwrap_or(SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0));
+        return Visit {
+            address: visitor_address(said),
+            certificate: CertHash::default(),
+            admin: false,
+        };
+    }
+    let secured = peer.certificate != CertHash::default();
+    Visit {
+        address: peer.address,
+        certificate: peer.certificate,
+        admin: !peer.relayed && (own.is_loopback() || secured),
+    }
+}
+
+/// Puts what is known of the visitor where the handlers look for it.
 async fn arrived(
+    State(app): State<Arc<App>>,
     ConnectInfo(peer): ConnectInfo<Peer>,
     mut request: Request,
     next: Next,
 ) -> Response {
-    request.extensions_mut().insert(ConnectInfo(peer.address));
-    request.extensions_mut().insert(peer.certificate);
-    if peer.relayed {
-        request.extensions_mut().insert(Relayed);
+    let visit = visit(peer, app.cfg.named_proxy(), request.headers());
+    request.extensions_mut().insert(ConnectInfo(visit.address));
+    request.extensions_mut().insert(visit.certificate);
+    if !visit.admin {
+        request.extensions_mut().insert(NoAdmin);
     }
     next.run(request).await
 }
@@ -235,14 +347,28 @@ fn hand_over(
     });
 }
 
-/// Only this computer may speak plain HTTP (the dashboard does), unless the owner said others may.
+/// Whether a connection from `from`, arriving at `to`, may go without TLS: this computer (the dashboard does), the
+/// named proxy, and a tailnet, which encrypts by itself, when the owner gave it as a way in.
+fn may_be_plain(cfg: &Config, from: IpAddr, to: IpAddr) -> bool {
+    let from = from.to_canonical();
+    let tailnet_named = || {
+        let mut origins = cfg.public_origins.iter();
+        origins.any(|origin| address::span(origin) == Ok(Span::Tailnet))
+    };
+    from.is_loopback()
+        || cfg.named_proxy() == Some(from)
+        || on_tailnet(from) && on_tailnet(to) && tailnet_named()
+}
+
+/// Others may speak plain HTTP only as [`may_be_plain`] says, unless the owner opened it to all of them.
 async fn listen(
+    app: Arc<App>,
     listener: TcpListener,
     tls: Option<TlsAcceptor>,
-    plain_for_all: bool,
     slots: Arc<Semaphore>,
     to: Sender,
 ) {
+    let plain_for_all = app.cfg.certificate.is_none() && app.cfg.plain_http_for_others;
     while let Ok(permit) = Arc::clone(&slots).acquire_owned().await {
         let (tcp, address) = match listener.accept().await {
             Ok(accepted) => accepted,
@@ -253,12 +379,12 @@ async fn listen(
             }
         };
         let tls = tls.clone();
+        let local = tcp.local_addr().map(|local| local.ip());
+        let trusted = local.is_ok_and(|local| may_be_plain(&app.cfg, address.ip(), local));
         hand_over(permit, to.clone(), address, false, async move {
             let mut first = [0];
             let plain = plain_for_all
-                || (address.ip().is_loopback()
-                    && tcp.peek(&mut first).await? > 0
-                    && first[0] != TLS_HANDSHAKE);
+                || (trusted && tcp.peek(&mut first).await? > 0 && first[0] != TLS_HANDSHAKE);
             Ok(if plain {
                 (Box::new(tcp) as Io, CertHash::default())
             } else {
@@ -323,7 +449,7 @@ async fn relayed(app: &Arc<App>, client: &Client, name: &str, slots: &Arc<Semaph
                     }
                     Status::Refused { message } => {
                         let message = format!("The relay refused the name “{name}”: {message}.");
-                        app.reach.write().unwrap_or_else(PoisonError::into_inner).relay = None;
+                        relay_is(app, None);
                         set(app, Way::Relay, Reach::Problem(message));
                     }
                     Status::Online { host, port } => {
@@ -340,7 +466,7 @@ async fn relayed(app: &Arc<App>, client: &Client, name: &str, slots: &Arc<Semaph
                             443 => format!("https://{host}"),
                             port => format!("https://{host}:{port}"),
                         };
-                        app.reach.write().unwrap_or_else(PoisonError::into_inner).relay = Some(origin);
+                        relay_is(app, Some(origin));
                         set(app, Way::Relay, Reach::Online(Ack {}));
                     }
                 }
@@ -384,10 +510,7 @@ async fn tunnel(app: Arc<App>, relay: String, options: Options, slots: Arc<Semap
             () = relayed(&app, &client, &name, &slots, &to) => return,
             () = renamed => {}
         }
-        app.reach
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .relay = None;
+        relay_is(&app, None);
         set(&app, Way::RelayCertificate, Reach::LocalOnly(Ack {}));
     }
 }
@@ -408,13 +531,12 @@ pub async fn serve_with(app: Arc<App>, router: Router<()>, options: Options) -> 
     let tls = tls::acceptor(&app, domain, Way::DomainCertificate)?;
     let (to, accepted) = mpsc::channel(64);
     let slots = Arc::new(Semaphore::new(HANDSHAKES));
-    let plain_for_all = app.cfg.certificate.is_none() && app.cfg.plain_http_for_others;
     // Dropping this future stops the listener and the tunnel with it.
     let mut ways = JoinSet::new();
     ways.spawn(listen(
+        Arc::clone(&app),
         listener,
         tls,
-        plain_for_all,
         Arc::clone(&slots),
         to.clone(),
     ));
@@ -427,7 +549,7 @@ pub async fn serve_with(app: Arc<App>, router: Router<()>, options: Options) -> 
         certificate: CertHash::default(),
         relayed: false,
     };
-    let router = router.layer(middleware::from_fn(arrived));
+    let router = router.layer(middleware::from_fn_with_state(Arc::clone(&app), arrived));
     axum::serve(
         Incoming {
             accepted,
@@ -464,6 +586,260 @@ mod tests {
     }
 
     #[test]
+    fn only_a_proxy_that_is_believed_says_who_is_visiting() {
+        const OURS: CertHash = CertHash([1; 32]);
+        const XFF: &str = "x-forwarded-for";
+        let proxy: IpAddr = "172.18.0.5".parse().expect("an address");
+        // Peer, relayed, headers, then: the address judged by, whether it keeps the certificate, the admin API.
+        type Row = (
+            &'static str,
+            &'static str,
+            bool,
+            &'static [(&'static str, &'static str)],
+            &'static str,
+            bool,
+            bool,
+        );
+        let rows: [Row; 18] = [
+            (
+                "this computer",
+                "127.0.0.1:5",
+                false,
+                &[],
+                "127.0.0.1:5",
+                true,
+                true,
+            ),
+            (
+                "this computer, v6",
+                "[::1]:5",
+                false,
+                &[],
+                "[::1]:5",
+                true,
+                true,
+            ),
+            (
+                "another computer",
+                "203.0.113.9:5",
+                false,
+                &[],
+                "203.0.113.9:5",
+                true,
+                true,
+            ),
+            (
+                "another computer that claims to forward",
+                "203.0.113.9:5",
+                false,
+                &[(XFF, "127.0.0.1"), ("x-forwarded-proto", "https")],
+                "203.0.113.9:5",
+                true,
+                true,
+            ),
+            (
+                "a proxy here",
+                "127.0.0.1:5",
+                false,
+                &[(XFF, "198.51.100.7")],
+                "198.51.100.7:0",
+                false,
+                false,
+            ),
+            (
+                "its last word, not the visitor's",
+                "127.0.0.1:5",
+                false,
+                &[(XFF, "127.0.0.1, 198.51.100.7")],
+                "198.51.100.7:0",
+                false,
+                false,
+            ),
+            (
+                "the last of two lines",
+                "127.0.0.1:5",
+                false,
+                &[(XFF, "192.0.2.1"), (XFF, "198.51.100.7")],
+                "198.51.100.7:0",
+                false,
+                false,
+            ),
+            (
+                "a port and brackets",
+                "[::1]:5",
+                false,
+                &[(XFF, "[2001:db8::7]:443")],
+                "[2001:db8::7]:443",
+                false,
+                false,
+            ),
+            (
+                "brackets alone",
+                "127.0.0.1:5",
+                false,
+                &[(XFF, "[2001:db8::7]")],
+                "[2001:db8::7]:0",
+                false,
+                false,
+            ),
+            (
+                "claims this computer",
+                "127.0.0.1:5",
+                false,
+                &[(XFF, "::1")],
+                "0.0.0.0:0",
+                false,
+                false,
+            ),
+            (
+                "unreadable",
+                "127.0.0.1:5",
+                false,
+                &[(XFF, "somebody")],
+                "0.0.0.0:0",
+                false,
+                false,
+            ),
+            (
+                "forwards without saying whom",
+                "127.0.0.1:5",
+                false,
+                &[("x-forwarded-proto", "https")],
+                "0.0.0.0:0",
+                false,
+                false,
+            ),
+            (
+                "Cloudflare's own header is not taken",
+                "127.0.0.1:5",
+                false,
+                &[("cf-connecting-ip", "198.51.100.7")],
+                "0.0.0.0:0",
+                false,
+                false,
+            ),
+            (
+                "the named proxy",
+                "172.18.0.5:5",
+                false,
+                &[(XFF, "198.51.100.7")],
+                "198.51.100.7:0",
+                false,
+                false,
+            ),
+            (
+                "the named proxy, v4 in v6",
+                "[::ffff:172.18.0.5]:5",
+                false,
+                &[(XFF, "198.51.100.7")],
+                "198.51.100.7:0",
+                false,
+                false,
+            ),
+            (
+                "the named proxy saying nothing",
+                "172.18.0.5:5",
+                false,
+                &[],
+                "0.0.0.0:0",
+                false,
+                false,
+            ),
+            (
+                "its neighbour",
+                "172.18.0.6:5",
+                false,
+                &[(XFF, "198.51.100.7")],
+                "172.18.0.6:5",
+                true,
+                true,
+            ),
+            (
+                "through the relay",
+                "203.0.113.9:5",
+                true,
+                &[(XFF, "127.0.0.1")],
+                "203.0.113.9:5",
+                true,
+                false,
+            ),
+        ];
+        for (name, from, relayed, sent, judged, certificate, admin) in rows {
+            let mut headers = HeaderMap::new();
+            for (header, value) in sent {
+                headers.append(*header, value.parse().expect("a header"));
+            }
+            let peer = Peer {
+                address: from.parse().expect("an address"),
+                certificate: OURS,
+                relayed,
+            };
+            let expected = Visit {
+                address: judged.parse().expect("an address"),
+                certificate: if certificate {
+                    OURS
+                } else {
+                    CertHash::default()
+                },
+                admin,
+            };
+            assert_eq!(visit(peer, Some(proxy), &headers), expected, "{name}");
+        }
+        // Without TLS here, only this computer may ask.
+        for (from, admin) in [("127.0.0.1:5", true), ("100.64.0.9:5", false)] {
+            let peer = Peer {
+                address: from.parse().expect("an address"),
+                certificate: CertHash::default(),
+                relayed: false,
+            };
+            assert_eq!(visit(peer, None, &HeaderMap::new()).admin, admin, "{from}");
+        }
+    }
+
+    #[test]
+    fn plain_http_is_taken_only_where_nobody_is_on_the_way() {
+        let cfg = |proxy: Option<&str>, origins: &[&str]| {
+            let mut config = Config::default();
+            config.0.proxy = proxy.map(str::to_owned);
+            config.0.public_origins = origins.iter().map(|o| (*o).to_owned()).collect();
+            config
+        };
+        let tailnet = cfg(None, &["http://box.tail1234.ts.net:8443"]);
+        let proxy = cfg(Some("172.18.0.5"), &["https://chat.example.com"]);
+        let ip = |text: &str| text.parse::<IpAddr>().expect("an address");
+        for (name, config, from, to, plain) in [
+            ("this computer", &proxy, "127.0.0.1", "127.0.0.1", true),
+            ("the proxy", &proxy, "172.18.0.5", "172.18.0.2", true),
+            ("its neighbour", &proxy, "172.18.0.6", "172.18.0.2", false),
+            ("a tailnet", &tailnet, "100.64.0.9", "100.64.0.1", true),
+            (
+                "a tailnet, v6",
+                &tailnet,
+                "fd7a:115c:a1e0::9",
+                "fd7a:115c:a1e0::1",
+                true,
+            ),
+            (
+                "a tailnet nobody named",
+                &proxy,
+                "100.64.0.9",
+                "100.64.0.1",
+                false,
+            ),
+            (
+                "from a tailnet's range to elsewhere",
+                &tailnet,
+                "100.64.0.9",
+                "192.168.1.2",
+                false,
+            ),
+            ("the network", &tailnet, "192.168.1.9", "192.168.1.2", false),
+        ] {
+            assert_eq!(may_be_plain(config, ip(from), ip(to)), plain, "{name}");
+        }
+    }
+
+    #[test]
     fn the_worst_news_is_shown() {
         let problem = Reach::Problem("x".into());
         let ordered = [
@@ -478,23 +854,21 @@ mod tests {
     }
 
     #[test]
-    fn only_a_local_invite_is_warned_about() {
+    fn an_invite_that_not_everyone_can_use_is_warned_about() {
+        let [(_, local), (_, tailnet)] = SHORT_OF_EVERYONE;
         for (addresses, warned) in [
-            (&["http://localhost:8443"][..], true),
-            (&["https://chat.example.org"][..], false),
-            (&["https://potato.relay.example.org:8443"][..], false),
+            (&["http://localhost:8443"][..], Some(local)),
+            (&["https://chat.example.org"][..], None),
+            (&["https://potato.relay.example.org:8443"][..], None),
+            (&["http://box.tail1234.ts.net:8443"][..], Some(tailnet)),
+            (
+                &["http://localhost:8443", "http://100.64.0.1"][..],
+                Some(tailnet),
+            ),
+            (&["http://100.64.0.1", "https://chat.example.org"][..], None),
         ] {
-            assert_eq!(
-                invite_warning(
-                    &addresses
-                        .iter()
-                        .map(|a| (*a).to_owned())
-                        .collect::<Vec<_>>()
-                )
-                .is_some(),
-                warned,
-                "{addresses:?}"
-            );
+            let addresses: Vec<String> = addresses.iter().map(|a| (*a).to_owned()).collect();
+            assert_eq!(invite_warning(&addresses), warned, "{addresses:?}");
         }
     }
 }

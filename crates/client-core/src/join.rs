@@ -5,7 +5,9 @@ use std::{collections::BTreeMap, path::Path, path::PathBuf, sync::Arc};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use oniontato_crypto::{Core, Record};
 use oniontato_policy::{Policy, keys};
-use oniontato_protocol::{self as protocol, client_frame, prost::Message as _, server_frame};
+use oniontato_protocol::{
+    self as protocol, address, client_frame, prost::Message as _, server_frame,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
@@ -23,6 +25,8 @@ pub(crate) const INVITE_PREFIX: &str = "oniontato://join/";
 const KEY_PACKAGES: u32 = 50;
 const FEW: u32 = 10;
 
+/// The addresses of one server kept at most: the newest first, and old ones to fall back on.
+const ADDRESSES_KEPT: usize = 8;
 /// What is needed to reach and draw an account before the server answers.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct Facts {
@@ -56,6 +60,17 @@ impl Facts {
     pub(crate) fn save(&self, db: &Db) -> Result<(), Error> {
         let bytes = serde_json::to_vec(self).map_err(|e| Error::Storage(e.to_string()))?;
         db.write(Table::Meta, b"account", 0, &bytes)
+    }
+
+    /// Where the server now says it is reached, ahead of what was known. Addresses no invite may give are dropped.
+    pub(crate) fn learn(&mut self, told: &[String]) {
+        let known = std::mem::take(&mut self.addresses);
+        let told = told.iter().filter(|origin| address::span(origin).is_ok());
+        for origin in told.chain(&known) {
+            if self.addresses.len() < ADDRESSES_KEPT && !self.addresses.contains(origin) {
+                self.addresses.push(origin.clone());
+            }
+        }
     }
 
     fn set_org(&mut self, org: Option<&protocol::OrgInfo>) {
@@ -367,6 +382,13 @@ pub(crate) fn load(ctx: &Ctx, facts: &Facts) -> Result<Account, Error> {
     Ok(account)
 }
 
+/// The server is reached elsewhere now.
+pub(crate) fn moved(ctx: &Ctx, addresses: &[String]) -> Result<(), Error> {
+    let mut facts = Facts::load(&ctx.db)?;
+    facts.learn(addresses);
+    facts.save(&ctx.db)
+}
+
 /// Keeps and shows the org's settings, with the name and pictures they stand for.
 pub(crate) async fn set_policy(ctx: &Ctx, settings: Vec<protocol::Setting>) -> Result<(), Error> {
     let mut facts = Facts::load(&ctx.db)?;
@@ -436,6 +458,7 @@ pub(crate) async fn connected(
     facts.token = session.token;
     facts.set_org(challenge.org.as_ref());
     facts.keeps = session.keeps.unwrap_or_default().encode_to_vec();
+    facts.learn(&session.addresses);
     let me = session.me.ok_or(Error::Protocol)?;
     // Let in while it waited: this is its first session.
     if facts.user_id == [0; 16] {
@@ -460,6 +483,45 @@ pub(crate) async fn connected(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_addresses_go_first_and_old_ones_stay_to_fall_back_on() {
+        let list = |addresses: &[&str]| addresses.iter().map(|a| (*a).to_owned()).collect();
+        let many: Vec<String> = (0..10)
+            .map(|n| format!("https://{n}.example.org"))
+            .collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        const A: &str = "https://a.example.org";
+        const B: &str = "https://b.example.org";
+        const C: &str = "https://c.example.org";
+        type Addresses = &'static [&'static str];
+        let rows: [(&str, Addresses, Addresses, Addresses); 4] = [
+            ("nothing told", &[A, B], &[], &[A, B]),
+            ("a new one", &[A], &[B], &[B, A]),
+            ("known ones move up", &[A, B, C], &[C, B], &[C, B, A]),
+            (
+                "plain HTTP abroad is dropped",
+                &[A],
+                &["http://evil.example.org", B],
+                &[B, A],
+            ),
+        ];
+        for (name, known, told, kept) in rows {
+            let mut facts = Facts {
+                addresses: list(known),
+                ..Facts::default()
+            };
+            facts.learn(&list(told));
+            assert_eq!(facts.addresses, list(kept), "{name}");
+        }
+        // No more than are kept, the newest ones.
+        let mut facts = Facts {
+            addresses: list(&[A]),
+            ..Facts::default()
+        };
+        facts.learn(&list(&many));
+        assert_eq!(facts.addresses, list(&many[..ADDRESSES_KEPT]));
+    }
 
     #[test]
     fn what_a_crash_left_of_a_join_goes_and_nothing_else() {

@@ -17,6 +17,8 @@ use crate::pki::Authority;
 
 #[derive(Clone, Copy)]
 pub struct Way {
+    /// The name it is reached by.
+    pub host: &'static str,
     /// The address this proxy says its visitors have.
     pub visitor: &'static str,
     /// Speaks TLS to the server too, not caring which certificate it gets (cloudflared's `noTLSVerify`).
@@ -27,6 +29,7 @@ pub struct Way {
 impl Default for Way {
     fn default() -> Self {
         Self {
+            host: "localhost",
             visitor: "203.0.113.1",
             backend_tls: false,
             idle: Duration::from_secs(300),
@@ -70,7 +73,7 @@ impl Proxy {
     pub async fn start(authority: &Authority, to: &str, way: Way) -> Self {
         trust_test_root(authority.der().as_ref());
         let dir = tempfile::tempdir().unwrap();
-        let files = authority.issue(dir.path(), "proxy", &["localhost"]);
+        let files = authority.issue(dir.path(), "proxy", &[way.host]);
         let key = PrivateKeyDer::from_pem_file(&files.key).unwrap();
         let server = rustls::ServerConfig::builder_with_provider(provider())
             .with_safe_default_protocol_versions()
@@ -85,7 +88,8 @@ impl Proxy {
             .with_no_client_auth();
         let client = Arc::new(client);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let origin = format!("https://localhost:{}", listener.local_addr().unwrap().port());
+        let port = listener.local_addr().unwrap().port();
+        let origin = format!("https://{}:{port}", way.host);
         let (traffic, seen) = watch::channel([0, 0]);
         let shared = Arc::new(Shared {
             way,

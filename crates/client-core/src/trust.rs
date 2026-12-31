@@ -41,19 +41,23 @@ pub(crate) fn connector() -> Option<Connector> {
     None
 }
 
+/// How the app names itself on the socket and over HTTP.
+pub(crate) const AGENT: &str = "oniontato";
+
 /// For file transfers.
 pub(crate) fn http() -> reqwest::Client {
+    let builder = || reqwest::Client::builder().user_agent(AGENT);
     #[cfg(feature = "test-roots")]
     {
         let trusted = roots()
             .iter()
             .filter_map(|der| reqwest::Certificate::from_der(der).ok())
-            .fold(reqwest::Client::builder(), |builder, root| {
+            .fold(builder(), |builder, root| {
                 builder.add_root_certificate(root)
             });
         if let Ok(client) = trusted.build() {
             return client;
         }
     }
-    reqwest::Client::new()
+    builder().build().unwrap_or_default()
 }

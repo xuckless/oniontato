@@ -671,6 +671,7 @@ async fn push(ctx: &Arc<Ctx>, body: server_frame::Body) -> Result<(), Error> {
         B::MemberRemoved(user) => conversations::member_removed(ctx, &user),
         B::Policy(policy) => join::set_policy(ctx, policy.settings).await,
         B::KeyPackageCount(left) => join::key_packages(ctx, left.count).await,
+        B::Addresses(moved) => join::moved(ctx, &moved.addresses),
         B::Typing(typing) => {
             let ids = Id::from_slice(&typing.conversation_id).zip(Id::from_slice(&typing.user_id));
             if let Some((conversation, user)) = ids {

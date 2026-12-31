@@ -17,6 +17,7 @@ use oniontato_client_core::{
     state::{Body, Connection, ConversationKind, Membership, Transfer},
 };
 use oniontato_protocol::{self as protocol, prost::Message as _};
+use oniontato_server::config::Config;
 use oniontato_tunnel::Options;
 use pki::Authority;
 use proxy::{Proxy, Way};
@@ -184,7 +185,10 @@ async fn two_visitors_of_one_proxy_have_limits_of_their_own() {
     let most = server.app.limits.rates.connections_per_address;
     let mut held = Vec::new();
     for _ in 0..most {
-        held.push(socket(&one).await.ok().expect("under the limit"));
+        let Ok(held_one) = socket(&one).await else {
+            panic!("under the limit");
+        };
+        held.push(held_one);
     }
     assert_eq!(socket(&one).await.err(), Some(429));
     assert!(socket(&other).await.is_ok(), "another visitor");
@@ -209,6 +213,94 @@ async fn the_admin_api_is_refused_through_the_proxy() {
         .await
         .unwrap();
     assert_eq!(answer.status(), 403);
+}
+
+/// Some tunnels add nothing: their visitors still ask for the server by its public name.
+#[tokio::test]
+async fn the_admin_api_is_refused_to_whoever_asks_for_another_name() {
+    let server = Server::start().await;
+    let token = oniontato_server::admin::token(server.dir.path()).unwrap();
+    let url = format!("http://{}/admin/api/status", server.app.cfg.listen);
+    for (host, status) in [
+        (None, 200),
+        (Some("localhost:8443"), 200),
+        (Some("[::1]"), 200),
+        (Some("chat.example.com"), 403),
+        (Some("tidy-words.trycloudflare.com"), 403),
+        (Some("box.tail1234.ts.net:8443"), 403),
+        (Some("localhost@chat.example.com"), 403),
+    ] {
+        let mut request = reqwest::Client::new().get(&url).bearer_auth(&token);
+        if let Some(host) = host {
+            request = request.header(reqwest::header::HOST, host);
+        }
+        let answer = request.send().await.unwrap();
+        assert_eq!(answer.status(), status, "{host:?}");
+    }
+}
+
+async fn online_again(person: &Person, account: AccountId) {
+    for wanted in [false, true] {
+        person
+            .until(&format!("online: {wanted}"), |s| {
+                let online = in_account(s, account)?.connection == Connection::Online;
+                (online == wanted).then_some(())
+            })
+            .await;
+    }
+}
+
+/// The server gets a new address while an app is away. The app comes back by an old one, learns the new one, and
+/// still finds the server when the old one is gone.
+#[tokio::test]
+async fn an_app_that_was_away_learns_the_new_address_by_an_old_one() {
+    let authority = Authority::new();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let listen = format!("127.0.0.1:{port}");
+    let named = |host| Way {
+        host,
+        ..Way::default()
+    };
+    let old = Proxy::start(&authority, &listen, named("old.localhost")).await;
+    let new = Proxy::start(&authority, &listen, named("new.localhost")).await;
+    let at = |origins: Vec<String>| {
+        move |config: &mut Config, _: &std::path::Path| config.0.public_origins = origins
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let before = at(vec![old.origin.clone()]);
+    let mut server = Server::start_in(dir, port, before, Options::default()).await;
+    let ann = Person::new("ann");
+    // The invite carries the owner's address.
+    let a = ann.join(server.org("home").await).await;
+
+    // Ann's app is closed, and the server moves.
+    let Person { client, dir, name } = ann;
+    let mut ended = client.changes();
+    drop(client);
+    while futures::StreamExt::next(&mut ended).await.is_some() {}
+    server.stop().await;
+    let data = std::mem::replace(&mut server.dir, tempfile::tempdir().unwrap());
+    let after = at(vec![new.origin.clone(), old.origin.clone()]);
+    let _server = Server::start_in(data, port, after, Options::default()).await;
+
+    let mut ann = Person {
+        client: Person::client(dir.path()),
+        dir,
+        name,
+    };
+    let online = |s: &oniontato_client_core::AppState| {
+        (in_account(s, a)?.connection == Connection::Online).then_some(())
+    };
+    ann.until("back by the old address", online).await;
+    drop(old);
+    online_again(&ann, a).await;
+    // And it is kept: a start with the old one gone needs only the new one.
+    ann.restart().await;
+    ann.until("back by the new address", online).await;
 }
 
 /// What the server answers may hold what a proxy must not keep for the next visitor.

@@ -277,7 +277,8 @@ struct Visit {
 }
 
 /// The one place that decides who a visitor is. A proxy is this computer when it says it forwards, or the address the
-/// owner named; only its own last word counts, for earlier entries are the visitor's. Nobody else's headers count.
+/// owner named; only its own last word counts, for earlier entries are the visitor's. Nobody else's headers say who
+/// they are.
 fn visit(peer: Peer, proxy: Option<IpAddr>, headers: &HeaderMap) -> Visit {
     let own = peer.address.ip().to_canonical();
     let forwards = || FORWARDED.iter().any(|name| headers.contains_key(*name));
@@ -305,7 +306,8 @@ fn visit(peer: Peer, proxy: Option<IpAddr>, headers: &HeaderMap) -> Visit {
     Visit {
         address: peer.address,
         certificate: peer.certificate,
-        admin: !peer.relayed && (own.is_loopback() || secured),
+        // From whomever it comes, a forwarding header never opens anything: it only closes the admin API.
+        admin: !peer.relayed && !forwards() && (own.is_loopback() || secured),
     }
 }
 
@@ -635,7 +637,7 @@ mod tests {
                 &[(XFF, "127.0.0.1"), ("x-forwarded-proto", "https")],
                 "203.0.113.9:5",
                 true,
-                true,
+                false,
             ),
             (
                 "a proxy here",

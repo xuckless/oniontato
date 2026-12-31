@@ -74,8 +74,8 @@ or a code it can do what that member or invitee could. It can't read end-to-end 
 the server, whose key the apps hold. Cloudflare Access, a bot challenge or any sign-in page in front of the address
 blocks the app.
 
-**Who a visitor is.** A proxy on the server's computer is recognised by the forwarding headers it adds; one elsewhere (a
-container) only if the owner names its IP (`proxy`). Only the last `X-Forwarded-For` entry counts. Visitors through a
+**Who a visitor is.** A proxy that reaches the server over 127.0.0.1 is recognised by the forwarding headers it adds;
+any other (a container, or one using the server's network address) only if the owner names its IP (`proxy`). Only the last `X-Forwarded-For` entry counts. Visitors through a
 proxy never reach the admin API, and the server signs no certificate for them. Two things are the owner's to get right:
 
 - The proxy must add `X-Forwarded-For`. One that passes a visitor's own header on unchanged lets the visitor choose the

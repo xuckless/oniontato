@@ -3,6 +3,7 @@
 mod api;
 mod computer;
 mod dashboard;
+mod health;
 mod letin;
 mod live;
 #[cfg(test)]
@@ -21,7 +22,10 @@ use parallax_desktop_app_lifecycle::{
 };
 use parallax_tray_icon::{Tray, TrayConfig, TrayEvent, TrayImage, TrayMenuItem, show_tray_icon};
 
-use crate::{computer::Computer, dashboard::Dashboard};
+use crate::{
+    computer::Computer,
+    dashboard::{Dashboard, Page},
+};
 
 pub const APP_ID: &str = "com.oniontato.dashboard";
 pub const NAME: &str = "Oniontato Server";
@@ -65,14 +69,26 @@ fn launch(cx: &mut App) {
                 }
             })
             .detach();
-            tray(dashboard.clone(), cx);
+            tray(dashboard.clone(), None, cx);
+            // The icon says the worst of the server's health, so it is made again when that changes.
+            let mut said = None;
+            cx.observe(&dashboard, move |dashboard, cx| {
+                let worst = dashboard.read(cx).health_line();
+                if worst != said && cx.has_global::<TrayIcon>() {
+                    said.clone_from(&worst);
+                    // One at a time: the old one goes first.
+                    cx.remove_global::<TrayIcon>();
+                    tray(dashboard, worst, cx);
+                }
+            })
+            .detach();
             open_window(dashboard, cx);
         });
     })
     .detach();
 }
 
-fn tray(dashboard: Entity<Dashboard>, cx: &mut App) {
+fn tray(dashboard: Entity<Dashboard>, worst: Option<String>, cx: &mut App) {
     let (side, rgba) = theme::tray_disc();
     let config = TrayConfig {
         image: TrayImage {
@@ -81,21 +97,35 @@ fn tray(dashboard: Entity<Dashboard>, cx: &mut App) {
             height: side,
             is_template: false,
         },
-        tooltip: Some(NAME.into()),
-        menu: vec![
-            TrayMenuItem::item("open", "Open dashboard"),
-            TrayMenuItem::Separator,
-            TrayMenuItem::item("quit", "Quit and stop the server"),
-        ],
+        tooltip: Some(
+            worst
+                .as_ref()
+                .map_or_else(|| NAME.into(), |worst| format!("{NAME}. {worst}")),
+        ),
+        // Not every system shows the hover text, so the menu says it too.
+        menu: worst
+            .into_iter()
+            .map(|worst| TrayMenuItem::item("health", worst))
+            .chain([
+                TrayMenuItem::item("open", "Open dashboard"),
+                TrayMenuItem::Separator,
+                TrayMenuItem::item("quit", "Quit and stop the server"),
+            ])
+            .collect(),
     };
     let shown = show_tray_icon(
         config,
         move |event, cx| match event {
             TrayEvent::MenuItemChosen { id } if id == "quit" => cx.quit(),
-            TrayEvent::MenuItemChosen { .. } => match cx.windows().is_empty() {
-                true => open_window(dashboard.clone(), cx),
-                false => cx.activate(true),
-            },
+            TrayEvent::MenuItemChosen { id } => {
+                if id == "health" {
+                    dashboard.update(cx, |this, cx| this.go(Page::Health, cx));
+                }
+                match cx.windows().is_empty() {
+                    true => open_window(dashboard.clone(), cx),
+                    false => cx.activate(true),
+                }
+            }
             _ => {}
         },
         cx,

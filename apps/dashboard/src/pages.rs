@@ -305,6 +305,7 @@ impl Dashboard {
                 crashes.last
             )));
         }
+        body.extend(self.health_summary(cx));
         body.extend(self.way_in(cx));
         body.extend(
             facts
@@ -722,6 +723,7 @@ impl Dashboard {
             Data::Link => self.org_list(window, cx),
             Data::Numbers(live) if self.page == Page::Overview => self.overview(live, window, cx),
             Data::Numbers(live) => self.live(live, window, cx),
+            Data::Checks(checks) => self.health(checks, window, cx),
             Data::Members(members) => self.members(slug, members, window, cx),
             Data::Invites(_) => return self.invites(slug, window, cx),
             Data::Channels(channels) => return self.channels(slug, channels, window, cx),

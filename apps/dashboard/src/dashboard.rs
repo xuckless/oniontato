@@ -7,9 +7,9 @@ use std::{
 };
 
 use oniontato_admin_api::{
-    ApiError, AuditLog, AuditRow, BackupRow, Backups, ChannelRow, Channels, CreatedInvite,
-    InviteRow, Invites, Live, MemberRow, Members, NewInvite, OrgSummary, Orgs, PolicyValues,
-    ServerConfig, Status,
+    ApiError, AuditLog, AuditRow, BackupRow, Backups, ChannelRow, Channels, Check, CreatedInvite,
+    Health, InviteRow, Invites, Live, MemberRow, Members, NewInvite, OrgSummary, Orgs,
+    PolicyValues, ServerConfig, Status,
 };
 use oniontato_policy::Policy;
 use oniontato_ui_kit::policy_form::PolicyForm;
@@ -32,6 +32,7 @@ use crate::{
 pub enum Page {
     Overview,
     Live,
+    Health,
     Orgs,
     Members,
     Invites,
@@ -50,6 +51,7 @@ pub enum Data {
     Link,
     /// What the server counts, asked for again and again.
     Numbers(Box<Live>),
+    Checks(Vec<Check>),
     Members(Vec<MemberRow>),
     Invites(Vec<InviteRow>),
     Channels(Vec<ChannelRow>),
@@ -114,7 +116,7 @@ fn numbers(api: &Api, _: &str, since: Option<u64>) -> Answer<Data> {
 }
 
 /// Every page, in the order of the sidebar, which is the order of [`Page`].
-pub static PAGES: [PageRow; 10] = [
+pub static PAGES: [PageRow; 11] = [
     PageRow {
         page: Page::Overview,
         title: "Overview",
@@ -128,6 +130,16 @@ pub static PAGES: [PageRow; 10] = [
         of_org: false,
         load: numbers,
         every: EVERY_SECOND,
+    },
+    PageRow {
+        page: Page::Health,
+        title: "Health",
+        of_org: false,
+        load: |api, _, _| {
+            api.get("health")
+                .map(|health: Health| Data::Checks(health.checks))
+        },
+        every: Some(Duration::from_secs(5)),
     },
     PageRow {
         page: Page::Orgs,

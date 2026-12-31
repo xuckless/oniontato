@@ -148,7 +148,12 @@ pub fn walk(program: &Path, cx: &mut TestAppContext) {
     let had = app.read(seconds);
     app.wait("more seconds", |d| seconds(d) > had + 1);
     app.says("Answer time");
+    app.page("Health");
+    app.says("Database");
+    app.says("Fine. The database answers.");
+    app.says("Last backup");
     app.page("Overview");
+    app.says("Health: ");
     app.screen.click("Create your first org");
     app.loaded("the orgs");
 

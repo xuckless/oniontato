@@ -454,7 +454,8 @@ async fn tailscale(programs: &Programs) -> Result<PathBuf, String> {
         .ok_or_else(|| NOT_SIGNED_IN.to_owned())
 }
 
-/// What tells one process from any other that had or will have its number: when it started and what it runs.
+/// What tells one process from any other that had or will have its number: when it started. Linux counts that from
+/// boot, so the boot is named too. Its command line would not do there: it reads empty for a moment after a start.
 async fn identity(pid: u32) -> Option<String> {
     #[cfg(target_os = "linux")]
     {
@@ -463,9 +464,10 @@ async fn identity(pid: u32) -> Option<String> {
             .ok()?;
         // The 22nd field; the second, the name, may hold spaces and ends with the last parenthesis.
         let started = stat.rsplit_once(')')?.1.split_whitespace().nth(19)?;
-        let run = tokio::fs::read(format!("/proc/{pid}/cmdline")).await.ok()?;
-        let run = String::from_utf8_lossy(&run).replace('\0', " ");
-        (!run.is_empty()).then(|| format!("{started} {run}"))
+        let boot = tokio::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .await
+            .ok()?;
+        Some(format!("{} {started}", boot.trim()))
     }
     #[cfg(not(target_os = "linux"))]
     {

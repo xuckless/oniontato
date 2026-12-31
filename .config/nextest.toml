@@ -1,3 +1,7 @@
+# A test that hangs is named and stopped, instead of holding up the whole run.
+[profile.default]
+slow-timeout = { period = "60s", terminate-after = 10 }
+
 # Fifty apps in one test, timed against each other: nothing else runs beside it.
 [[profile.default.overrides]]
 filter = 'test(fifty_people_change_a_group_without_a_storm)'

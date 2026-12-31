@@ -4,8 +4,10 @@ mod api;
 mod computer;
 mod dashboard;
 mod health;
+mod leave;
 mod letin;
 mod live;
+mod logbook;
 #[cfg(test)]
 mod page_tests;
 mod pages;
@@ -25,6 +27,7 @@ use parallax_tray_icon::{Tray, TrayConfig, TrayEvent, TrayImage, TrayMenuItem, s
 use crate::{
     computer::Computer,
     dashboard::{Dashboard, Page},
+    leave::{Choice, Ending, Leave},
 };
 
 pub const APP_ID: &str = "com.oniontato.dashboard";
@@ -115,18 +118,24 @@ fn tray(dashboard: Entity<Dashboard>, worst: Option<String>, cx: &mut App) {
     };
     let shown = show_tray_icon(
         config,
-        move |event, cx| match event {
-            TrayEvent::MenuItemChosen { id } if id == "quit" => cx.quit(),
-            TrayEvent::MenuItemChosen { id } => {
-                if id == "health" {
-                    dashboard.update(cx, |this, cx| this.go(Page::Health, cx));
-                }
-                match cx.windows().is_empty() {
-                    true => open_window(dashboard.clone(), cx),
-                    false => cx.activate(true),
+        move |event, cx| {
+            let TrayEvent::MenuItemChosen { id } = event else {
+                return;
+            };
+            if id == "quit" {
+                dashboard.update(cx, |this, cx| this.leave(Choice::Ask(Ending::Quit), cx));
+                // Nothing to ask: it is quitting.
+                if dashboard.read(cx).leaving == Leave::Stay {
+                    return;
                 }
             }
-            _ => {}
+            if id == "health" {
+                dashboard.update(cx, |this, cx| this.go(Page::Health, cx));
+            }
+            match cx.windows().is_empty() {
+                true => open_window(dashboard.clone(), cx),
+                false => cx.activate(true),
+            }
         },
         cx,
     );

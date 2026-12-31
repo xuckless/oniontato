@@ -10,6 +10,7 @@ use parallax::{
 use crate::{
     dashboard::Dashboard,
     pages::{line, muted, text},
+    settings::MEGABIT,
 };
 
 /// The seconds and minutes the server keeps: a graph's width, however little of it there is yet.
@@ -120,7 +121,7 @@ impl Dashboard {
     ) -> Vec<AnyElement> {
         let limit = match live.bandwidth_bps {
             0 => "No bandwidth limit is set".to_owned(),
-            bps => format!("Limit: {:.1} Mbit/s", bps as f64 / 1_000_000.),
+            bps => format!("Limit: {:.1} Mbit/s", bps as f64 / MEGABIT),
         };
         let mut body = vec![
             text(format!("Now: {}", both(live.now, speed))),

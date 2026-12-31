@@ -31,6 +31,7 @@ use reqwest::Method;
 use crate::{
     api::Api,
     dashboard::{Dashboard, Data, Job, Load, PAGES, Page, Shown},
+    leave::{Choice, Ending, Leave},
     live::speed,
     server::{Host, Link, LinkEvent, Then},
 };
@@ -325,8 +326,12 @@ impl Dashboard {
         } else {
             "Disconnect"
         };
-        body.push(button("stop", leave, cx, |this, cx| {
-            this.send(LinkEvent::Stop(Then::Nothing), cx)
+        body.push(button("stop", leave, cx, move |this, cx| {
+            // Disconnecting from a server elsewhere stops nothing.
+            match local {
+                true => this.leave(Choice::Ask(Ending::Stop(Then::Nothing)), cx),
+                false => this.send(LinkEvent::Stop(Then::Nothing), cx),
+            }
         }));
         body
     }
@@ -724,6 +729,7 @@ impl Dashboard {
             Data::Numbers(live) if self.page == Page::Overview => self.overview(live, window, cx),
             Data::Numbers(live) => self.live(live, window, cx),
             Data::Checks(checks) => self.health(checks, window, cx),
+            Data::Logs(logs) => self.logs(logs, cx),
             Data::Members(members) => self.members(slug, members, window, cx),
             Data::Invites(_) => return self.invites(slug, window, cx),
             Data::Channels(channels) => return self.channels(slug, channels, window, cx),
@@ -871,9 +877,14 @@ impl Render for Dashboard {
                 let spinner = Spinner::new("stopping").into_any_element();
                 ("Stopping", vec![spinner, muted(words)])
             }
-            Link::Up { .. } => (PAGES[self.page as usize].title, self.body(window, cx)),
+            Link::Up { .. } => match self.leaving {
+                Leave::Asking(ending) => ("Stopping", self.question(ending, cx)),
+                Leave::Stay | Leave::WhenDone(_) => {
+                    (PAGES[self.page as usize].title, self.body(window, cx))
+                }
+            },
         };
-        let mut top: Vec<AnyElement> = Vec::new();
+        let mut top: Vec<AnyElement> = self.waiting(cx);
         if let Some(refused) = &self.notice {
             let setting = SETTINGS
                 .iter()

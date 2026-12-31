@@ -8,7 +8,7 @@ use std::{
 
 use oniontato_admin_api::{
     ApiError, AuditLog, AuditRow, BackupRow, Backups, ChannelRow, Channels, Check, CreatedInvite,
-    Health, InviteRow, Invites, Live, MemberRow, Members, NewInvite, OrgSummary, Orgs,
+    Health, InviteRow, Invites, Live, LogLines, MemberRow, Members, NewInvite, OrgSummary, Orgs,
     PolicyValues, ServerConfig, Status,
 };
 use oniontato_policy::Policy;
@@ -23,6 +23,7 @@ use crate::{
     APP_ID,
     api::{Answer, Api, plain},
     computer::Computer,
+    leave::{Choice, Leave},
     letin::{Invites as LetIn, Setup, Step},
     live::{MINUTES, SECONDS},
     server::{self, Ended, Here, Host, Link, LinkEvent, Then},
@@ -33,6 +34,7 @@ pub enum Page {
     Overview,
     Live,
     Health,
+    Logs,
     Orgs,
     Members,
     Invites,
@@ -52,6 +54,7 @@ pub enum Data {
     /// What the server counts, asked for again and again.
     Numbers(Box<Live>),
     Checks(Vec<Check>),
+    Logs(LogLines),
     Members(Vec<MemberRow>),
     Invites(Vec<InviteRow>),
     Channels(Vec<ChannelRow>),
@@ -68,11 +71,12 @@ impl Data {
     fn since(&self) -> Option<u64> {
         match self {
             Self::Numbers(live) => live.seconds.last().map(|sample| sample.n),
+            Self::Logs(logs) => logs.lines.last().map(|line| line.n),
             _ => None,
         }
     }
 
-    /// Takes in what was asked for again: the samples are added to, the rest is replaced.
+    /// Takes in what was asked for again: samples and lines are added to, the rest is replaced.
     fn take(&mut self, mut newer: Self) {
         if let (Self::Numbers(had), Self::Numbers(new)) = (&mut *self, &mut newer) {
             for (had, new, most) in [
@@ -83,6 +87,11 @@ impl Data {
                 had.drain(..had.len().saturating_sub(most));
                 std::mem::swap(had, new);
             }
+        }
+        if let (Self::Logs(had), Self::Logs(new)) = (&mut *self, &mut newer) {
+            had.lines.append(&mut new.lines);
+            had.lines.drain(..had.lines.len().saturating_sub(LINES));
+            std::mem::swap(&mut had.lines, &mut new.lines);
         }
         *self = newer;
     }
@@ -110,13 +119,16 @@ pub struct PageRow {
 
 const EVERY_SECOND: Option<Duration> = Some(Duration::from_secs(1));
 
+/// As many lines as the server keeps.
+const LINES: usize = 2000;
+
 fn numbers(api: &Api, _: &str, since: Option<u64>) -> Answer<Data> {
     api.get(&format!("live?since={}", since.unwrap_or(0)))
         .map(|live: Live| Data::Numbers(Box::new(live)))
 }
 
 /// Every page, in the order of the sidebar, which is the order of [`Page`].
-pub static PAGES: [PageRow; 11] = [
+pub static PAGES: [PageRow; 12] = [
     PageRow {
         page: Page::Overview,
         title: "Overview",
@@ -140,6 +152,16 @@ pub static PAGES: [PageRow; 11] = [
                 .map(|health: Health| Data::Checks(health.checks))
         },
         every: Some(Duration::from_secs(5)),
+    },
+    PageRow {
+        page: Page::Logs,
+        title: "Logs",
+        of_org: false,
+        load: |api, _, since| {
+            api.get(&format!("logs?since={}", since.unwrap_or(0)))
+                .map(Data::Logs)
+        },
+        every: EVERY_SECOND,
     },
     PageRow {
         page: Page::Orgs,
@@ -254,6 +276,8 @@ pub struct Dashboard {
     pub form: Option<Entity<PolicyForm>>,
     /// Org settings changed and not yet saved.
     pub changes: Policy,
+    /// A stop or restart that is asked about, or waits.
+    pub leaving: Leave,
     /// "Let people in", while it is under way.
     pub letin: Setup,
     /// The pause before a crashed server is started again the first time.
@@ -297,6 +321,7 @@ impl Dashboard {
             notice: None,
             form: None,
             changes: Policy::default(),
+            leaving: Leave::default(),
             letin: Setup::default(),
             first_pause: Duration::from_secs(1),
             heartbeat: Task::ready(()),
@@ -396,7 +421,11 @@ impl Dashboard {
             self.run_here(cx);
         }
         self.follow_link(cx);
-        cx.notify();
+        // What was asked about or waited for may be due, or past.
+        match self.link {
+            Link::Up { .. } => self.leave(Choice::Seen, cx),
+            _ => self.leave(Choice::Gone, cx),
+        }
     }
 
     /// Tells "Let people in" what became of the server.
@@ -562,7 +591,7 @@ impl Dashboard {
                 cx.background_executor().timer(every).await;
                 // Not while nobody can see it, and not from a server that is gone: the link loads the page again.
                 let Ok(Some(since)) = this.update(cx, |this, cx| {
-                    let seen = !cx.windows().is_empty();
+                    let seen = !cx.windows().is_empty() && this.picked("pause") == 0;
                     matches!(this.link, Link::Up { .. }).then(|| match &this.load {
                         Load::Ready(data) if seen => Some(data.since()),
                         _ => None,

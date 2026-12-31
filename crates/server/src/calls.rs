@@ -284,6 +284,11 @@ impl Calls {
         let _ = self.relay.set(address);
     }
 
+    /// Whether STUN and TURN run at all.
+    pub(crate) fn has_relay(&self) -> bool {
+        self.relay.get().is_some()
+    }
+
     /// What the TURN user "call:device" may use, while it is in the call.
     pub(crate) fn pass(&self, username: &str) -> Option<Arc<Pass>> {
         let (call, device) = username.split_once(':')?;

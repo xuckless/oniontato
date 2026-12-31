@@ -823,7 +823,10 @@ async fn push(ctx: &Arc<Ctx>, body: server_frame::Body) -> Result<(), Error> {
             conversations::fetch_members(ctx).await
         }
         B::KeyPackageCount(left) => join::key_packages(ctx, left.count).await,
-        B::Addresses(moved) => join::moved(ctx, &moved.addresses),
+        B::Addresses(moved) => {
+            features::calls_reached(ctx, &moved.no_call_help);
+            join::moved(ctx, &moved.addresses)
+        }
         B::Typing(typing) => {
             let ids = Id::from_slice(&typing.conversation_id).zip(Id::from_slice(&typing.user_id));
             if let Some((conversation, user)) = ids

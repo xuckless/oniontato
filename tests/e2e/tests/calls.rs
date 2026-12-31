@@ -578,6 +578,9 @@ async fn pair(host: &Host) -> (Caller, Caller, Id) {
     let mut both = people(host, &["ann", "ben"]).await.into_iter();
     let (ann, ben) = (both.next().unwrap(), both.next().unwrap());
     let direct = ann.direct(&ben).await;
+    // Reached straight, with TURN running: nothing to warn of.
+    let state = ann.person.client.state();
+    assert!(!in_account(&state, ann.account).expect("ann").calls_may_fail);
     (ann, ben, direct)
 }
 

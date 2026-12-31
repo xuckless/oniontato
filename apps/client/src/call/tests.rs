@@ -260,6 +260,35 @@ fn a_call_one_is_in_is_not_offered_again(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn that_calls_may_not_connect_is_said_before_one(cx: &mut TestAppContext) {
+    let general = Id([10; 16]);
+    for may_fail in [false, true] {
+        let mut state = at(OrgPage::Conversation(general), |account| {
+            account.calls_may_fail = may_fail;
+        });
+        let words = "calls between homes may not connect";
+        let mut screen = open(cx, state.clone(), WIDE);
+        assert_eq!(
+            screen.says(words),
+            may_fail,
+            "header: {:#?}",
+            screen.words()
+        );
+        screen.close();
+        state.route = at(OrgPage::Home, |_| {}).route;
+        state.call = in_call(CallPhase::RingingIn, |_| {}).call;
+        let mut screen = open(cx, state, WIDE);
+        assert_eq!(
+            screen.says(words),
+            may_fail,
+            "banner: {:#?}",
+            screen.words()
+        );
+        screen.close();
+    }
+}
+
+#[gpui::test]
 fn the_banner_answers_and_declines(cx: &mut TestAppContext) {
     let answer = |video| mine(OrgAction::AnswerCall { video });
     for (video, kind) in [(false, "voice"), (true, "video")] {

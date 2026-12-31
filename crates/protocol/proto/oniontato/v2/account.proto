@@ -65,8 +65,9 @@ message Session {
   repeated Setting policy = 5;
   ServerKeeps keeps = 6;
   repeated string addresses = 7;  // origins this server is reached at from outside, best first; never this computer only
+  repeated string no_call_help = 8;  // origins that carry the app's traffic only: a tunnel or relay, with no way for calls
 }
-message Addresses { repeated string addresses = 1; }  // push: where the server is reached has changed
+message Addresses { repeated string addresses = 1; repeated string no_call_help = 2; }  // push: where the server is reached has changed
 // How long the server keeps what no org setting governs, so that members can see it. Hours.
 message ServerKeeps {
   uint32 backup_hours = 1;             // backups may hold deleted data this long; 0: until the owner removes them

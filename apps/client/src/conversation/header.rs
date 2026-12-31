@@ -8,7 +8,7 @@ use oniontato_client_core::{
 };
 use oniontato_policy::keys;
 use oniontato_ui_kit::{
-    page_header,
+    note, page_header,
     text::{encryption_words, meaning},
 };
 use parallax::{
@@ -18,6 +18,10 @@ use parallax::{
 
 use super::{ConversationPane, aside, blocked_direct, send};
 use crate::store;
+
+/// Said before a call where the server can't help the two ends find each other.
+pub const CALLS_MAY_FAIL: &str =
+    "The org's server can't help connect calls here, so calls between homes may not connect.";
 
 fn vanishing(ms: i64) -> Option<String> {
     const UNITS: [(i64, &str); 4] = [
@@ -140,6 +144,10 @@ impl ConversationPane {
                 .then(|| "Announcements.".to_owned()),
         );
         facts.extend(vanishing(conversation.disappear_after_ms));
+        let may_fail = account.calls_may_fail
+            && [keys::CALLS_VOICE, keys::CALLS_VIDEO]
+                .iter()
+                .any(|setting| account.policy.flag(setting));
         facts.extend((!conversation.topic.is_empty()).then(|| conversation.topic.clone()));
 
         let open = aside::open_in(account, c).map(|a| a.kind);
@@ -185,6 +193,12 @@ impl ConversationPane {
                     .py(Space::Inline.px(window, cx))
                     .child(Text::caption(facts.join(" · "))),
             )
+            .children(may_fail.then(|| {
+                div()
+                    .px(Space::Group.px(window, cx))
+                    .py(Space::Tight.px(window, cx))
+                    .child(note(CALLS_MAY_FAIL))
+            }))
             .children(key_changed(account, conversation).then(|| {
                 div()
                     .px(Space::Group.px(window, cx))

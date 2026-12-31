@@ -52,6 +52,7 @@ pub(crate) enum Change {
     },
     Policy(Arc<Policy>),
     Keeps(Keeps),
+    CallsMayFail(bool),
     Members(Vec<Member>),
     MemberRemoved(Id),
     Conversation(Box<Conversation>),

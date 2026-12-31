@@ -274,6 +274,7 @@ fn apply_change(account: &mut Account, change: Change) {
         }
         Change::Policy(policy) => account.policy = policy,
         Change::Keeps(keeps) => account.keeps = keeps,
+        Change::CallsMayFail(may) => account.calls_may_fail = may,
         Change::Members(members) => {
             members.into_iter().for_each(|m| upsert_member(account, m));
             arrange(account);

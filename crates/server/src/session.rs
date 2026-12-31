@@ -204,6 +204,7 @@ impl Issued {
             policy: self.policy.to_wire(),
             keeps: Some(jobs::keeps(&app.cfg)),
             addresses: crate::reach::shareable(app),
+            no_call_help: crate::reach::no_call_help(app),
         };
         Entry::SignedIn(Box::new(self.signed), Box::new(reply))
     }

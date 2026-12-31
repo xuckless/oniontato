@@ -17,8 +17,12 @@ use tempfile::TempDir;
 use tower::ServiceExt as _;
 
 /// Every route. The ones that delete come last.
-const ROUTES: [(Method, &str); 24] = [
+const ROUTES: [(Method, &str); 28] = [
     (Method::GET, "status"),
+    (Method::GET, "live"),
+    (Method::GET, "health"),
+    (Method::GET, "logs"),
+    (Method::PUT, "log-level"),
     (Method::GET, "config"),
     (Method::PUT, "config"),
     (Method::GET, "orgs"),

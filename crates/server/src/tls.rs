@@ -3,6 +3,7 @@
 use std::cell::Cell;
 use std::io;
 use std::path::Path;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Weak};
 
 use futures::StreamExt;
@@ -26,6 +27,7 @@ use tokio_rustls::server::TlsStream;
 
 use crate::Error;
 use crate::app::App;
+use crate::health;
 use crate::reach::{self, Way};
 
 const HTTP: &[u8] = b"http/1.1";
@@ -57,6 +59,8 @@ struct Recorded {
     inner: Arc<dyn ResolvesServerCert>,
     /// Ends the certificate's renewal when the last acceptor using it is gone.
     _renewing: Option<oneshot::Sender<()>>,
+    /// Where the end of what is served is noted, for the health check.
+    ends: Arc<AtomicI64>,
 }
 
 impl std::fmt::Debug for Recorded {
@@ -72,6 +76,9 @@ impl ResolvesServerCert for Recorded {
         if !challenge && let Some(leaf) = key.cert.first() {
             // Outside `accept` there is nobody to tell.
             let _ = SERVED.try_with(|served| served.set(CertHash(Sha256::digest(leaf).into())));
+            if let Some(ends) = health::certificate_end(leaf) {
+                self.ends.store(ends, Ordering::Relaxed);
+            }
         }
         Some(key)
     }
@@ -136,7 +143,9 @@ pub(crate) fn acceptor(
                             }
                             Ok(EventOk::AccountCacheStore) => {}
                             Err(error) => {
-                                log::warn!("certificate: {error}");
+                                // The error can name the owner's address: Health shows it.
+                                log::warn!("could not get a certificate; see Health");
+                                log::debug!("certificate: {error}");
                                 let message = format!(
                                     "Could not get a certificate: {error}. {}",
                                     way.certificate_advice()
@@ -156,6 +165,7 @@ pub(crate) fn acceptor(
         .with_cert_resolver(Arc::new(Recorded {
             inner: certificates,
             _renewing: renewing,
+            ends: Arc::clone(&app.stats.certificate_ends),
         }));
     config.alpn_protocols = protocols.into_iter().map(<[u8]>::to_vec).collect();
     // A resumed session is served no certificate, so there would be none to sign for it.

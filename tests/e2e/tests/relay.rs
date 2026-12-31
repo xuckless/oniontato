@@ -16,7 +16,8 @@ use futures::{SinkExt as _, StreamExt as _};
 use oniontato_admin_api::server_config::Certificate;
 use oniontato_admin_api::status::Reach;
 use oniontato_admin_api::{
-    Ack, CertificateFiles, CreatedInvite, CreatedOrg, DashboardAccess, NewInvite, NewOrg, Status,
+    Ack, CertificateFiles, CheckState, CreatedInvite, CreatedOrg, DashboardAccess, Health, Live,
+    NewInvite, NewOrg, Status, Traffic,
 };
 use oniontato_client_core::{
     AccountId, Id,
@@ -453,6 +454,26 @@ async fn a_server_with_no_open_port_works_through_a_relay_that_reads_nothing() {
         })
         .await;
     assert!(std::fs::read(downloaded).unwrap() == contents);
+    // What came through the relay is counted as such, up and down.
+    let live: Live = server.admin(Method::GET, "live", Ack {}).await;
+    let split = |traffic: Traffic| {
+        let split = live.splits.iter().find(|s| s.traffic == traffic as i32);
+        split.and_then(|s| s.total).unwrap()
+    };
+    let relayed = split(Traffic::Relay);
+    let size = contents.len() as u64;
+    assert!(relayed.up > size && relayed.down > size, "{relayed:?}");
+    // The certificate that was served is the one whose end Health tells.
+    let health: Health = server.admin(Method::GET, "health", Ack {}).await;
+    let check = |title: &str| {
+        let check = health.checks.iter().find(|c| c.title == title);
+        check.unwrap_or_else(|| panic!("no {title}: {health:?}"))
+    };
+    assert_eq!(check("Relay").state(), CheckState::Fine);
+    assert!(
+        check("Certificate").at > Some(server.app.now()),
+        "{health:?}"
+    );
 
     // Measured on the wire: the server's connection to the relay, the apps' sockets to the server and the connections
     // the file went up and down on all agreed on the post-quantum key exchange.

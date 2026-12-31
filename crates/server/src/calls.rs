@@ -279,6 +279,21 @@ impl Calls {
         u32::try_from(self.active_calls().len()).unwrap_or(u32::MAX)
     }
 
+    /// How many people are in a call.
+    pub(crate) fn people(&self) -> u32 {
+        let calls = self.active_calls();
+        let users: HashSet<[u8; 16]> = calls
+            .values()
+            .flat_map(|call| call.peers.iter().map(|peer| peer.user))
+            .collect();
+        users.len() as u32
+    }
+
+    /// Whether calls can be relayed here.
+    pub(crate) fn relays(&self) -> bool {
+        self.relay.get().is_some()
+    }
+
     pub(crate) fn offer_relay(&self, address: String) {
         // STUN and TURN start once; a second start keeps the first address.
         let _ = self.relay.set(address);

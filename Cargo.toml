@@ -64,6 +64,8 @@ rusqlite = { version = "0.41", features = ["bundled"] }
 rustix = { version = "1", features = ["process"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# The server's own memory and processor use, for the dashboard.
+sysinfo = { version = "0.39", default-features = false, features = ["system"] }
 sha2 = "0.10"
 tempfile = "3"
 thiserror = "2"

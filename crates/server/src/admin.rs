@@ -19,9 +19,9 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use oniontato_admin_api::{
     ApiError, AuditLog, BackupKey, BackupRow, Backups, CONTENT_TYPE, ChannelRow, Channels,
-    CreatedInvite, CreatedOrg, DashboardAccess, InviteRow, Invites, Live, MemberChange, MemberRow,
-    Members, NewChannel, NewInvite, NewOrg, OrgPatch, OrgSummary, Orgs, PATH, PolicyValues,
-    ServerConfig, Status, TunnelStatus, WayChoice,
+    CreatedInvite, CreatedOrg, DashboardAccess, Health, InviteRow, Invites, Live, MemberChange,
+    MemberRow, Members, NewChannel, NewInvite, NewOrg, OrgPatch, OrgSummary, Orgs, PATH,
+    PolicyValues, ServerConfig, Status, TunnelStatus, WayChoice,
 };
 use oniontato_policy::Policy;
 use oniontato_protocol::address::{self, Span};
@@ -34,7 +34,8 @@ use crate::limits::per_minute;
 use crate::reach::NoAdmin;
 use crate::session::ct_eq;
 use crate::{
-    Error, audit, backup, conversations, helper, invites, members, orgs, policy, reach, stats,
+    Error, audit, backup, conversations, health, helper, invites, members, orgs, policy, reach,
+    stats,
 };
 
 const TOKEN_FILE: &str = "admin-token";
@@ -184,6 +185,7 @@ pub fn routes(app: &Arc<App>) -> Router<Arc<App>> {
     let api = Router::new()
         .route("/status", get(status))
         .route("/live", get(live))
+        .route("/health", get(get_health))
         .route("/config", get(get_config).put(put_config))
         .route("/way", put(put_way))
         .route("/orgs", get(list_orgs).post(create_org))
@@ -260,6 +262,7 @@ async fn status(_: Owner, State(app): State<Arc<App>>) -> Answer<Status> {
         led_here: reach::led_here(&app),
         people_in_calls: app.calls.people(),
         files_moving: app.stats.files.count(),
+        worst: health::check(&app).await?.into_iter().next(),
     }))
 }
 
@@ -271,6 +274,11 @@ struct Since {
 
 async fn live(_: Owner, State(app): State<Arc<App>>, Query(from): Query<Since>) -> Answer<Live> {
     Ok(Proto(stats::live(&app, from.since).await?))
+}
+
+async fn get_health(_: Owner, State(app): State<Arc<App>>) -> Answer<Health> {
+    let checks = health::check(&app).await?;
+    Ok(Proto(Health { checks }))
 }
 
 /// What the next start will use.

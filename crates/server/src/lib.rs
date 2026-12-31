@@ -15,6 +15,7 @@ pub mod delivery;
 pub mod devices;
 pub mod error;
 pub mod files;
+pub mod health;
 pub mod helper;
 pub mod history;
 pub mod invites;

@@ -5,7 +5,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::path::Path;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
@@ -355,12 +355,19 @@ pub struct Stats {
     /// How long requests over a socket took to answer.
     pub(crate) answers: Recent,
     pub(crate) files: Moving,
+    /// When the certificate last served ends, in Unix milliseconds; 0: none was served yet.
+    pub(crate) certificate_ends: Arc<AtomicI64>,
     history: Mutex<History>,
     /// Memory and processor use are read through this; it holds what the last reading was compared with.
     system: Mutex<sysinfo::System>,
 }
 
 impl Stats {
+    /// When the computer was last seen to have slept.
+    pub(crate) fn slept_at(&self) -> Option<i64> {
+        locked(&self.history).slept_at
+    }
+
     fn sample(&self, at: i64) {
         let messages = self.messages.load(Relaxed);
         locked(&self.history).push(at, self.traffic.read(), messages);

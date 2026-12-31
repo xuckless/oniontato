@@ -277,6 +277,11 @@ impl Calls {
         users.len() as u32
     }
 
+    /// Whether calls can be relayed here.
+    pub(crate) fn relays(&self) -> bool {
+        self.relay.get().is_some()
+    }
+
     pub(crate) fn offer_relay(&self, address: String) {
         // STUN and TURN start once; a second start keeps the first address.
         let _ = self.relay.set(address);

@@ -596,6 +596,7 @@ mod tests {
             disk_free: 0,
             people_in_calls: 0,
             files_moving: 0,
+            worst: None,
             tunnel: Some(TunnelStatus {
                 chosen: 0,
                 state: tunnel,

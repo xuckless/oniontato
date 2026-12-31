@@ -3,7 +3,7 @@
 mod common;
 
 use common::{PATIENCE, Seat, Server};
-use oniontato_admin_api::{Ack, Flow, Live, Traffic};
+use oniontato_admin_api::{Ack, CheckState, Flow, Health, Live, Status, Traffic};
 use oniontato_client_core::{
     action::OrgAction,
     state::{Body, Transfer},
@@ -146,4 +146,27 @@ async fn what_passes_the_server_is_counted_and_looking_is_not() {
         assert_eq!(seen, again);
         seen = again;
     }
+}
+
+#[tokio::test]
+async fn health_names_what_is_wrong_worst_first_and_status_carries_the_worst() {
+    let server = Server::start().await;
+    let health: Health = server.admin(Method::GET, "health", Ack {}).await;
+    let found: Vec<(&str, i32)> = health
+        .checks
+        .iter()
+        .map(|check| (check.title.as_str(), check.state))
+        .collect();
+    // No call port was opened here, nothing leads here from outside and no backup was made.
+    assert_eq!(found[0], ("Call port", CheckState::Broken as i32));
+    for (title, state) in [
+        ("Reachable from outside", CheckState::Look),
+        ("Last backup", CheckState::Look),
+        ("Database", CheckState::Fine),
+        ("Clock", CheckState::Fine),
+    ] {
+        assert!(found.contains(&(title, state as i32)), "{title}: {found:?}");
+    }
+    let status: Status = server.admin(Method::GET, "status", Ack {}).await;
+    assert_eq!(status.worst.as_ref(), health.checks.first());
 }

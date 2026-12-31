@@ -11,6 +11,7 @@ import "oniontato/v2/account.proto";
 // |---------------------------------------|--------------|-------------------------|
 // | GET status                            |              | Status                  |
 // | GET live?since={n}                    |              | Live                    |
+// | GET health                            |              | Health                  |
 // | GET, PUT config                       | ServerConfig | ServerConfig            |
 // | PUT way                               | WayChoice    | TunnelStatus            |
 // | GET orgs                              |              | Orgs                    |
@@ -55,7 +56,23 @@ message Status {
   // Who a stop or restart would cut off, as counts.
   uint32 people_in_calls = 15;
   uint32 files_moving = 16;
+  Check worst = 17;  // the worst of `GET health`
 }
+
+enum CheckState {
+  CHECK_STATE_FINE = 0;
+  CHECK_STATE_LOOK = 1;    // look at it
+  CHECK_STATE_BROKEN = 2;
+}
+
+message Check {
+  string title = 1;
+  CheckState state = 2;
+  string means = 3;
+  string next = 4;          // what to do; empty when fine
+  optional int64 at = 5;    // the moment the check is about: when last asked, when it ends
+}
+message Health { repeated Check checks = 1; }  // worst first
 
 // What a split of the traffic is about: a kind over every way in, or a way in over every kind.
 enum Traffic {

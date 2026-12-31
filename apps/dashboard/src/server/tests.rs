@@ -69,6 +69,7 @@ fn seen() -> Seen {
             disk_free: 0,
             people_in_calls: 0,
             files_moving: 0,
+            worst: None,
             tunnel: None,
             led_here: Vec::new(),
         },

@@ -83,6 +83,8 @@ pub struct Reachability {
     added: Vec<String>,
     /// The owner's own addresses that led back here when last asked.
     led_here: Vec<String>,
+    /// When an address was last asked whether it leads here.
+    checked_at: Option<i64>,
     /// The tunnel the server runs a program for: its one state, and the address while it has one.
     tunnel: TunnelStatus,
 }
@@ -94,6 +96,7 @@ impl Default for Reachability {
             relay: None,
             added: Vec::new(),
             led_here: Vec::new(),
+            checked_at: None,
             tunnel: TunnelStatus {
                 state: Some(TunnelState::Off(Ack {})),
                 ..TunnelStatus::default()
@@ -149,6 +152,17 @@ pub fn state(app: &App) -> Reach {
         .unwrap_or(Reach::LocalOnly(Ack {}))
 }
 
+/// When an address was last asked whether it leads here.
+pub(crate) fn checked_at(app: &App) -> Option<i64> {
+    reading(app).checked_at
+}
+
+/// The relay's state, when the owner set one.
+pub(crate) fn relay_state(app: &App) -> Option<Reach> {
+    let relay = &reading(app).ways[Way::Relay as usize];
+    app.cfg.relay.as_ref().map(|_| relay.clone())
+}
+
 /// The addresses, the owner's and the tunnel's, that have led back here.
 pub(crate) fn led_here(app: &App) -> Vec<String> {
     let reach = reading(app);
@@ -185,6 +199,10 @@ pub(crate) fn tunnel_chosen(app: &App, chosen: Tunnel) {
 pub(crate) fn tunnel_state(app: &App, from: Tunnel, state: TunnelState) {
     let mut reach = writing(app);
     if reach.tunnel.chosen == from as i32 {
+        // These two are what asking the tunnel's address found.
+        if matches!(state, TunnelState::Online(_) | TunnelState::Problem(_)) {
+            reach.checked_at = Some(app.now());
+        }
         reach.tunnel.state = Some(state);
     }
 }
@@ -406,7 +424,10 @@ async fn test_own(app: Arc<App>) {
             }
         }
         let reached = !led.is_empty();
-        writing(&app).led_here = led;
+        {
+            let mut reach = writing(&app);
+            (reach.led_here, reach.checked_at) = (led, Some(app.now()));
+        }
         // While one of them does not answer, it is asked again soon.
         failures = if problem.is_some() { failures + 1 } else { 0 };
         let patient = failures >= helper::PATIENT;

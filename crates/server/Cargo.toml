@@ -26,6 +26,7 @@ env_logger.workspace = true
 fs2.workspace = true
 futures.workspace = true
 getrandom.workspace = true
+jiff.workspace = true
 log.workspace = true
 prost.workspace = true
 reqwest.workspace = true
@@ -43,6 +44,7 @@ turn.workspace = true
 webrtc-util.workspace = true
 
 [dev-dependencies]
+rcgen.workspace = true
 tempfile.workspace = true
 tower.workspace = true
 tokio-tungstenite.workspace = true

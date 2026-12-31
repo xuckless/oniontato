@@ -2,8 +2,8 @@
 // Each test binary uses its own part of this.
 #![allow(dead_code)]
 
-use std::net::{SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::net::{TcpListener, TcpStream};
@@ -38,6 +38,10 @@ type Opening = (Vec<u8>, Vec<Vec<u8>>);
 pub struct Route {
     pub address: SocketAddr,
     pub udp: Arc<AtomicU8>,
+    /// New TCP connections are turned away, so that only QUIC leads through.
+    pub shut: Arc<AtomicBool>,
+    /// The address the near end is seen at once it has [`Route::moved`].
+    pub from: Arc<Mutex<IpAddr>>,
     /// TCP connections made so far: none means the tunnel is QUIC.
     pub tcp: Arc<AtomicUsize>,
     /// Datagrams that came back, let through or not.
@@ -67,6 +71,8 @@ impl Route {
             address,
             udp: Arc::default(),
             tcp: Arc::default(),
+            shut: Arc::default(),
+            from: Arc::new(Mutex::new(Ipv4Addr::LOCALHOST.into())),
             heard: Arc::default(),
             carried: Arc::default(),
             opening: Arc::default(),
@@ -75,12 +81,16 @@ impl Route {
             tasks: JoinSet::new(),
         };
         let (tcp, cut) = (path.tcp.clone(), path.cut.clone());
+        let shut = path.shut.clone();
         path.tasks.spawn(async move {
             let mut connections = JoinSet::new();
             loop {
                 tokio::select! {
                     accepted = listener.accept() => {
                         let (mut home, _) = accepted.unwrap();
+                        if shut.load(Ordering::SeqCst) {
+                            continue;
+                        }
                         tcp.fetch_add(1, Ordering::SeqCst);
                         connections.spawn(async move {
                             let mut there = TcpStream::connect(far).await.unwrap();
@@ -93,9 +103,11 @@ impl Route {
         });
         let (udp, heard, moved) = (path.udp.clone(), path.heard.clone(), path.moved.clone());
         let (opening, carried) = (path.opening.clone(), path.carried.clone());
+        let source = path.from.clone();
         path.tasks.spawn(async move {
             let behind = || async {
-                let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let from = *source.lock().unwrap();
+                let socket = tokio::net::UdpSocket::bind((from, 0)).await.unwrap();
                 socket.connect(far_udp).await.unwrap();
                 socket
             };

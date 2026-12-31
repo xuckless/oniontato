@@ -643,6 +643,8 @@ struct Visit {
     /// What `Challenge` signs: nothing when the visitor's TLS ends before this server.
     certificate: CertHash,
     admin: bool,
+    /// From the app itself under this server's own certificate: whom QUIC is offered to.
+    straight: bool,
 }
 
 /// The one place that decides who a visitor is. A proxy is this computer when it says it forwards, or the address the
@@ -669,6 +671,7 @@ fn visit(peer: Peer, proxy: Option<IpAddr>, headers: &HeaderMap) -> Visit {
             address: visitor_address(said),
             certificate: CertHash::default(),
             admin: false,
+            straight: false,
         };
     }
     let secured = peer.certificate != CertHash::default();
@@ -681,6 +684,7 @@ fn visit(peer: Peer, proxy: Option<IpAddr>, headers: &HeaderMap) -> Visit {
             && peer.quic.is_none()
             && !forwards()
             && (own.is_loopback() || secured),
+        straight: !peer.relayed && secured,
     }
 }
 
@@ -699,11 +703,10 @@ async fn arrived(
         (false, false) => stats::Way::Tunnel,
     };
     peer.tag.request(way, visit.admin, request.uri().path());
-    // Behind a proxy, the connection is the proxy's and not the visitor's.
-    let straight = !peer.relayed && visit.address == peer.address;
     request.extensions_mut().insert(Door {
-        straight: straight && visit.certificate != CertHash::default(),
-        moving: peer.quic.filter(|_| straight),
+        straight: visit.straight,
+        // Behind a proxy, the connection is the proxy's and not the visitor's.
+        moving: peer.quic.filter(|_| visit.address == peer.address),
     });
     request.extensions_mut().insert(ConnectInfo(visit.address));
     request.extensions_mut().insert(visit.certificate);
@@ -1048,6 +1051,28 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn quic_is_offered_only_on_a_port_it_can_be_reached_on() {
+        const ROUTER: &str = "https://198.51.100.4:8443";
+        let dir = tempfile::tempdir().expect("a folder");
+        let cfg = Config::load(dir.path()).expect("settings");
+        let app = App::open(cfg, dir.path()).await.expect("opened");
+        assert_eq!(quic_port(&app, "https://192.0.2.1:8443"), None, "no UDP");
+        writing(&app).quic = true;
+        writing(&app).router = Some(ROUTER.into());
+        let rows = [
+            ("https://192.0.2.1:8443", Some(8443)),
+            ("https://[2001:db8::7]:9000", Some(9000)),
+            ("https://chat.example.com", Some(443)),
+            ("https://[2001:db8::7]", Some(443)),
+            // No UDP port is opened in the router for it yet.
+            (ROUTER, None),
+        ];
+        for (origin, port) in rows {
+            assert_eq!(quic_port(&app, origin), port, "{origin}");
+        }
+    }
+
+    #[tokio::test]
     async fn only_the_chosen_tunnel_is_listened_to() {
         let dir = tempfile::tempdir().expect("a folder");
         let cfg = Config::load(dir.path()).expect("settings");
@@ -1314,6 +1339,7 @@ mod tests {
                     CertHash::default()
                 },
                 admin,
+                straight: certificate && !relayed,
             };
             assert_eq!(visit(peer, Some(proxy), &headers), expected, "{name}");
         }

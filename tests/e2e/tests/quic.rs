@@ -7,11 +7,14 @@ mod common;
 #[path = "common/route.rs"]
 mod route;
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use common::{PATIENCE, Seat, Server, a_file_arrives, readdressed};
+use oniontato_client_core::action::OrgAction;
+use oniontato_client_core::state::{Connection, Delivery};
+use oniontato_policy::{Value, keys};
 use oniontato_protocol::QUIC_ALPN;
 use rcgen::{CertificateParams, KeyPair};
 use route::{Route, Udp};
@@ -162,4 +165,73 @@ async fn nothing_is_said_over_quic_to_another_certificate() {
     .await;
     assert_eq!(heard[1].load(Ordering::SeqCst), 0);
     serving.abort();
+}
+
+/// Signs in again on a path that lets nothing new through but QUIC, so that the app's socket is on it.
+async fn over_quic(seat: &mut Seat, path: &Route) {
+    path.shut.store(true, Ordering::SeqCst);
+    seat.person.stop();
+    seat.person.start();
+    seat.sees("the connection", |a| {
+        (a.connection == Connection::Online).then_some(())
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn messages_go_over_quic_from_the_next_start_and_over_tcp_once_udp_dies() {
+    let server = Server::start().await;
+    let [one, two] = [
+        Route::to(listening(&server)).await,
+        Route::to(listening(&server)).await,
+    ];
+    let mut seats = apart(&server, [&one, &two]).await;
+    // Files on QUIC mean the server's offer has been taken up, and is remembered.
+    until_files_take_quic(&seats, [&one, &two]).await;
+    over_quic(&mut seats[1], &two).await;
+    let [ann, ben] = &seats;
+    let direct = ben.direct("ann").await;
+    ben.says(direct, "over quic").await;
+    ann.reads(direct, "over quic").await;
+
+    two.udp(Udp::Neither);
+    two.shut.store(false, Ordering::SeqCst);
+    ben.says(direct, "udp died").await;
+    ann.reads(direct, "udp died").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_orgs_address_rules_follow_a_quic_connection_that_moves() {
+    let server = Server::start().await;
+    let [one, two] = [
+        Route::to(listening(&server)).await,
+        Route::to(listening(&server)).await,
+    ];
+    let mut seats = apart(&server, [&one, &two]).await;
+    until_files_take_quic(&seats, [&one, &two]).await;
+    over_quic(&mut seats[1], &two).await;
+    let [ann, ben] = &seats;
+    let blocked = IpAddr::from([127, 0, 0, 2]);
+    ann.set(&[(keys::SECURITY_BLOCKED_IPS, Value::Text(blocked.to_string()))])
+        .await;
+    let direct = ben.direct("ann").await;
+    ben.says(direct, "from here").await;
+
+    // The same connection, seen at another address, as after a change of network.
+    *two.from.lock().unwrap() = blocked;
+    two.moved.notify_one();
+    ben.act(OrgAction::Send {
+        conversation: direct,
+        text: "from there".into(),
+        reply_to: None,
+        files: Vec::new(),
+    });
+    ben.sees("the refusal", |a| {
+        let messages = &a.timelines.get(&direct)?.messages;
+        messages
+            .iter()
+            .any(|m| matches!(&m.delivery, Delivery::Failed(why) if why.contains("your network")))
+            .then_some(())
+    })
+    .await;
 }

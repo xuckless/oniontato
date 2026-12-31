@@ -36,6 +36,7 @@ pub(crate) async fn start(
             &to.server_key,
             to.directory.as_ref().filter(|_| may_look),
             &mut Looks::default(),
+            None,
         )
         .await?;
         let greeted_org = Id::from_slice(&greeted.challenge.org_id)

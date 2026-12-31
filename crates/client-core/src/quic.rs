@@ -10,7 +10,7 @@ use oniontato_tunnel::mux;
 use rustls::pki_types::CertificateDer;
 use tokio::{net::lookup_host, task::JoinSet};
 
-use crate::trust;
+use crate::trust::{self, Shown};
 
 /// How long silence may last, and how often the app breaks it.
 const SILENCE: Duration = Duration::from_secs(20);
@@ -21,9 +21,9 @@ const WINDOW: u32 = 16 * 1024 * 1024;
 /// File streams give way to anything else the connection carries.
 const FILES: i32 = -1;
 
-/// A connection to the host of `origin` on `port`, proven to the certificate the server signed. `None`: not over QUIC,
-/// whatever the reason, and TCP is there.
-pub(crate) async fn dial(origin: &str, port: u16, signed: &[u8]) -> Option<quinn::Connection> {
+/// A connection to the host of `origin` on `port`, and what it showed: nothing may be said on it until that is held
+/// to what the server signed. `None`: not over QUIC, whatever the reason, and TCP is there.
+pub(crate) async fn open(origin: &str, port: u16) -> Option<(quinn::Connection, Shown)> {
     let host = origin.strip_prefix("https://")?;
     let host = match host.rsplit_once(':') {
         Some((host, given)) if given.parse::<u16>().is_ok() => host,
@@ -53,13 +53,16 @@ pub(crate) async fn dial(origin: &str, port: u16, signed: &[u8]) -> Option<quinn
         };
         let identity = connection.peer_identity()?;
         let certificates = identity.downcast::<Vec<CertificateDer<'static>>>().ok()?;
-        // The same certificate as over TCP, or nothing is said on this connection.
-        return trust::shown(certificates.first(), &unproven)
-            .proven_by(signed)
-            .ok()
-            .map(|_| connection);
+        let shown = trust::shown(certificates.first(), &unproven);
+        return Some((connection, shown));
     }
     None
+}
+
+/// [`open`], for a server already greeted over TCP: the same certificate, or nothing.
+pub(crate) async fn dial(origin: &str, port: u16, signed: &[u8]) -> Option<quinn::Connection> {
+    let (connection, shown) = open(origin, port).await?;
+    shown.proven_by(signed).ok().map(|_| connection)
 }
 
 /// One request on a stream of its own, answered as `reqwest` answers. `None`: no answer came this way.

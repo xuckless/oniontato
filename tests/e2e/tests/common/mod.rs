@@ -24,7 +24,7 @@ use oniontato_client_core::{
     action::OrgAction,
     state::{
         Account, Body, Connection, Conversation, ConversationKind, Delivery, KitStatus, KitStep,
-        Link, Membership, Message, Secret,
+        Link, Membership, Message, Secret, Transfer,
     },
 };
 use oniontato_policy::Value as Setting;
@@ -879,4 +879,54 @@ pub fn go_back(server: &Server, backup_file: &Path, key: [u8; 32]) {
         }
     }
     backup::restore(backup_file, Some(key), dir, Occupied::Refuse).unwrap();
+}
+
+pub fn content(message: &Message) -> Option<(Id, &Transfer)> {
+    match &message.body {
+        Body::Text { files, .. } => files.first().map(|file| (file.id, &file.transfer)),
+        _ => None,
+    }
+}
+
+/// `from` sends a file in the direct chat with `to`, who downloads it and finds it unchanged.
+pub async fn a_file_arrives(
+    from: &Seat,
+    to: &Seat,
+    names: [&'static str; 2],
+    text: &str,
+    contents: &[u8],
+) {
+    let [from_name, to_name] = names;
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("recipe.txt");
+    std::fs::write(&path, contents).unwrap();
+    let direct = from.direct(to_name).await;
+    from.act(OrgAction::Send {
+        conversation: direct,
+        text: text.into(),
+        reply_to: None,
+        files: vec![path],
+    });
+    assert_eq!(to.direct(from_name).await, direct);
+    let message = to.reads(direct, text).await;
+    let (file, _) = content(&message).unwrap();
+    to.act(OrgAction::Download {
+        conversation: direct,
+        message: message.key,
+        file,
+    });
+    let kept = to
+        .sees("the download", |a| {
+            let messages = &a.timelines.get(&direct)?.messages;
+            match messages
+                .iter()
+                .find_map(|m| content(m).filter(|c| c.0 == file))?
+                .1
+            {
+                Transfer::Local(kept) => Some(kept.clone()),
+                _ => None,
+            }
+        })
+        .await;
+    assert!(std::fs::read(kept).unwrap() == contents, "{text}");
 }

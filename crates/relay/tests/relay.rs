@@ -7,11 +7,14 @@
 mod pki;
 #[path = "../../../tests/e2e/tests/common/quic.rs"]
 mod quic;
+#[path = "../../../tests/e2e/tests/common/route.rs"]
+mod route;
 
+use route::{Route, Udp, both_ports};
 use std::net::{SocketAddr, UdpSocket};
 use std::path::Path;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use oniontato_relay::{Limits, Names, Relay};
@@ -23,7 +26,7 @@ use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, ServerConfig};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::oneshot;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{sleep, timeout};
 use tokio_rustls::{TlsAcceptor, TlsConnector, client, server};
@@ -34,18 +37,6 @@ const PATIENCE: Duration = Duration::from_secs(20);
 /// What a home server gets to try: QUIC first, or TCP alone, as a server from before QUIC does.
 const CARRIERS: [(&str, Option<Duration>); 2] =
     [("QUIC", Some(Duration::from_secs(1))), ("TCP", None)];
-
-/// A TCP listener and a UDP socket on one port number of this computer.
-fn both_ports() -> (std::net::TcpListener, UdpSocket) {
-    loop {
-        let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        if let Ok(udp) = UdpSocket::bind(tcp.local_addr().unwrap()) {
-            tcp.set_nonblocking(true).unwrap();
-            udp.set_nonblocking(true).unwrap();
-            return (tcp, udp);
-        }
-    }
-}
 
 struct World {
     dir: tempfile::TempDir,
@@ -242,124 +233,6 @@ struct Home {
 impl Drop for Home {
     fn drop(&mut self) {
         self.task.abort();
-    }
-}
-
-/// What a [`Route`] lets through.
-#[derive(Clone, Copy)]
-enum Udp {
-    Both,
-    Neither,
-    /// Towards the relay alone: a sender that never hears back.
-    Up,
-}
-
-/// The connection id of a home server's first datagram, and the relay's first datagrams back.
-type Opening = (Vec<u8>, Vec<Vec<u8>>);
-
-/// The way from one home server to the relay: TCP and UDP on one port, which a test can spoil.
-struct Route {
-    address: SocketAddr,
-    udp: Arc<AtomicU8>,
-    /// TCP connections made so far: none means the tunnel is QUIC.
-    tcp: Arc<AtomicUsize>,
-    /// Datagrams that came back from the relay, let through or not.
-    heard: Arc<AtomicUsize>,
-    opening: Arc<Mutex<Opening>>,
-    /// Gives the home server another address, as its router might.
-    moved: Arc<Notify>,
-    /// Ends the TCP connections there are.
-    cut: Arc<Notify>,
-    tasks: JoinSet<()>,
-}
-
-impl Route {
-    async fn to(relay: SocketAddr) -> Self {
-        let (listener, front) = both_ports();
-        let address = listener.local_addr().unwrap();
-        let listener = TcpListener::from_std(listener).unwrap();
-        let front = tokio::net::UdpSocket::from_std(front).unwrap();
-        let mut path = Self {
-            address,
-            udp: Arc::default(),
-            tcp: Arc::default(),
-            heard: Arc::default(),
-            opening: Arc::default(),
-            moved: Arc::default(),
-            cut: Arc::default(),
-            tasks: JoinSet::new(),
-        };
-        let (tcp, cut) = (path.tcp.clone(), path.cut.clone());
-        path.tasks.spawn(async move {
-            let mut connections = JoinSet::new();
-            loop {
-                tokio::select! {
-                    accepted = listener.accept() => {
-                        let (mut home, _) = accepted.unwrap();
-                        tcp.fetch_add(1, Ordering::SeqCst);
-                        connections.spawn(async move {
-                            let mut relay = TcpStream::connect(relay).await.unwrap();
-                            let _ = tokio::io::copy_bidirectional(&mut home, &mut relay).await;
-                        });
-                    }
-                    () = cut.notified() => connections.abort_all(),
-                }
-            }
-        });
-        let (udp, heard, moved) = (path.udp.clone(), path.heard.clone(), path.moved.clone());
-        let opening = path.opening.clone();
-        path.tasks.spawn(async move {
-            let behind = || async {
-                let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-                socket.connect(relay).await.unwrap();
-                socket
-            };
-            let mut back = behind().await;
-            let mut home = None;
-            let (mut up, mut down) = (vec![0; 64 * 1024], vec![0; 64 * 1024]);
-            let passes = |wanted: &[Udp]| {
-                let now = udp.load(Ordering::SeqCst);
-                wanted.iter().any(|way| *way as u8 == now)
-            };
-            loop {
-                tokio::select! {
-                    Ok((read, from)) = front.recv_from(&mut up) => {
-                        home = Some(from);
-                        {
-                            let id = &mut opening.lock().unwrap().0;
-                            if id.is_empty() {
-                                id.extend_from_slice(&up[6..6 + usize::from(up[5])]);
-                            }
-                        }
-                        if passes(&[Udp::Both, Udp::Up]) {
-                            let _ = back.send(&up[..read]).await;
-                        }
-                    }
-                    Ok(read) = back.recv(&mut down) => {
-                        heard.fetch_add(1, Ordering::SeqCst);
-                        {
-                            let back = &mut opening.lock().unwrap().1;
-                            if back.len() < 4 {
-                                back.push(down[..read].to_vec());
-                            }
-                        }
-                        if passes(&[Udp::Both]) && let Some(home) = home {
-                            let _ = front.send_to(&down[..read], home).await;
-                        }
-                    }
-                    () = moved.notified() => back = behind().await,
-                }
-            }
-        });
-        path
-    }
-
-    fn udp(&self, udp: Udp) {
-        self.udp.store(udp as u8, Ordering::SeqCst);
-    }
-
-    fn tcp(&self) -> usize {
-        self.tcp.load(Ordering::SeqCst)
     }
 }
 

@@ -2,7 +2,7 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex, OnceLock, PoisonError},
     time::{Duration, SystemTime},
 };
 
@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use tokio::{
     net::TcpStream,
     sync::{Notify, mpsc, oneshot, watch},
+    task::JoinSet,
     time::{Instant, timeout},
 };
 use tokio_tungstenite::{
@@ -34,6 +35,7 @@ use crate::{
     directory::{self, Looks},
     event::{Change, Emit},
     join::Facts,
+    quic,
     state::{AppState, Connection, Privacy},
     trust,
 };
@@ -290,8 +292,40 @@ pub(crate) struct Request {
 #[derive(Clone)]
 pub(crate) struct Live {
     address: String,
-    /// For file transfers to `address`: it accepts the certificate the socket to it accepted.
-    http: reqwest::Client,
+    /// For file transfers to `address`.
+    files: Files,
+}
+
+/// What takes file requests to a server: a QUIC connection to it while one is up, else TCP.
+#[derive(Clone)]
+pub(crate) struct Files {
+    /// It accepts the certificate the socket accepted.
+    pub http: reqwest::Client,
+    /// Set once the server's offer was taken up.
+    quic: Arc<OnceLock<quinn::Connection>>,
+}
+
+impl Files {
+    fn tcp(http: reqwest::Client) -> Self {
+        Self {
+            http,
+            quic: Arc::default(),
+        }
+    }
+
+    pub(crate) async fn send(
+        &self,
+        request: reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, Error> {
+        let up = self.quic.get().filter(|c| c.close_reason().is_none());
+        // A chunk is asked for and put whole, so whatever QUIC doesn't answer is asked again over TCP.
+        if let Some((connection, again)) = up.zip(request.try_clone())
+            && let Some(answer) = quic::send(connection, again.build()?).await
+        {
+            return Ok(answer);
+        }
+        Ok(request.send().await?)
+    }
 }
 
 /// The effects' side of the connection. Clones share it.
@@ -347,7 +381,7 @@ impl Conn {
         let (conn, mut wire) = Self::new();
         wire.live.send_replace(Some(Live {
             address: String::new(),
-            http: trust::http(),
+            files: Files::tcp(trust::http()),
         }));
         tokio::spawn(async move {
             while let Some(request) = wire.requests.recv().await {
@@ -404,11 +438,11 @@ impl Conn {
             .unwrap_or_default()
     }
 
-    /// Where files go, and the client that takes them there.
-    pub(crate) fn files(&self) -> Result<(String, reqwest::Client), Error> {
+    /// Where files go, and what takes them there.
+    pub(crate) fn files(&self) -> Result<(String, Files), Error> {
         let live = self.live.borrow();
         let live = live.as_ref().ok_or(Error::Offline)?;
-        Ok((live.address.clone(), live.http.clone()))
+        Ok((live.address.clone(), live.files.clone()))
     }
 
     /// The server is to be looked for at these addresses, now.
@@ -739,9 +773,27 @@ impl Link {
             Some(pin) => trust::pinned_http(pin)?,
             None => self.http.clone(),
         };
+        let files = Files::tcp(http);
+        // Files go over TCP until this is up, and whenever it isn't.
+        let mut offered = JoinSet::new();
+        let challenge = &greeted.challenge;
+        if let Some(port) =
+            oniontato_crypto::quic_offer(challenge, &greeted.client_nonce, &greeted.address)
+        {
+            let (address, up) = (greeted.address.clone(), Arc::clone(&files.quic));
+            let signed = challenge.tls_cert_sha256.clone();
+            offered.spawn(async move {
+                if let Ok(Some(connection)) =
+                    timeout(CONNECT, quic::dial(&address, port, &signed)).await
+                {
+                    // Set once: only this task does.
+                    let _ = up.set(connection);
+                }
+            });
+        }
         wire.live.send_replace(Some(Live {
             address: greeted.address.clone(),
-            http,
+            files,
         }));
         self.report(Connection::Online);
         let _ = self.jobs.send(Job::Connected(
@@ -812,7 +864,7 @@ mod tests {
     async fn an_unanswered_request_starts_a_new_connection() {
         let live = Live {
             address: String::new(),
-            http: trust::http(),
+            files: Files::tcp(trust::http()),
         };
         for (online, reconnects) in [(true, true), (false, false)] {
             let (conn, mut wire) = Conn::new();

@@ -20,6 +20,7 @@ mod join;
 mod lock;
 mod messages;
 mod net;
+mod quic;
 mod reducer;
 mod trust;
 #[cfg(test)]

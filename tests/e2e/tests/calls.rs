@@ -11,9 +11,11 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 
 use common::{PATIENCE, Person, Server, in_account};
+use futures::StreamExt as _;
 use oniontato_client_core::{
     AccountId, Action, AppState, Id, MediaEvents, MediaFactory,
     action::OrgAction,
@@ -23,7 +25,7 @@ use oniontato_client_core::{
 };
 use oniontato_media::{
     CallMedia, DeviceKind, Devices, Error, MediaConfig, MediaEvent, Signal, Source, VideoFrame,
-    Watch,
+    Watch, synthetic,
 };
 use oniontato_policy::{Value, keys};
 use oniontato_server::{calls, turn};
@@ -99,6 +101,31 @@ impl Host {
             turn: Some(turn),
             runtime: Some(runtime),
         }
+    }
+
+    /// Stops STUN and TURN, with every way open through it. The calls and their sockets stay.
+    async fn stop_relay(&mut self) {
+        self.turn.take().unwrap().close().await.unwrap();
+    }
+
+    async fn start_relay(&mut self) {
+        let app = self.server.app.clone();
+        let runtime = self.runtime.as_ref().unwrap();
+        let started = runtime.spawn(async move {
+            // The closed server lets go of the port a moment later.
+            loop {
+                match turn::start(&app).await {
+                    Ok(turn) => return turn,
+                    Err(_) => tokio::task::yield_now().await,
+                }
+            }
+        });
+        self.turn = Some(
+            tokio::time::timeout(PATIENCE, started)
+                .await
+                .expect("the call port")
+                .unwrap(),
+        );
     }
 
     /// Stops the server with every connection it has, then starts it again on the same data and ports.
@@ -1178,4 +1205,163 @@ async fn what_goes_wrong_ends_the_call_and_says_so() {
     ben.answer();
     ann.talking(1).await;
     ben.talking(1).await;
+}
+
+/// A real engine with a test pattern and a tone, and what it asked to have sent.
+struct Real {
+    engine: Arc<dyn CallMedia>,
+    sent: Arc<Mutex<Vec<Signal>>>,
+}
+
+#[derive(Default)]
+struct Reals(Arc<Mutex<Vec<Arc<Real>>>>);
+
+impl Reals {
+    fn factory(&self) -> MediaFactory {
+        let made = self.0.clone();
+        // The test's server is "localhost". libwebrtc has no loopback interface to reach that from, so it gets the
+        // address this computer has on its network, as people elsewhere would. Asking sends nothing.
+        let route = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        route.connect("192.0.2.1:9").expect("a network interface");
+        let host = route.local_addr().unwrap().ip().to_string();
+        Arc::new(move |mut config, events| {
+            for server in &mut config.ice_servers {
+                for url in &mut server.urls {
+                    *url = url.replace("localhost", &host);
+                }
+            }
+            let engine: Arc<dyn CallMedia> = Arc::from(synthetic(config)?);
+            let sent = Arc::new(Mutex::new(Vec::new()));
+            let record = sent.clone();
+            engine.events(Box::new(move |event| {
+                if let MediaEvent::Signal { signal, .. } = &event {
+                    record.lock().unwrap().push(signal.clone());
+                }
+                events(event);
+            }));
+            made.lock().unwrap().push(Arc::new(Real {
+                engine: engine.clone(),
+                sent,
+            }));
+            Ok(engine)
+        })
+    }
+
+    fn last(&self) -> Arc<Real> {
+        self.0.lock().unwrap().last().expect("an engine").clone()
+    }
+}
+
+/// Every candidate line the engine asked to have sent.
+fn candidates(sent: &[Signal]) -> Vec<String> {
+    sent.iter()
+        .flat_map(|signal| match signal {
+            Signal::Offer(sdp) | Signal::Answer(sdp) => sdp
+                .lines()
+                .filter(|line| line.starts_with("a=candidate:"))
+                .map(str::to_owned)
+                .collect(),
+            Signal::Candidate { candidate, .. } => vec![candidate.clone()],
+            Signal::Restart => Vec::new(),
+        })
+        .collect()
+}
+
+/// Connections take libwebrtc seconds, and finding out that a path is gone takes longer.
+async fn eventually(who: &Caller, what: &str, is: impl Fn(&Call) -> bool) {
+    let mut changes = who.person.client.changes();
+    let settled = async {
+        while !who.person.client.state().call.as_ref().is_some_and(&is) {
+            changes.next().await.expect("the client runs");
+        }
+    };
+    let settled = tokio::time::timeout(Duration::from_secs(60), settled).await;
+    let call = who.person.client.state().call.clone();
+    settled.unwrap_or_else(|_| panic!("{} waited for: {what}\n{call:?}", who.person.name));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn real_engines_talk_through_the_relay_and_find_it_again() {
+    let mut host = Host::start().await;
+    let (ann, ben, direct) = pair(&host).await;
+    let engines = [Reals::default(), Reals::default()];
+    for (who, reals) in [&ann, &ben].into_iter().zip(&engines) {
+        who.person.client.media(reals.factory());
+    }
+    // Every app then relays, and hands out nothing but relayed addresses.
+    ann.set(&[(keys::CALLS_ROUTE, Value::Text("server".into()))])
+        .await;
+    ben.has(&[(keys::CALLS_ROUTE.to_owned(), Value::Text("server".into()))])
+        .await;
+    ann.call(direct);
+    ben.ringing().await;
+    ben.answer();
+    let sounds = |c: &Call| c.peers.iter().all(|p| p.connected && p.speaking);
+    for who in [&ann, &ben] {
+        eventually(who, "connected, with sound arriving", |c| {
+            c.peers.len() == 1 && sounds(c)
+        })
+        .await;
+    }
+    // Pictures arrive too.
+    ann.act(OrgAction::SetCamera(true));
+    let ben_engine = engines[1].last();
+    let (seen, pictures) = std::sync::mpsc::channel();
+    let ann_device = ben.sees("ann's device", |c| Some(c.peers[0].device.clone()));
+    let watch = ben_engine.engine.watch(
+        Source::PeerCamera(ann_device.await),
+        Box::new(move |frame| {
+            // Blue, B first.
+            if frame.bytes[0] > 200 && frame.bytes[2] < 60 {
+                let _ = seen.send(());
+            }
+        }),
+    );
+    wait("ann's picture", || pictures.try_recv().is_ok()).await;
+    drop(watch);
+
+    let relayed = |when: &str| {
+        for reals in &engines {
+            let real = reals.last();
+            let lines = candidates(&real.sent.lock().unwrap());
+            assert!(!lines.is_empty(), "{when}: no candidate");
+            for line in lines {
+                let words: Vec<&str> = line.split_whitespace().collect();
+                assert_eq!(words[4], "192.0.2.1", "{when}: {line}");
+                assert!(line.contains("typ relay"), "{when}: {line}");
+            }
+        }
+    };
+    relayed("at first");
+
+    // The relay goes: both notice, and find a way again once it is back.
+    let before: Vec<usize> = engines
+        .iter()
+        .map(|reals| reals.last().sent.lock().unwrap().len())
+        .collect();
+    host.stop_relay().await;
+    for who in [&ann, &ben] {
+        eventually(who, "the path gone", |c| {
+            c.peers.iter().any(|p| !p.connected)
+        })
+        .await;
+    }
+    host.start_relay().await;
+    for who in [&ann, &ben] {
+        eventually(who, "connected again, with sound", |c| {
+            c.peers.len() == 1 && sounds(c)
+        })
+        .await;
+    }
+    relayed("after the restart");
+    let restarted = engines.iter().zip(before).any(|(reals, before)| {
+        let sent = reals.last().sent.lock().unwrap().clone();
+        sent[before..]
+            .iter()
+            .any(|signal| matches!(signal, Signal::Offer(_)))
+    });
+    assert!(restarted, "a new offer for a new path");
+    ann.hang_up();
+    ann.over().await;
+    ben.over().await;
 }

@@ -119,6 +119,12 @@ impl Client {
         let _ = self.input.send(Input::Action(action));
     }
 
+    /// For tests: the app is gone without a word to anyone, as when it crashes or loses its power.
+    #[cfg(feature = "test-roots")]
+    pub fn vanish(self) {
+        let _ = self.input.send(Input::Vanish);
+    }
+
     pub fn media(&self, factory: MediaFactory) {
         *self.media.lock().unwrap_or_else(PoisonError::into_inner) = Some(factory);
     }
@@ -234,6 +240,9 @@ async fn run(
                 }
             }
             Input::Stop => break,
+            // No goodbye: sockets close with the runtime.
+            #[cfg(feature = "test-roots")]
+            Input::Vanish => return,
         }
     }
     // Quitting hangs up. A call that only rings here is left to ring: quitting declines nothing.

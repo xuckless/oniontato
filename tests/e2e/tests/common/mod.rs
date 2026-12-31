@@ -337,6 +337,13 @@ impl Person {
         self.away = Some(empty);
     }
 
+    /// [`Person::stop`] without a word to the server, as when the app crashes.
+    pub fn vanish(&mut self) {
+        let empty = tempfile::tempdir().unwrap();
+        std::mem::replace(&mut self.client, Self::client(empty.path())).vanish();
+        self.away = Some(empty);
+    }
+
     /// Opens the app again on the same folder.
     pub fn start(&mut self) {
         self.stop();

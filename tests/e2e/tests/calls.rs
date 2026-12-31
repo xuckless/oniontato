@@ -1178,9 +1178,11 @@ async fn a_group_call_follows_who_is_in_the_conversation() {
     assert_eq!(notes.len(), 1, "{notes:?}");
 }
 
-/// Applies the server's clock to its calls, further on each time, until `is`: it notices a device that is gone for
-/// too long.
-async fn time_passes(host: &Host, what: &str, is: impl Fn() -> bool) {
+/// Lets the server's clock run past the grace it gives a lost device, until `is`. Not before the server has
+/// seen the device go: the clock would run on to the call's longest, which ends it for another reason.
+async fn time_passes(host: &Host, gone: Id, what: &str, is: impl Fn() -> bool) {
+    let registry = &host.server.app.registry;
+    wait("the server sees it gone", || !registry.online(&gone.0)).await;
     let passed = async {
         while !is() {
             host.server.app.advance_clock(calls::GRACE_MS);
@@ -1197,18 +1199,20 @@ async fn a_device_that_vanishes_is_why_the_call_ends() {
     let host = Host::start().await;
     let (ann, mut ben, direct) = pair(&host).await;
 
+    let ben_id = ann.person.member(ann.account, "ben").await;
+
     // In a call: ann is told why it ended, and so is the conversation.
     ann.call(direct);
     ben.ringing().await;
     ben.answer();
     ann.talking(1).await;
     ben.talking(1).await;
-    ben.person.stop();
+    ben.person.vanish();
     let why = call_end_words(CallEnd::ServerLost)
         .expect("words")
         .to_owned();
     let why = CallPhase::Failed(why);
-    time_passes(&host, "ann is told", || {
+    time_passes(&host, ben_id, "ann is told", || {
         let call = ann.person.client.state().call.clone();
         call.is_some_and(|c| c.phase == why)
     })
@@ -1223,9 +1227,9 @@ async fn a_device_that_vanishes_is_why_the_call_ends() {
     ben.knows(direct).await;
     ben.call(direct);
     ann.ringing().await;
-    ben.person.stop();
+    ben.person.vanish();
     let missed = "Missed call: the caller lost the connection.";
-    time_passes(&host, "ann hears of the missed call", || {
+    time_passes(&host, ben_id, "ann hears of the missed call", || {
         let state = ann.person.client.state();
         state.notices.iter().any(|n| n.text == missed)
     })

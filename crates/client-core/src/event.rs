@@ -17,6 +17,9 @@ use crate::{
 
 /// Everything the engine takes in, in one queue.
 pub(crate) enum Input {
+    /// Ends the engine as a crash would.
+    #[cfg(feature = "test-roots")]
+    Vanish,
     Action(Action),
     Event(Event),
     /// An account is ready to run.

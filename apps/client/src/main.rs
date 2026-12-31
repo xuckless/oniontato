@@ -22,7 +22,13 @@ mod testing;
 mod timeline_tests;
 
 fn main() -> Result<(), parallax::Error> {
-    let logger = env_logger::Builder::from_default_env().build();
+    let logger = env_logger::Builder::new()
+        .filter_level(log::LevelFilter::Error)
+        // libwebrtc calls it an error each time one of the computer's network cards can't reach an address, which in
+        // a call is many times over and means nothing. `RUST_LOG=libwebrtc=info` shows its lines.
+        .filter_module("libwebrtc", log::LevelFilter::Off)
+        .parse_default_env()
+        .build();
     let level = logger.filter();
     if let Err(error) = parallax::set_logger(Box::new(logger), level) {
         eprintln!("no logging: {error}");
